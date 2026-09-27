@@ -37,7 +37,7 @@
                 Content="Disable stale lock cleanup" />
             <CheckBox
                 x:Name="VerboseReportBox"
-                Content="Verbose report" />
+                Content="Include worker execution details in report" />
             <CheckBox
                 x:Name="InitMissingSubmodulesBox"
                 Content="Initialize missing submodules" />

@@ -103,31 +103,6 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task RunRepositoryAsync_DoesNotFetchLfs_WhenGitAttributesHasNoLfsFilters()
-    {
-        var repository = CreateTrackedRepository(
-            "non-lfs-gitattributes",
-            gitAttributesText:
-                "# Auto detect text files and perform LF normalization\n"
-                + "* text=auto eol=lf\n"
-                + "*.cs text diff=csharp\n");
-        var request = new GitPullerRunRequest(
-            new GitPullerOptions(),
-            new RepositoryInventory(repository.LibraryRoot, new[] { repository.Descriptor }));
-
-        var runner = new GitPullerRunner();
-        var result = await runner.RunRepositoryAsync(request, repository.Descriptor.Path, progress: null, CancellationToken.None);
-
-        Assert.False(result.Failed);
-        Assert.DoesNotContain(
-            result.Operations,
-            operation => operation.Command.Contains("git lfs fetch --all --prune", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(
-            result.Logs,
-            log => log.Text.Contains("Git LFS fetch failed", StringComparison.OrdinalIgnoreCase));
-    }
-
-    [Fact]
     public async Task RunRepositoryAsync_WhenPreFetchRemoteRefSnapshotFails_SkipsCommitDeltaCalculation()
     {
         var repository = CreateTrackedRepository("pre-fetch-snapshot-failure");

@@ -618,9 +618,7 @@ public sealed class MainShellViewModelTests
         Assert.Contains("sync is running", viewModel.SelectedResultRetryToolTipText, StringComparison.OrdinalIgnoreCase);
 
         releaseRun.SetResult();
-        await Task.Delay(20);
-        dispatcher.FlushAll();
-        await runTask;
+        await FlushUntilCompletedAsync(runTask, dispatcher);
     }
 
     [Theory]
@@ -676,31 +674,6 @@ public sealed class MainShellViewModelTests
         Assert.True(infoActionBarStart > infoScrollerEnd);
         Assert.Contains("Grid.Row=\"1\"", xaml[infoActionBarStart..Math.Min(xaml.Length, infoActionBarStart + 180)], StringComparison.Ordinal);
         Assert.DoesNotContain("Open remote", xaml[infoScrollerStart..infoScrollerEnd], StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void RepositoryResult_FromResult_UsesWarningDiagnosticForSuccessfulWarningLog()
-    {
-        var result = new RepoResult
-        {
-            Path = Path.Combine(TestRoot, "Plugins", "WarningRepo"),
-            Name = "WarningRepo",
-            Failed = false,
-            Elapsed = TimeSpan.FromSeconds(1)
-        };
-        result.Logs.Add(new LogItem
-        {
-            Text = "Git LFS fetch failed:\nTimeout (60s)\nCommand: git lfs fetch --all --prune",
-            IsWarning = true
-        });
-        result.Diagnostic = GitFailureClassifier.Classify(result);
-
-        var viewModel = RepositoryResultViewModel.FromResult(result, Descriptor("Plugins", "WarningRepo"));
-
-        Assert.Equal(RepositoryResultStatus.Warning, viewModel.Status);
-        Assert.DoesNotContain("No failure signals detected.", viewModel.Evidence, StringComparison.Ordinal);
-        Assert.DoesNotContain("No retry needed", viewModel.DiagnosticTitle, StringComparison.Ordinal);
-        Assert.Contains("Git LFS fetch failed", viewModel.Evidence, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1061,6 +1034,102 @@ public sealed class MainShellViewModelTests
         Assert.Equal(1, service.LoadCallCount);
         Assert.True(viewModel.HasRunError);
         Assert.Contains("Injected app settings save failure", viewModel.RunErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChangeLibraryRootAsync_WhenActivationFailsTwice_CompensatesSettingsWithoutCanceledToken()
+    {
+        var initialRoot = Path.Combine(TestRoot, "root-activation-old");
+        var newRoot = Path.Combine(TestRoot, "root-activation-fail");
+        var oldResult = Result("OldRepo", RepositoryResultStatus.Failed);
+        var candidate = new GitPullerLibraryLoadResult(
+            newRoot,
+            new GitPullerOptions(),
+            new RepositoryInventory(newRoot, [Descriptor("Tools", "NewRepo")]),
+            [],
+            ["Tools"]);
+        var service = new FakeGitPullerSyncService(candidate);
+        var appSettings = new FakeAppSettingsService(new AppSettings(initialRoot, [initialRoot]));
+        using var cancellationTokenSource = new CancellationTokenSource();
+        service.TryActivateLibraryHandler = _ =>
+        {
+            if (service.ActivateCallCount == 2)
+            {
+                cancellationTokenSource.Cancel();
+            }
+
+            return false;
+        };
+        var viewModel = new MainShellViewModel(
+            initialRoot,
+            [new CategoryNavigationItemViewModel("Plugins", Path.Combine(initialRoot, "Plugins"), 1, 1)],
+            [oldResult],
+            [],
+            service,
+            appSettingsService: appSettings);
+
+        await viewModel.ChangeLibraryRootAsync(newRoot, cancellationTokenSource.Token);
+
+        Assert.Equal(2, service.LoadCallCount);
+        Assert.Equal(2, service.ActivateCallCount);
+        Assert.Equal(2, service.DiscardCandidateCallCount);
+        Assert.Equal(2, appSettings.SaveCallCount);
+        Assert.True(appSettings.SaveCancellationTokens[0].CanBeCanceled);
+        Assert.False(appSettings.SaveCancellationTokens[1].CanBeCanceled);
+        Assert.Equal(Path.GetFullPath(initialRoot), appSettings.Settings.SelectedLibraryRoot);
+        Assert.Equal([Path.GetFullPath(initialRoot)], appSettings.Settings.RecentLibraryRoots);
+        Assert.Equal(Path.GetFullPath(initialRoot), viewModel.LibraryRoot);
+        Assert.Same(oldResult, Assert.Single(viewModel.RepositoryResults));
+        Assert.Equal([Path.GetFullPath(initialRoot)], viewModel.RecentLibraryRoots);
+        Assert.True(viewModel.HasRunError);
+        Assert.Contains("changed while it was being activated", viewModel.RunErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ChangeLibraryRootAsync_CancellationAfterActivation_CommitsPreparedStateWithoutAnotherAwait()
+    {
+        var initialRoot = Path.Combine(TestRoot, "root-post-activation-old");
+        var newRoot = Path.Combine(TestRoot, "root-post-activation-new");
+        var repository = new RepositoryDescriptor(
+            Path.Combine(newRoot, "Tools", "NewRepo"),
+            "NewRepo",
+            "Tools",
+            "https://github.com/example/NewRepo.git");
+        var candidate = new GitPullerLibraryLoadResult(
+            newRoot,
+            new GitPullerOptions(),
+            new RepositoryInventory(newRoot, [repository]),
+            [],
+            ["Tools"]);
+        var service = new FakeGitPullerSyncService(candidate);
+        var appSettings = new FakeAppSettingsService(new AppSettings(initialRoot, [initialRoot]));
+        var runStateStore = new FakeRunStateStore();
+        using var cancellationTokenSource = new CancellationTokenSource();
+        service.TryActivateLibraryHandler = _ =>
+        {
+            Assert.NotEqual(0, runStateStore.LoadThreadId);
+            Assert.Equal(1, appSettings.SaveCallCount);
+            cancellationTokenSource.Cancel();
+            return true;
+        };
+        var viewModel = new MainShellViewModel(
+            initialRoot,
+            service,
+            appSettingsService: appSettings,
+            runStateStore: runStateStore);
+
+        await viewModel.ChangeLibraryRootAsync(newRoot, cancellationTokenSource.Token);
+
+        Assert.True(cancellationTokenSource.IsCancellationRequested);
+        Assert.Equal(1, service.ActivateCallCount);
+        Assert.Equal(0, service.DiscardCandidateCallCount);
+        Assert.Equal(Path.GetFullPath(newRoot), viewModel.LibraryRoot);
+        Assert.Equal(["Tools"], viewModel.Categories.Select(category => category.Name).ToArray());
+        Assert.Equal(Path.GetFullPath(newRoot), appSettings.Settings.SelectedLibraryRoot);
+        Assert.Equal(
+            [Path.GetFullPath(newRoot), Path.GetFullPath(initialRoot)],
+            viewModel.RecentLibraryRoots);
+        Assert.False(viewModel.HasRunError);
     }
 
     [Fact]
@@ -1530,6 +1599,101 @@ public sealed class MainShellViewModelTests
     }
 
     [Fact]
+    public async Task RepositoryManagementBusy_DisablesSyncAndRootChange_AndRaisesNotifications()
+    {
+        var repositoryService = new FakeRepositoryManagementService
+        {
+            PreviewHandler = ValidAddPreview
+        };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        repositoryService.CloneHandler = async (request, _, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+            var preview = ValidAddPreview(request);
+            return new RepositoryAddWorkflowResult(
+                new RepositoryAddResult(preview, preview.Repository, Diagnostic: null, GitResult: new RepoResult()),
+                LoadResult(new GitPullerOptions(), [preview.Repository!], ["Plugins"]));
+        };
+        var syncService = new FakeGitPullerSyncService(LoadResult(new GitPullerOptions(), [], ["Plugins"]));
+        var viewModel = new MainShellViewModel(
+            TestRoot,
+            syncService,
+            repositoryManagementService: repositoryService);
+        viewModel.AddRepositoryUrl = "https://github.com/example/busy.git";
+        viewModel.AddRepositoryCategoryName = "Plugins";
+        viewModel.UpdateAddRepositoryPreview();
+        var notifications = new List<string?>();
+        viewModel.PropertyChanged += (_, args) => notifications.Add(args.PropertyName);
+
+        var operation = viewModel.CloneRepositoryAsync();
+        await entered.Task;
+
+        Assert.True(viewModel.IsRepositoryManagementBusy);
+        Assert.False(viewModel.CanRunSync);
+        Assert.False(viewModel.CanChangeLibraryRoot);
+        Assert.Contains(nameof(MainShellViewModel.CanRunSync), notifications);
+        Assert.Contains(nameof(MainShellViewModel.CanChangeLibraryRoot), notifications);
+
+        release.TrySetResult();
+        await operation;
+        Assert.False(viewModel.IsRepositoryManagementBusy);
+        Assert.True(viewModel.CanRunSync);
+        Assert.True(viewModel.CanChangeLibraryRoot);
+    }
+
+    [Fact]
+    public async Task RepositoryManagementResult_WithDifferentRootGeneration_IsNotApplied()
+    {
+        var root = Path.GetFullPath(TestRoot);
+        var initialStamp = new RepositoryInventoryStamp(root, RootGeneration: 7, SnapshotGeneration: 0);
+        var initialLoad = new GitPullerLibraryLoadResult(
+            root,
+            new GitPullerOptions(),
+            new RepositoryInventory(root, []),
+            [],
+            ["Initial"],
+            initialStamp,
+            new RepositoryScanMetrics());
+        var syncService = new FakeGitPullerSyncService(initialLoad);
+        var repositoryService = new FakeRepositoryManagementService
+        {
+            PreviewHandler = ValidAddPreview
+        };
+        repositoryService.CloneHandler = (request, _, _) =>
+        {
+            var preview = ValidAddPreview(request);
+            var staleLoad = new GitPullerLibraryLoadResult(
+                root,
+                new GitPullerOptions(),
+                new RepositoryInventory(root, [preview.Repository!]),
+                [],
+                ["Stale"],
+                new RepositoryInventoryStamp(root, RootGeneration: 8, SnapshotGeneration: 0),
+                new RepositoryScanMetrics());
+            return Task.FromResult(new RepositoryAddWorkflowResult(
+                new RepositoryAddResult(preview, preview.Repository, Diagnostic: null, GitResult: new RepoResult()),
+                staleLoad));
+        };
+        var viewModel = new MainShellViewModel(
+            root,
+            syncService,
+            repositoryManagementService: repositoryService);
+        await viewModel.InitializeAsync();
+        viewModel.AddRepositoryUrl = "https://github.com/example/stale.git";
+        viewModel.AddRepositoryCategoryName = "Initial";
+        viewModel.UpdateAddRepositoryPreview();
+
+        await viewModel.CloneRepositoryAsync();
+
+        Assert.Empty(viewModel.RepositoryResults);
+        Assert.Contains(viewModel.Categories, category => category.Name == "Initial");
+        Assert.DoesNotContain(viewModel.Categories, category => category.Name == "Stale");
+        Assert.Contains("not applied", viewModel.AddRepositoryStatusMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task SaveAdvancedOptionsAsync_PersistsChangedDefaults()
     {
         var loadedOptions = new GitPullerOptions
@@ -1761,7 +1925,15 @@ public sealed class MainShellViewModelTests
         {
             AfterSuccessfulSave = cancellationTokenSource.Cancel
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var inventoryCoordinator = new RepositoryInventoryCoordinator();
+        var initialInventory = await inventoryCoordinator.GetCandidateAsync(
+            store.PersistedConfig,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.True(inventoryCoordinator.TryActivate(initialInventory));
+        var service = new CoreRepositoryManagementService(
+            store,
+            inventoryCoordinator: inventoryCoordinator);
 
         var result = await service.SaveDefaultOptionsAsync(libraryRoot, options, cancellationTokenSource.Token);
 
@@ -1770,6 +1942,7 @@ public sealed class MainShellViewModelTests
         var repository = Assert.Single(result.Inventory.Repositories);
         Assert.Equal("RepoA", repository.Name);
         Assert.Equal(12345, store.PersistedConfig.DefaultOptions.GitTimeoutMilliseconds);
+        Assert.Equal(1, store.LoadCallCount);
     }
 
     [Fact]
@@ -1985,6 +2158,52 @@ public sealed class MainShellViewModelTests
         Assert.Single(store.PersistedConfig.RemovedRepositories);
         Assert.Equal(1, store.SaveCallCount);
         Assert.Equal(0, deleter.DeleteCallCount);
+    }
+
+    [Fact]
+    public async Task CoreRepositoryManagementService_PermanentDeleteDoesNotStart_WhenRollbackManifestPreservationFails()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var libraryRoot = Path.Combine(TestRoot, Guid.NewGuid().ToString("N"));
+        var removed = RemovedRecord("DeleteManifestFailure", libraryRoot);
+        CreateRepositoryDirectory(removed.RemovedPath);
+        Directory.CreateDirectory(Path.Combine(libraryRoot, "Archive"));
+        var configStore = new LibraryConfigStore();
+        await configStore.SaveAsync(
+            new LibraryConfig
+            {
+                LibraryRoot = libraryRoot,
+                Categories = ["Plugins"],
+                RemovedRepositories = [removed],
+                ExcludedPaths = ["Archive"]
+            },
+            CancellationToken.None);
+        var deleter = new RecordingRemovedRepositoryDirectoryDeleter();
+        var service = new CoreRepositoryManagementService(
+            configStore,
+            removedRepositoryDirectoryDeleter: deleter);
+        var manifestPath = RollbackExclusionManifestStore.GetManifestPath(libraryRoot);
+        using var manifestLock = new FileStream(
+            manifestPath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.PermanentlyDeleteRepositoryAsync(
+                libraryRoot,
+                removed,
+                CancellationToken.None));
+
+        Assert.Contains(manifestPath, exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(Directory.Exists(removed.RemovedPath));
+        Assert.Equal(0, deleter.DeleteCallCount);
+        var persistedConfig = await configStore.LoadAsync(libraryRoot, CancellationToken.None);
+        Assert.Single(persistedConfig.RemovedRepositories);
     }
 
     [Fact]
@@ -2343,6 +2562,64 @@ public sealed class MainShellViewModelTests
     }
 
     [Fact]
+    public async Task InitializeAsync_Interrupts1000ResultRunWithAwaitedBackgroundPhysicalSave()
+    {
+        const int repositoryCount = 1000;
+        var completedAt = new DateTimeOffset(2026, 7, 13, 9, 30, 0, TimeSpan.Zero);
+        var repositories = Enumerable.Range(0, repositoryCount)
+            .Select(index => Descriptor("Plugins", $"Interrupted-{index:D4}"))
+            .ToArray();
+        var persistedResults = repositories
+            .Select(repository => new PersistedRepositoryResult
+            {
+                Name = repository.Name,
+                Category = repository.Category,
+                Path = repository.Path,
+                RemoteUrl = repository.RemoteUrl ?? string.Empty,
+                Status = RepositoryResultStatus.Updated,
+                NewCommitsCount = 1,
+                ElapsedMilliseconds = 125,
+                CompletedAt = completedAt,
+                LogLines = ["persisted background checkpoint"]
+            })
+            .ToList();
+        var store = new FakeRunStateStore
+        {
+            LoadedState = new PersistedRunState
+            {
+                LibraryRoot = TestRoot,
+                Status = PersistedRunStatus.Running,
+                StartedAt = completedAt.AddMinutes(-2),
+                CompletedRepositories = repositoryCount,
+                TotalRepositories = repositoryCount,
+                Message = "Completed persisted repositories.",
+                RepositoryResults = persistedResults
+            }
+        };
+        var service = new FakeGitPullerSyncService(
+            LoadResult(new GitPullerOptions(), repositories, ["Plugins"]));
+        var viewModel = new MainShellViewModel(TestRoot, service, runStateStore: store);
+        Task? initializeTask = null;
+        var callingThreadId = 0;
+        var callingThread = new Thread(() =>
+        {
+            callingThreadId = Environment.CurrentManagedThreadId;
+            initializeTask = viewModel.InitializeAsync();
+        });
+
+        callingThread.Start();
+        Assert.True(callingThread.Join(TimeSpan.FromSeconds(5)));
+        await Assert.IsAssignableFrom<Task>(initializeTask).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var interrupted = Assert.Single(store.SavedStates);
+        Assert.Equal(PersistedRunStatus.Interrupted, interrupted.Status);
+        Assert.Equal(repositoryCount, interrupted.RepositoryResults.Count);
+        Assert.Equal(repositoryCount, viewModel.RepositoryResults.Count);
+        Assert.NotEqual(0, store.SaveThreadId);
+        Assert.NotEqual(callingThreadId, store.SaveThreadId);
+    }
+
+    [Fact]
     public async Task InitializeAsync_RestoresCanceledRunStateAsCanceled()
     {
         var canceledAt = new DateTimeOffset(2026, 5, 30, 11, 20, 0, TimeSpan.Zero);
@@ -2547,8 +2824,7 @@ public sealed class MainShellViewModelTests
             launcher: new FakeFileSystemLauncher());
 
         var runTask = viewModel.RunSyncAsync();
-        dispatcher.FlushAll();
-        await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await FlushUntilCompletedAsync(runTask, dispatcher);
 
         Assert.Contains(GitPullerReportWriter.LatestReportFileName, viewModel.RunStatusMessage, StringComparison.Ordinal);
         Assert.Equal(latestReportPath, viewModel.LatestReportPath);
@@ -2556,8 +2832,7 @@ public sealed class MainShellViewModelTests
         Assert.True(viewModel.RetrySelectedCommand.CanExecute(null));
 
         var retryTask = viewModel.RetrySelectedAsync();
-        dispatcher.FlushAll();
-        await retryTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await FlushUntilCompletedAsync(retryTask, dispatcher);
 
         Assert.Contains("Retry completed: QueuedRepo", viewModel.RunStatusMessage, StringComparison.Ordinal);
         Assert.Equal("1 of 1 repositories completed", viewModel.RunProgressText);
@@ -2737,6 +3012,42 @@ public sealed class MainShellViewModelTests
         Assert.Equal(runnerLatestReportPath, result.LatestReportPath);
         Assert.Equal(runnerRunReportPath, result.RunReportPath);
         Assert.Contains("Report writer failed", result.WarningMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CoreGitPullerSyncService_RetryRepositoriesAsync_ForwardsBatchContractUnchanged()
+    {
+        var request = new GitPullerRunRequest(
+            new GitPullerOptions(),
+            new RepositoryInventory(TestRoot, []));
+        var expected = new GitPullerRunResult
+        {
+            StartedAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow,
+            WasCanceled = true,
+            RepositoryResults = []
+        };
+        var runner = new FakeGitPullerRunner(expected);
+        var service = new CoreGitPullerSyncService(gitPullerRunner: runner);
+        var progress = new CapturingProgress();
+        using var cancellationTokenSource = new CancellationTokenSource();
+        var repositoryPaths = new[]
+        {
+            Path.Combine(TestRoot, "First"),
+            Path.Combine(TestRoot, "Second")
+        };
+
+        var actual = await service.RetryRepositoriesAsync(
+            request,
+            repositoryPaths,
+            progress,
+            cancellationTokenSource.Token);
+
+        Assert.Same(expected, actual);
+        Assert.Same(request, runner.RetryRequest);
+        Assert.Equal(repositoryPaths, runner.RetryRepositoryPaths);
+        Assert.Same(progress, runner.RetryProgress);
+        Assert.Equal(cancellationTokenSource.Token, runner.RetryCancellationToken);
     }
 
     [Theory]
@@ -3066,11 +3377,11 @@ public sealed class MainShellViewModelTests
     }
 
     [Fact]
-    public async Task RetrySelectedIssuesAsync_RetriesSelectedRetryableResultsSequentially()
+    public async Task RetrySelectedIssuesAsync_UsesOneInventoryOrderedBatchAndPersistsAllResults()
     {
         var first = Descriptor("Plugins", "First");
         var second = Descriptor("Plugins", "Second");
-        var service = new FakeGitPullerSyncService(LoadResult(first, second));
+        var service = new FakeGitPullerSyncService(LoadResult(second, first));
         service.RunAllAsyncHandler = (_, _, _) => Task.FromResult(new GitPullerRunResult
         {
             StartedAt = DateTimeOffset.UtcNow,
@@ -3090,14 +3401,23 @@ public sealed class MainShellViewModelTests
             ]
         });
 
-        var retryOrder = new List<string>();
-        service.RetryRepositoryAsyncHandler = (_, repoPath, _, _) =>
+        IReadOnlyList<string>? requestedPaths = null;
+        service.RetryRepositoriesAsyncHandler = (_, repositoryPaths, progress, _) =>
         {
-            retryOrder.Add(Path.GetFileName(repoPath));
-            var descriptor = string.Equals(repoPath, first.Path, StringComparison.OrdinalIgnoreCase)
-                ? first
-                : second;
-            return Task.FromResult(RepoResultFor(descriptor, failed: false, newCommits: 1, diagnostic: null));
+            requestedPaths = repositoryPaths.ToArray();
+            var firstResult = RepoResultFor(first, failed: false, newCommits: 1, diagnostic: null);
+            var secondResult = RepoResultFor(second, failed: false, newCommits: 1, diagnostic: null);
+            var result = new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = [secondResult, firstResult]
+            };
+            progress?.Report(GitPullerProgressEvent.RunStarted(2));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(first, firstResult, 2, 1));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(second, secondResult, 2, 2));
+            progress?.Report(GitPullerProgressEvent.RunCompleted(result));
+            return Task.FromResult(result);
         };
 
         var runStateStore = new FakeRunStateStore();
@@ -3109,11 +3429,16 @@ public sealed class MainShellViewModelTests
 
         await viewModel.RetrySelectedIssuesAsync();
 
-        Assert.Equal(["First", "Second"], retryOrder);
+        Assert.Equal(1, service.RetryRepositoriesCallCount);
+        Assert.Equal(0, service.RetryCallCount);
+        Assert.Equal([second.Path, first.Path], requestedPaths);
         Assert.All(viewModel.RepositoryResults, result => Assert.Equal(RepositoryResultStatus.Updated, result.Status));
         Assert.Contains("Retried 2 repositories", viewModel.RunStatusMessage, StringComparison.Ordinal);
         Assert.Equal(0, viewModel.SelectedRetryIssueCount);
         Assert.Equal(PersistedRunStatus.Completed, runStateStore.SavedStates[^1].Status);
+        Assert.All(
+            runStateStore.SavedStates[^1].RepositoryResults,
+            result => Assert.Equal(RepositoryResultStatus.Updated, result.Status));
     }
 
     [Fact]
@@ -3141,11 +3466,19 @@ public sealed class MainShellViewModelTests
             ]
         });
 
-        var retryOrder = new List<string>();
-        service.RetryRepositoryAsyncHandler = (_, repoPath, _, _) =>
+        IReadOnlyList<string>? requestedPaths = null;
+        service.RetryRepositoriesAsyncHandler = (_, repositoryPaths, progress, _) =>
         {
-            retryOrder.Add(Path.GetFileName(repoPath));
-            return Task.FromResult(RepoResultFor(second, failed: false, newCommits: 1, diagnostic: null));
+            requestedPaths = repositoryPaths.ToArray();
+            var retryResult = RepoResultFor(second, failed: false, newCommits: 1, diagnostic: null);
+            var result = new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = [retryResult]
+            };
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(second, retryResult, 1, 1));
+            return Task.FromResult(result);
         };
 
         var viewModel = new MainShellViewModel(TestRoot, service);
@@ -3155,12 +3488,140 @@ public sealed class MainShellViewModelTests
 
         await viewModel.RetrySelectedIssuesAsync();
 
-        Assert.Equal(["Second"], retryOrder);
+        Assert.Equal([second.Path], requestedPaths);
+        Assert.Equal(1, service.RetryRepositoriesCallCount);
+        Assert.Equal(0, service.RetryCallCount);
         Assert.Equal(RepositoryResultStatus.Failed, viewModel.RepositoryResults.Single(result => result.Path == first.Path).Status);
         Assert.Equal(RepositoryResultStatus.Updated, viewModel.RepositoryResults.Single(result => result.Path == second.Path).Status);
         Assert.Equal(1, viewModel.RetryableCount);
         Assert.Equal(0, viewModel.SelectedRetryIssueCount);
         Assert.Contains("1 retryable issue", viewModel.RunStatusMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RetrySelectedIssuesAsync_IsolatesRepositoryFailureAndPersistsSiblingSuccess()
+    {
+        var first = Descriptor("Plugins", "First");
+        var second = Descriptor("Plugins", "Second");
+        var service = new FakeGitPullerSyncService(LoadResult(first, second));
+        service.RunAllAsyncHandler = (_, _, _) => Task.FromResult(new GitPullerRunResult
+        {
+            StartedAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow,
+            RepositoryResults =
+            [
+                RepoResultFor(
+                    first,
+                    failed: true,
+                    newCommits: 0,
+                    Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error)),
+                RepoResultFor(
+                    second,
+                    failed: true,
+                    newCommits: 0,
+                    Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error))
+            ]
+        });
+        service.RetryRepositoriesAsyncHandler = (_, repositoryPaths, progress, _) =>
+        {
+            Assert.Equal(2, repositoryPaths.Count);
+            var succeeded = RepoResultFor(first, failed: false, newCommits: 1, diagnostic: null);
+            var failed = RepoResultFor(
+                second,
+                failed: true,
+                newCommits: 0,
+                Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error));
+            var result = new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = [succeeded, failed]
+            };
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(first, succeeded, 2, 1));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(second, failed, 2, 2));
+            return Task.FromResult(result);
+        };
+
+        var runStateStore = new FakeRunStateStore();
+        var viewModel = new MainShellViewModel(TestRoot, service, runStateStore: runStateStore);
+        await viewModel.RunSyncAsync();
+        viewModel.SelectedResultFilter = RepositoryResultFilter.Retryable;
+        runStateStore.SavedStates.Clear();
+
+        await viewModel.RetrySelectedIssuesAsync();
+
+        Assert.Equal(1, service.RetryRepositoriesCallCount);
+        Assert.Equal(RepositoryResultStatus.Updated, viewModel.RepositoryResults.Single(result => result.Path == first.Path).Status);
+        Assert.Equal(RepositoryResultStatus.Failed, viewModel.RepositoryResults.Single(result => result.Path == second.Path).Status);
+        Assert.Equal(1, viewModel.SelectedRetryIssueCount);
+        Assert.Contains("1 retryable issue", viewModel.RunStatusMessage, StringComparison.Ordinal);
+        var finalState = runStateStore.SavedStates[^1];
+        Assert.Equal(PersistedRunStatus.Completed, finalState.Status);
+        Assert.Equal(RepositoryResultStatus.Updated, finalState.RepositoryResults.Single(result => result.Path == first.Path).Status);
+        Assert.Equal(RepositoryResultStatus.Failed, finalState.RepositoryResults.Single(result => result.Path == second.Path).Status);
+    }
+
+    [Fact]
+    public async Task RetrySelectedIssuesAsync_CanceledBatchPreservesCompletedResultAndPersistsPartialState()
+    {
+        var first = Descriptor("Plugins", "First");
+        var second = Descriptor("Plugins", "Second");
+        var service = new FakeGitPullerSyncService(LoadResult(first, second));
+        service.RunAllAsyncHandler = (_, _, _) => Task.FromResult(new GitPullerRunResult
+        {
+            StartedAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow,
+            RepositoryResults =
+            [
+                RepoResultFor(
+                    first,
+                    failed: true,
+                    newCommits: 0,
+                    Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error)),
+                RepoResultFor(
+                    second,
+                    failed: true,
+                    newCommits: 0,
+                    Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error))
+            ]
+        });
+        service.RetryRepositoriesAsyncHandler = (_, repositoryPaths, progress, _) =>
+        {
+            Assert.Equal(2, repositoryPaths.Count);
+            var completed = RepoResultFor(first, failed: false, newCommits: 1, diagnostic: null);
+            progress?.Report(GitPullerProgressEvent.RunStarted(2));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(first, completed, 2, 1));
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                WasCanceled = true,
+                RepositoryResults = [completed]
+            });
+        };
+
+        var runStateStore = new FakeRunStateStore();
+        var viewModel = new MainShellViewModel(TestRoot, service, runStateStore: runStateStore);
+        await viewModel.RunSyncAsync();
+        viewModel.SelectedResultFilter = RepositoryResultFilter.Retryable;
+        runStateStore.SavedStates.Clear();
+
+        await viewModel.RetrySelectedIssuesAsync();
+
+        Assert.Equal(1, service.RetryRepositoriesCallCount);
+        Assert.False(viewModel.IsRunning);
+        Assert.True(viewModel.HasRunError);
+        Assert.Contains("canceled", viewModel.RunErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(RepositoryResultStatus.Updated, viewModel.RepositoryResults.Single(result => result.Path == first.Path).Status);
+        Assert.Equal(RepositoryResultStatus.Failed, viewModel.RepositoryResults.Single(result => result.Path == second.Path).Status);
+        Assert.Equal(1, viewModel.SelectedRetryIssueCount);
+        var finalState = runStateStore.SavedStates[^1];
+        Assert.Equal(PersistedRunStatus.Canceled, finalState.Status);
+        Assert.Equal(1, finalState.CompletedRepositories);
+        Assert.Equal(2, finalState.TotalRepositories);
+        Assert.Equal(2, finalState.RepositoryResults.Count);
+        Assert.Equal(RepositoryResultStatus.Updated, finalState.RepositoryResults.Single(result => result.Path == first.Path).Status);
+        Assert.Equal(RepositoryResultStatus.Failed, finalState.RepositoryResults.Single(result => result.Path == second.Path).Status);
     }
 
     [Fact]
@@ -3287,6 +3748,388 @@ public sealed class MainShellViewModelTests
         Assert.Equal(1, viewModel.RunProgressCompleted);
         Assert.Equal(1, viewModel.RunProgressTotal);
         Assert.Equal("1 of 1 repositories completed", viewModel.RunProgressText);
+    }
+
+    [Theory]
+    [InlineData(108)]
+    [InlineData(1000)]
+    public async Task InitializeAsync_BulkRestoresPersistedRowsWithOneProjectionAndTreeRefresh(int repositoryCount)
+    {
+        var completedAt = new DateTimeOffset(2026, 7, 13, 9, 30, 0, TimeSpan.Zero);
+        var repositories = Enumerable.Range(0, repositoryCount)
+            .Select(index => Descriptor("Plugins", $"Restore-{index:D4}"))
+            .ToArray();
+        var persistedResults = repositories
+            .Select(repository => new PersistedRepositoryResult
+            {
+                Name = repository.Name,
+                Category = repository.Category,
+                Path = repository.Path,
+                RemoteUrl = repository.RemoteUrl ?? string.Empty,
+                Status = RepositoryResultStatus.Updated,
+                NewCommitsCount = 1,
+                ElapsedMilliseconds = 125,
+                CompletedAt = completedAt,
+                LogLines = ["fast-forwarded simulated repository"]
+            })
+            .ToList();
+        var store = new FakeRunStateStore
+        {
+            LoadedState = new PersistedRunState
+            {
+                LibraryRoot = TestRoot,
+                Status = PersistedRunStatus.Completed,
+                StartedAt = completedAt.AddMinutes(-1),
+                CompletedAt = completedAt,
+                CompletedRepositories = repositoryCount,
+                TotalRepositories = repositoryCount,
+                Message = "Sync completed.",
+                RepositoryResults = persistedResults
+            }
+        };
+        var service = new FakeGitPullerSyncService(
+            LoadResult(new GitPullerOptions(), repositories, ["Plugins"]));
+        var viewModel = new MainShellViewModel(TestRoot, service, runStateStore: store);
+        var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        var changedProperties = new List<string>();
+        viewModel.RepositoryResults.CollectionChanged += (_, args) => collectionActions.Add(args.Action);
+        viewModel.PropertyChanged += TrackChangedProperty(changedProperties);
+
+        await viewModel.InitializeAsync();
+
+        Assert.Equal(repositoryCount, viewModel.RepositoryResults.Count);
+        Assert.Equal(
+            [System.Collections.Specialized.NotifyCollectionChangedAction.Reset],
+            collectionActions);
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.VisibleResults)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.VisibleResultCount)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.ResultSummary)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.CategoryNavigationItems)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.RepositoryTreeNodes)));
+    }
+
+    [Fact]
+    public async Task RunStateStore_LoadAsync_ExecutesLegacyLoadOffCallingThread()
+    {
+        var store = new FakeRunStateStore();
+        Task<PersistedRunState?>? loadTask = null;
+        var callingThreadId = 0;
+        var callingThread = new Thread(() =>
+        {
+            callingThreadId = Environment.CurrentManagedThreadId;
+            loadTask = ((IRunStateStore)store).LoadAsync(TestRoot);
+        });
+
+        callingThread.Start();
+        Assert.True(callingThread.Join(TimeSpan.FromSeconds(5)));
+        await Assert.IsAssignableFrom<Task<PersistedRunState?>>(loadTask);
+
+        Assert.NotEqual(0, store.LoadThreadId);
+        Assert.NotEqual(callingThreadId, store.LoadThreadId);
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_CompleteProgress_DoesNotReplayIdenticalFinalRows()
+    {
+        var repositories = new[]
+        {
+            Descriptor("Plugins", "FirstComplete"),
+            Descriptor("Tools", "SecondComplete")
+        };
+        var progressResults = repositories
+            .Select(repository => RepoResultFor(repository, failed: false, newCommits: 2, diagnostic: null))
+            .ToArray();
+        var finalResults = repositories
+            .Select(repository => RepoResultFor(repository, failed: false, newCommits: 2, diagnostic: null))
+            .ToArray();
+        var service = new FakeGitPullerSyncService(LoadResult(repositories));
+        RepositoryResultViewModel[] progressRows = [];
+        MainShellViewModel? viewModel = null;
+        service.RunAllAsyncHandler = (_, progress, _) =>
+        {
+            progress?.Report(GitPullerProgressEvent.RunStarted(repositories.Length));
+            for (var index = 0; index < repositories.Length; index++)
+            {
+                progress?.Report(GitPullerProgressEvent.RepositoryCompleted(
+                    repositories[index],
+                    progressResults[index],
+                    repositories.Length,
+                    index + 1));
+            }
+
+            progressRows = viewModel!.RepositoryResults.ToArray();
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = finalResults
+            });
+        };
+        viewModel = new MainShellViewModel(TestRoot, service);
+        var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        viewModel.RepositoryResults.CollectionChanged += (_, args) => collectionActions.Add(args.Action);
+
+        await viewModel.RunSyncAsync();
+
+        Assert.Equal(
+            [
+                System.Collections.Specialized.NotifyCollectionChangedAction.Add,
+                System.Collections.Specialized.NotifyCollectionChangedAction.Add
+            ],
+            collectionActions);
+        Assert.Same(progressRows[0], viewModel.RepositoryResults[0]);
+        Assert.Same(progressRows[1], viewModel.RepositoryResults[1]);
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_PartialProgress_BulkFillsMissingRowsAndPreservesViewState()
+    {
+        var completedRepository = Descriptor("Plugins", "KeepSelected");
+        var finalOnlyRepository = Descriptor("Plugins", "FinalOnly");
+        var progressResult = RepoResultFor(completedRepository, failed: false, newCommits: 2, diagnostic: null);
+        var matchingFinalResult = RepoResultFor(completedRepository, failed: false, newCommits: 2, diagnostic: null);
+        var finalOnlyResult = RepoResultFor(finalOnlyRepository, failed: false, newCommits: 0, diagnostic: null);
+        var service = new FakeGitPullerSyncService(LoadResult(completedRepository, finalOnlyRepository));
+        MainShellViewModel? viewModel = null;
+        RepositoryResultViewModel? progressRow = null;
+        service.RunAllAsyncHandler = (_, progress, _) =>
+        {
+            progress?.Report(GitPullerProgressEvent.RunStarted(2));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(
+                completedRepository,
+                progressResult,
+                totalRepositories: 2,
+                completedRepositories: 1));
+            progressRow = Assert.Single(viewModel!.RepositoryResults);
+            viewModel.SelectedFolderNode = Assert.Single(
+                viewModel.RepositoryTreeNodes,
+                node => string.Equals(node.FullCategoryName, "Plugins", StringComparison.Ordinal));
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = [matchingFinalResult, finalOnlyResult]
+            });
+        };
+        viewModel = new MainShellViewModel(TestRoot, service)
+        {
+            SelectedResultFilter = RepositoryResultFilter.Updated,
+            RepositorySearchText = "KeepSelected"
+        };
+        var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        viewModel.RepositoryResults.CollectionChanged += (_, args) => collectionActions.Add(args.Action);
+
+        await viewModel.RunSyncAsync();
+
+        Assert.Equal(
+            [
+                System.Collections.Specialized.NotifyCollectionChangedAction.Add,
+                System.Collections.Specialized.NotifyCollectionChangedAction.Reset
+            ],
+            collectionActions);
+        Assert.Equal(2, viewModel.RepositoryResults.Count);
+        Assert.Same(progressRow, viewModel.RepositoryResults.Single(result => result.Path == completedRepository.Path));
+        Assert.Same(progressRow, viewModel.SelectedResult);
+        Assert.Equal(RepositoryResultFilter.Updated, viewModel.SelectedResultFilter);
+        Assert.Equal("KeepSelected", viewModel.RepositorySearchText);
+        Assert.Equal("Plugins", viewModel.SelectedFolderNode?.FullCategoryName);
+        Assert.Same(progressRow, Assert.Single(viewModel.VisibleResults));
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_FinalOnly_UsesOneBatchAndOneDerivedRefresh()
+    {
+        var repositories = new[]
+        {
+            Descriptor("Plugins", "FinalFirst"),
+            Descriptor("Tools", "FinalSecond")
+        };
+        var finalResults = repositories
+            .Select(repository => RepoResultFor(repository, failed: false, newCommits: 1, diagnostic: null))
+            .ToArray();
+        var service = new FakeGitPullerSyncService(LoadResult(repositories));
+        var changedProperties = new List<string>();
+        service.RunAllAsyncHandler = (_, _, _) =>
+        {
+            changedProperties.Clear();
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = finalResults
+            });
+        };
+        var viewModel = new MainShellViewModel(TestRoot, service);
+        var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        viewModel.RepositoryResults.CollectionChanged += (_, args) => collectionActions.Add(args.Action);
+        viewModel.PropertyChanged += TrackChangedProperty(changedProperties);
+
+        await viewModel.RunSyncAsync();
+
+        Assert.Equal(
+            [System.Collections.Specialized.NotifyCollectionChangedAction.Reset],
+            collectionActions);
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.VisibleResults)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.CategoryNavigationItems)));
+        Assert.Equal(1, changedProperties.Count(name => name == nameof(MainShellViewModel.RepositoryTreeNodes)));
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_FinalBatch_ReplacesOnlyChangedImmutableRows()
+    {
+        var unchangedRepository = Descriptor("Plugins", "Unchanged");
+        var changedRepository = Descriptor("Tools", "Changed");
+        var initialUnchanged = RepoResultFor(unchangedRepository, failed: false, newCommits: 1, diagnostic: null);
+        var initialChanged = RepoResultFor(changedRepository, failed: false, newCommits: 1, diagnostic: null);
+        var finalUnchanged = RepoResultFor(unchangedRepository, failed: false, newCommits: 1, diagnostic: null);
+        var finalChanged = RepoResultFor(changedRepository, failed: false, newCommits: 4, diagnostic: null);
+        var service = new FakeGitPullerSyncService(LoadResult(unchangedRepository, changedRepository));
+        RepositoryResultViewModel[] progressRows = [];
+        MainShellViewModel? viewModel = null;
+        service.RunAllAsyncHandler = (_, progress, _) =>
+        {
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(unchangedRepository, initialUnchanged, 2, 1));
+            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(changedRepository, initialChanged, 2, 2));
+            progressRows = viewModel!.RepositoryResults.ToArray();
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = [finalUnchanged, finalChanged]
+            });
+        };
+        viewModel = new MainShellViewModel(TestRoot, service);
+
+        await viewModel.RunSyncAsync();
+
+        Assert.Same(progressRows[0], viewModel.RepositoryResults.Single(result => result.Path == unchangedRepository.Path));
+        var replacement = viewModel.RepositoryResults.Single(result => result.Path == changedRepository.Path);
+        Assert.NotSame(progressRows[1], replacement);
+        Assert.Equal(4, replacement.NewCommitsCount);
+    }
+
+    [Fact]
+    public void RepositoryResults_KeepNativeListViewVirtualizationAndFolderExpansionRestoration()
+    {
+        var xaml = ReadRepositoryFile("GitPuller.WinUI", "Views", "MainPage.xaml");
+        var codeBehind = ReadRepositoryFile("GitPuller.WinUI", "Views", "MainPage.xaml.cs");
+
+        Assert.Contains("<ListView", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"RepositoryResultsListView\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("ItemsSource=\"{Binding VisibleResults}\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("x:Name=\"RepositoryResultsItemsControl\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("var expandedFolderNames = GetExpandedFolderNames();", codeBehind, StringComparison.Ordinal);
+        Assert.Contains("expandedFolderNames.Contains(folderNode.FullCategoryName)", codeBehind, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_SameTick108Events_CoalescesUiDrainAndCheckpointsFinalState()
+    {
+        const int repositoryCount = 108;
+        var repositories = Enumerable.Range(0, repositoryCount)
+            .Select(index => Descriptor("Plugins", $"Burst-{index:D3}"))
+            .ToArray();
+        var progressResults = repositories
+            .Select(repository => RepoResultFor(repository, failed: false, newCommits: 1, diagnostic: null))
+            .ToArray();
+        var finalResults = repositories
+            .Select(repository => RepoResultFor(repository, failed: false, newCommits: 1, diagnostic: null))
+            .ToArray();
+        var service = new FakeGitPullerSyncService(
+            LoadResult(new GitPullerOptions(), repositories, ["Plugins"]));
+        var burstReported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.RunAllAsyncHandler = (_, progress, _) =>
+        {
+            progress?.Report(GitPullerProgressEvent.RunStarted(repositoryCount));
+            for (var index = 0; index < repositoryCount; index++)
+            {
+                progress?.Report(GitPullerProgressEvent.RepositoryStarted(
+                    repositories[index],
+                    repositoryCount,
+                    index));
+                progress?.Report(GitPullerProgressEvent.RepositoryCompleted(
+                    repositories[index],
+                    progressResults[index],
+                    repositoryCount,
+                    index + 1));
+            }
+
+            burstReported.TrySetResult();
+
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = finalResults
+            });
+        };
+        var store = new FakeRunStateStore();
+        var writer = new RunStateCheckpointWriter(store);
+        var dispatcher = new QueuedViewModelDispatcher();
+        var viewModel = new MainShellViewModel(
+            TestRoot,
+            service,
+            dispatcher,
+            runStateStore: store,
+            runStateCheckpointWriter: writer);
+        var changedProperties = new List<string>();
+        var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+        viewModel.PropertyChanged += TrackChangedProperty(changedProperties);
+        viewModel.RepositoryResults.CollectionChanged += (_, args) => collectionActions.Add(args.Action);
+
+        var runTask = viewModel.RunSyncAsync();
+        await burstReported.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await FlushUntilCompletedAsync(runTask, dispatcher);
+
+        Assert.Equal(repositoryCount, viewModel.RepositoryResults.Count);
+        Assert.Equal(1, collectionActions.Count(action => action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset));
+        Assert.True(dispatcher.EnqueueCallCount <= 2, $"Expected at most two dispatcher enqueues, got {dispatcher.EnqueueCallCount}.");
+        Assert.True(
+            changedProperties.Count(name => name == nameof(MainShellViewModel.VisibleResults)) <= 3,
+            "VisibleResults notifications were not coalesced.");
+        Assert.True(
+            changedProperties.Count(name => name == nameof(MainShellViewModel.RunProgressCompleted)) <= 3,
+            "Progress notifications were not reduced by at least 80%.");
+        Assert.InRange(store.SavedStates.Count, 2, 25);
+        Assert.Equal(PersistedRunStatus.Running, store.SavedStates[0].Status);
+        var finalState = store.SavedStates[^1];
+        Assert.Equal(PersistedRunStatus.Completed, finalState.Status);
+        Assert.Equal(repositoryCount, finalState.RepositoryResults.Count);
+
+        await viewModel.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_RepositoryStartedBurst_PerformsNoExtraPhysicalRunningSave()
+    {
+        var repository = Descriptor("Plugins", "StartedOnly");
+        var service = new FakeGitPullerSyncService(LoadResult(repository));
+        service.RunAllAsyncHandler = (_, progress, _) =>
+        {
+            progress?.Report(GitPullerProgressEvent.RunStarted(108));
+            for (var index = 0; index < 108; index++)
+            {
+                progress?.Report(GitPullerProgressEvent.RepositoryStarted(repository, 108, 0));
+            }
+
+            return Task.FromResult(new GitPullerRunResult
+            {
+                StartedAt = DateTimeOffset.UtcNow,
+                CompletedAt = DateTimeOffset.UtcNow,
+                RepositoryResults = []
+            });
+        };
+        var store = new FakeRunStateStore();
+        var dispatcher = new QueuedViewModelDispatcher();
+        var viewModel = new MainShellViewModel(TestRoot, service, dispatcher, runStateStore: store);
+
+        var runTask = viewModel.RunSyncAsync();
+        await FlushUntilCompletedAsync(runTask, dispatcher);
+
+        Assert.Single(store.SavedStates, state => state.Status == PersistedRunStatus.Running);
+        Assert.Equal(PersistedRunStatus.Completed, store.SavedStates[^1].Status);
+
+        await viewModel.DisposeAsync();
     }
 
     private static MainShellViewModel CreateViewModel(
@@ -3585,6 +4428,21 @@ public sealed class MainShellViewModelTests
         };
     }
 
+    private static async Task FlushUntilCompletedAsync(
+        Task operation,
+        QueuedViewModelDispatcher dispatcher)
+    {
+        var timeoutAt = DateTime.UtcNow.AddSeconds(5);
+        while (!operation.IsCompleted && DateTime.UtcNow < timeoutAt)
+        {
+            dispatcher.FlushAll();
+            await Task.Delay(1);
+        }
+
+        dispatcher.FlushAll();
+        await operation.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static string ReadRepositoryFile(params string[] relativeSegments)
     {
         return File.ReadAllText(RepositoryPath(relativeSegments));
@@ -3736,16 +4594,18 @@ public sealed class MainShellViewModelTests
         public bool ThrowOnSave { get; set; }
         public int? ThrowOnSaveCall { get; set; }
         public int SaveCallCount { get; private set; }
+        public int LoadCallCount { get; private set; }
         public bool RespectCancellationOnSave { get; set; }
         public Action? BeforeSaveFailure { get; set; }
         public Action? AfterSuccessfulSave { get; set; }
 
         public Task<LibraryConfig> LoadAsync(string libraryRoot, CancellationToken cancellationToken)
         {
+            LoadCallCount++;
             return Task.FromResult(CloneConfig(PersistedConfig));
         }
 
-        public Task SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
+        public Task<LibraryConfig> SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
         {
             if (RespectCancellationOnSave)
             {
@@ -3761,7 +4621,7 @@ public sealed class MainShellViewModelTests
 
             PersistedConfig = CloneConfig(config);
             AfterSuccessfulSave?.Invoke();
-            return Task.CompletedTask;
+            return Task.FromResult(CloneConfig(PersistedConfig));
         }
 
         private static LibraryConfig CloneConfig(LibraryConfig config)
@@ -3932,6 +4792,8 @@ public sealed class MainShellViewModelTests
         public int LoadCallCount { get; private set; }
         public int SaveCallCount { get; private set; }
         public bool ThrowOnSave { get; set; }
+        public List<CancellationToken> SaveCancellationTokens { get; } = [];
+        public Action<AppSettings, CancellationToken>? BeforeSave { get; set; }
 
         public Task<AppSettings> LoadAsync(CancellationToken cancellationToken)
         {
@@ -3942,6 +4804,8 @@ public sealed class MainShellViewModelTests
         public Task SaveAsync(AppSettings settings, CancellationToken cancellationToken)
         {
             SaveCallCount++;
+            SaveCancellationTokens.Add(cancellationToken);
+            BeforeSave?.Invoke(settings, cancellationToken);
             if (ThrowOnSave)
             {
                 throw new InvalidOperationException("Injected app settings save failure.");
@@ -3957,14 +4821,18 @@ public sealed class MainShellViewModelTests
     {
         public PersistedRunState? LoadedState { get; set; }
         public List<PersistedRunState> SavedStates { get; } = [];
+        public int LoadThreadId { get; private set; }
+        public int SaveThreadId { get; private set; }
 
         public PersistedRunState? Load(string libraryRoot)
         {
+            LoadThreadId = Environment.CurrentManagedThreadId;
             return LoadedState;
         }
 
         public void Save(PersistedRunState state)
         {
+            SaveThreadId = Environment.CurrentManagedThreadId;
             SavedStates.Add(state);
         }
     }
@@ -3997,6 +4865,11 @@ public sealed class MainShellViewModelTests
             this.runResult = runResult;
         }
 
+        public GitPullerRunRequest? RetryRequest { get; private set; }
+        public IReadOnlyList<string>? RetryRepositoryPaths { get; private set; }
+        public IProgress<GitPullerProgressEvent>? RetryProgress { get; private set; }
+        public CancellationToken RetryCancellationToken { get; private set; }
+
         public Task<GitPullerRunResult> RunAllAsync(
             GitPullerRunRequest request,
             IProgress<GitPullerProgressEvent>? progress,
@@ -4012,6 +4885,19 @@ public sealed class MainShellViewModelTests
             CancellationToken cancellationToken)
         {
             throw new NotSupportedException();
+        }
+
+        public Task<GitPullerRunResult> RetryRepositoriesAsync(
+            GitPullerRunRequest previousRunRequest,
+            IReadOnlyCollection<string> repositoryPaths,
+            IProgress<GitPullerProgressEvent>? progress,
+            CancellationToken cancellationToken)
+        {
+            RetryRequest = previousRunRequest;
+            RetryRepositoryPaths = repositoryPaths.ToArray();
+            RetryProgress = progress;
+            RetryCancellationToken = cancellationToken;
+            return Task.FromResult(runResult);
         }
     }
 
@@ -4045,37 +4931,59 @@ public sealed class MainShellViewModelTests
 
     private sealed class QueuedViewModelDispatcher : IViewModelDispatcher
     {
+        private readonly object gate = new();
         private readonly Queue<Action> actions = new();
+        private int enqueueCallCount;
+        public int EnqueueCallCount => Volatile.Read(ref enqueueCallCount);
 
         public void Enqueue(Action action)
         {
-            actions.Enqueue(action);
+            Interlocked.Increment(ref enqueueCallCount);
+            lock (gate)
+            {
+                actions.Enqueue(action);
+            }
         }
 
         public Task EnqueueAsync(Action action)
         {
+            Interlocked.Increment(ref enqueueCallCount);
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            actions.Enqueue(() =>
+            lock (gate)
             {
-                try
+                actions.Enqueue(() =>
                 {
-                    action();
-                    completion.SetResult();
-                }
-                catch (Exception ex)
-                {
-                    completion.SetException(ex);
-                }
-            });
+                    try
+                    {
+                        action();
+                        completion.SetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        completion.SetException(ex);
+                    }
+                });
+            }
 
             return completion.Task;
         }
 
         public void FlushAll()
         {
-            while (actions.Count > 0)
+            while (true)
             {
-                actions.Dequeue()();
+                Action? action;
+                lock (gate)
+                {
+                    action = actions.Count == 0 ? null : actions.Dequeue();
+                }
+
+                if (action is null)
+                {
+                    return;
+                }
+
+                action();
             }
         }
     }
@@ -4088,6 +4996,9 @@ public sealed class MainShellViewModelTests
         private int loadCallCount;
         private int runAllCallCount;
         private int retryCallCount;
+        private int retryRepositoriesCallCount;
+        private int activateCallCount;
+        private int discardCandidateCallCount;
 
         public FakeGitPullerSyncService(GitPullerLibraryLoadResult loadResult)
         {
@@ -4097,9 +5008,14 @@ public sealed class MainShellViewModelTests
         public Func<string, CancellationToken, Task<GitPullerLibraryLoadResult>>? LoadLibraryAsyncHandler { get; set; }
         public Func<GitPullerRunRequest, IProgress<GitPullerProgressEvent>?, CancellationToken, Task<GitPullerRunResult>>? RunAllAsyncHandler { get; set; }
         public Func<GitPullerRunRequest, string, IProgress<GitPullerProgressEvent>?, CancellationToken, Task<RepoResult>>? RetryRepositoryAsyncHandler { get; set; }
+        public Func<GitPullerRunRequest, IReadOnlyCollection<string>, IProgress<GitPullerProgressEvent>?, CancellationToken, Task<GitPullerRunResult>>? RetryRepositoriesAsyncHandler { get; set; }
+        public Func<GitPullerLibraryLoadResult, bool>? TryActivateLibraryHandler { get; set; }
         public int LoadCallCount => loadCallCount;
         public int RunAllCallCount => runAllCallCount;
         public int RetryCallCount => retryCallCount;
+        public int RetryRepositoriesCallCount => retryRepositoriesCallCount;
+        public int ActivateCallCount => activateCallCount;
+        public int DiscardCandidateCallCount => discardCandidateCallCount;
 
         public string GetDefaultLibraryRoot()
         {
@@ -4111,6 +5027,17 @@ public sealed class MainShellViewModelTests
             Interlocked.Increment(ref loadCallCount);
             return LoadLibraryAsyncHandler?.Invoke(libraryRoot, cancellationToken)
                 ?? Task.FromResult(loadResult);
+        }
+
+        public bool TryActivateLibrary(GitPullerLibraryLoadResult candidate)
+        {
+            Interlocked.Increment(ref activateCallCount);
+            return TryActivateLibraryHandler?.Invoke(candidate) ?? true;
+        }
+
+        public void DiscardLibraryCandidate(GitPullerLibraryLoadResult candidate)
+        {
+            Interlocked.Increment(ref discardCandidateCallCount);
         }
 
         public Task<GitPullerRunResult> RunAllAsync(
@@ -4135,6 +5062,21 @@ public sealed class MainShellViewModelTests
             Interlocked.Increment(ref retryCallCount);
             return RetryRepositoryAsyncHandler?.Invoke(previousRunRequest, repoPath, progress, cancellationToken)
                 ?? Task.FromResult(new RepoResult { Path = repoPath, Name = Path.GetFileName(repoPath) });
+        }
+
+        public Task<GitPullerRunResult> RetryRepositoriesAsync(
+            GitPullerRunRequest previousRunRequest,
+            IReadOnlyCollection<string> repositoryPaths,
+            IProgress<GitPullerProgressEvent>? progress,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref retryRepositoriesCallCount);
+            return RetryRepositoriesAsyncHandler?.Invoke(
+                    previousRunRequest,
+                    repositoryPaths,
+                    progress,
+                    cancellationToken)
+                ?? Task.FromResult(new GitPullerRunResult { RepositoryResults = [] });
         }
 
         public Task WaitForFirstRepositoryCompletionAsync()

@@ -20,6 +20,8 @@ public sealed class RepoResult
 public sealed class RepoOperation
 {
     public string Command { get; set; } = string.Empty;
+    public string Category { get; set; } = string.Empty;
+    public string Purpose { get; set; } = string.Empty;
     public string WorkingDirectory { get; set; } = string.Empty;
     public DateTimeOffset StartedAt { get; set; }
     public TimeSpan Elapsed { get; set; }

@@ -1,10 +1,39 @@
 using System.Diagnostics;
+using System.Security;
 using System.Text;
 
 namespace GitPuller;
 
 public sealed class GitRepositoryScanner
 {
+    private const int GitFallbackTimeoutMilliseconds = 10_000;
+
+    private readonly IRepositoryDirectoryEnumerator directoryEnumerator;
+    private readonly IGitCommandExecutor commandExecutor;
+
+    public GitRepositoryScanner()
+        : this(PhysicalRepositoryDirectoryEnumerator.Instance, new GitCommandExecutor())
+    {
+    }
+
+    internal GitRepositoryScanner(IRepositoryDirectoryEnumerator directoryEnumerator)
+        : this(directoryEnumerator, new GitCommandExecutor())
+    {
+    }
+
+    internal GitRepositoryScanner(IGitCommandExecutor commandExecutor)
+        : this(PhysicalRepositoryDirectoryEnumerator.Instance, commandExecutor)
+    {
+    }
+
+    internal GitRepositoryScanner(
+        IRepositoryDirectoryEnumerator directoryEnumerator,
+        IGitCommandExecutor commandExecutor)
+    {
+        this.directoryEnumerator = directoryEnumerator ?? throw new ArgumentNullException(nameof(directoryEnumerator));
+        this.commandExecutor = commandExecutor ?? throw new ArgumentNullException(nameof(commandExecutor));
+    }
+
     public RepositoryInventory ScanLibraryRoot(string libraryRoot)
     {
         return ScanLibraryRoot(libraryRoot, CancellationToken.None);
@@ -12,14 +41,38 @@ public sealed class GitRepositoryScanner
 
     public RepositoryInventory ScanLibraryRoot(string libraryRoot, CancellationToken cancellationToken)
     {
+        var policy = GitRepositoryScanPolicy.Create(libraryRoot, excludedRelativePaths: []);
+        return ScanLibraryRoot(libraryRoot, policy, cancellationToken).Inventory;
+    }
+
+    public RepositoryScanResult ScanLibraryRoot(
+        string libraryRoot,
+        GitRepositoryScanPolicy policy,
+        CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(libraryRoot))
         {
             throw new ArgumentException("Library root is required.", nameof(libraryRoot));
         }
 
+        ArgumentNullException.ThrowIfNull(policy);
         cancellationToken.ThrowIfCancellationRequested();
         var normalizedRoot = Path.GetFullPath(libraryRoot);
-        var repoPaths = GitRepositorySupport.FindGitRepos(normalizedRoot, cancellationToken);
+        policy.EnsureMatchesRoot(normalizedRoot);
+
+        var totalStopwatch = Stopwatch.StartNew();
+        var metrics = new RepositoryScanMetricsBuilder();
+        var discoveryStopwatch = Stopwatch.StartNew();
+        var repoPaths = GitRepositorySupport.FindGitRepos(
+            normalizedRoot,
+            policy,
+            directoryEnumerator,
+            metrics,
+            cancellationToken);
+        discoveryStopwatch.Stop();
+        metrics.DirectoryDiscoveryElapsed = discoveryStopwatch.Elapsed;
+
+        var metadataStopwatch = Stopwatch.StartNew();
         var repositories = new List<RepositoryDescriptor>(repoPaths.Count);
         foreach (var repoPath in repoPaths)
         {
@@ -27,20 +80,53 @@ public sealed class GitRepositoryScanner
             repositories.Add(GitRepositorySupport.CreateRepositoryDescriptor(
                 normalizedRoot,
                 repoPath,
-                TryGetOriginRemoteUrl(repoPath, cancellationToken)));
+                TryGetOriginRemoteUrl(repoPath, metrics, cancellationToken)));
         }
 
-        return new RepositoryInventory(normalizedRoot, repositories);
+        metadataStopwatch.Stop();
+        totalStopwatch.Stop();
+        metrics.MetadataReadElapsed = metadataStopwatch.Elapsed;
+        metrics.TotalElapsed = totalStopwatch.Elapsed;
+        metrics.RepositoriesFound = repositories.Count;
+
+        return new RepositoryScanResult(
+            new RepositoryInventory(normalizedRoot, repositories),
+            metrics.Build());
     }
 
-    private static string? TryGetOriginRemoteUrl(string repoPath, CancellationToken cancellationToken)
+    private string? TryGetOriginRemoteUrl(
+        string repoPath,
+        RepositoryScanMetricsBuilder metrics,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return TryReadOriginRemoteUrlFromGitConfig(repoPath)
-            ?? TryGetOriginRemoteUrlFromGit(repoPath, cancellationToken);
+        var configRemoteUrl = TryReadOriginRemoteUrlFromGitConfig(repoPath, metrics);
+        if (!string.IsNullOrWhiteSpace(configRemoteUrl))
+        {
+            return configRemoteUrl;
+        }
+
+        metrics.GitFallbackAttempts++;
+        var gitRemoteUrl = TryGetOriginRemoteUrlFromGit(
+            repoPath,
+            cancellationToken,
+            out var timedOut);
+        if (timedOut)
+        {
+            metrics.GitFallbackTimeouts++;
+        }
+
+        return gitRemoteUrl;
     }
 
     internal static string? TryReadOriginRemoteUrlFromGitConfig(string repoPath)
+    {
+        return TryReadOriginRemoteUrlFromGitConfig(repoPath, metrics: null);
+    }
+
+    private static string? TryReadOriginRemoteUrlFromGitConfig(
+        string repoPath,
+        RepositoryScanMetricsBuilder? metrics)
     {
         foreach (var configPath in GetCandidateGitConfigPaths(repoPath).Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -51,7 +137,14 @@ public sealed class GitRepositoryScanner
                     continue;
                 }
 
-                var remoteUrl = TryParseOriginRemoteUrl(File.ReadAllText(configPath, Encoding.UTF8));
+                var configText = File.ReadAllText(configPath, Encoding.UTF8);
+                if (metrics is not null)
+                {
+                    metrics.ConfigurationFilesRead++;
+                    metrics.ConfigurationBytesRead += Encoding.UTF8.GetByteCount(configText);
+                }
+
+                var remoteUrl = TryParseOriginRemoteUrl(configText);
                 if (!string.IsNullOrWhiteSpace(remoteUrl))
                 {
                     return remoteUrl;
@@ -296,71 +389,34 @@ public sealed class GitRepositoryScanner
         return remainder.Equals("\"origin\"", StringComparison.Ordinal);
     }
 
-    private static string? TryGetOriginRemoteUrlFromGit(string repoPath, CancellationToken cancellationToken)
+    private string? TryGetOriginRemoteUrlFromGit(
+        string repoPath,
+        CancellationToken cancellationToken,
+        out bool timedOut)
     {
+        timedOut = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var psi = new ProcessStartInfo
-            {
-                FileName = "git",
-                WorkingDirectory = repoPath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-
-            psi.ArgumentList.Add("remote");
-            psi.ArgumentList.Add("get-url");
-            psi.ArgumentList.Add("origin");
-            psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
-            psi.Environment["GCM_INTERACTIVE"] = "never";
-
-            using var process = Process.Start(psi);
-            if (process == null)
+            var executionResult = commandExecutor.Execute(GitCommandRequest.Structured(
+                repoPath,
+                ["remote", "get-url", "origin"],
+                standardInput: null,
+                GitFallbackTimeoutMilliseconds,
+                GitCommandCategory.Inventory,
+                GitCommandIds.CreateLogicalOperationId(),
+                GitCommandIds.CreateCommandAttemptId(),
+                attemptNumber: 1,
+                cancellationToken));
+            timedOut = executionResult.TimedOut;
+            if (executionResult.ExitCode != 0
+                || executionResult.TimedOut
+                || executionResult.Canceled)
             {
                 return null;
             }
 
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            var stopwatch = Stopwatch.StartNew();
-            while (!process.WaitForExit(100))
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    KillProcessTree(process);
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                if (stopwatch.ElapsedMilliseconds < 10000)
-                {
-                    continue;
-                }
-
-                KillProcessTree(process);
-                return null;
-            }
-
-            try
-            {
-                Task.WaitAll([stdout, stderr], cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                KillProcessTree(process);
-                throw;
-            }
-
-            if (process.ExitCode != 0)
-            {
-                return null;
-            }
-
-            var remoteUrl = stdout.Result.Trim();
+            var remoteUrl = executionResult.StandardOutput.Trim();
             return string.IsNullOrWhiteSpace(remoteUrl) ? null : remoteUrl;
         }
         catch (OperationCanceledException)
@@ -373,19 +429,6 @@ public sealed class GitRepositoryScanner
         }
     }
 
-    private static void KillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-        }
-    }
 }
 
 internal static class GitRepositorySupport
@@ -397,8 +440,25 @@ internal static class GitRepositorySupport
 
     public static List<string> FindGitRepos(string root, CancellationToken cancellationToken)
     {
+        var policy = GitRepositoryScanPolicy.Create(root, excludedRelativePaths: []);
+        return FindGitRepos(
+            root,
+            policy,
+            PhysicalRepositoryDirectoryEnumerator.Instance,
+            new RepositoryScanMetricsBuilder(),
+            cancellationToken);
+    }
+
+    internal static List<string> FindGitRepos(
+        string root,
+        GitRepositoryScanPolicy policy,
+        IRepositoryDirectoryEnumerator directoryEnumerator,
+        RepositoryScanMetricsBuilder metrics,
+        CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
-        var normalizedRoot = NormalizeRepoPath(root);
+        policy.EnsureMatchesRoot(root);
+        var normalizedRoot = policy.LibraryRoot;
         var repositories = new List<string>();
         var pending = new Stack<string>();
         pending.Push(normalizedRoot);
@@ -411,10 +471,28 @@ internal static class GitRepositorySupport
 
             if (IsIgnoredDirName(name))
             {
+                metrics.DirectoriesSkippedByBuiltInPolicy++;
                 continue;
             }
 
-            if (IsGitRepoRoot(directory, out var isSubmoduleRepo) && !isSubmoduleRepo)
+            if (policy.IsExcluded(directory))
+            {
+                metrics.DirectoriesSkippedByExplicitPolicy++;
+                continue;
+            }
+
+            metrics.DirectoriesVisited++;
+            if (!TryInspectGitRepoRoot(
+                    directory,
+                    out var isRepository,
+                    out var isSubmoduleRepo,
+                    out var inspectionError))
+            {
+                metrics.RecordDirectoryError(directory, inspectionError!);
+                continue;
+            }
+
+            if (isRepository && !isSubmoduleRepo)
             {
                 if (!string.Equals(directory, normalizedRoot, StringComparison.OrdinalIgnoreCase))
                 {
@@ -426,29 +504,45 @@ internal static class GitRepositorySupport
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                foreach (var child in Directory.EnumerateDirectories(directory))
+                var childDirectories = directoryEnumerator.EnumerateDirectories(directory);
+                metrics.EntriesVisited += childDirectories.Count;
+                foreach (var child in childDirectories)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var childName = Path.GetFileName(child);
+                    var childName = child.Name;
                     if (childName.Equals(".git", StringComparison.OrdinalIgnoreCase))
                     {
+                        metrics.DirectoriesSkippedByBuiltInPolicy++;
                         continue;
                     }
 
-                    if (IsIgnoredDirName(childName) || IsReparsePoint(child))
+                    if (IsIgnoredDirName(childName))
+                    {
+                        metrics.DirectoriesSkippedByBuiltInPolicy++;
+                        continue;
+                    }
+
+                    if ((child.Attributes & FileAttributes.ReparsePoint) != 0)
                     {
                         continue;
                     }
 
-                    pending.Push(child);
+                    if (policy.IsExcluded(child.FullPath))
+                    {
+                        metrics.DirectoriesSkippedByExplicitPolicy++;
+                        continue;
+                    }
+
+                    pending.Push(child.FullPath);
                 }
             }
             catch (OperationCanceledException)
             {
                 throw;
             }
-            catch
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
             {
+                metrics.RecordDirectoryError(directory, ex);
             }
         }
 
@@ -514,21 +608,48 @@ internal static class GitRepositorySupport
 
     public static bool IsGitRepoRoot(string path, out bool isSubmoduleWorkingTree)
     {
-        isSubmoduleWorkingTree = false;
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
+        return TryInspectGitRepoRoot(
+                path,
+                out var isRepository,
+                out isSubmoduleWorkingTree,
+                out _)
+            && isRepository;
+    }
 
-        var gitPath = Path.Combine(path, ".git");
-        if (Directory.Exists(gitPath))
+    internal static bool TryInspectGitRepoRoot(
+        string path,
+        out bool isRepository,
+        out bool isSubmoduleWorkingTree,
+        out Exception? error)
+    {
+        isRepository = false;
+        isSubmoduleWorkingTree = false;
+        error = null;
+        if (string.IsNullOrWhiteSpace(path))
         {
             return true;
         }
 
-        if (!File.Exists(gitPath))
+        var gitPath = Path.Combine(path, ".git");
+        FileAttributes attributes;
+        try
         {
+            attributes = File.GetAttributes(gitPath);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
+        {
+            error = ex;
             return false;
+        }
+
+        if ((attributes & FileAttributes.Directory) != 0)
+        {
+            isRepository = true;
+            return true;
         }
 
         try
@@ -537,27 +658,27 @@ internal static class GitRepositorySupport
             var firstLine = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
             if (firstLine == null)
             {
-                return false;
+                return true;
             }
 
             const string prefix = "gitdir:";
             if (!firstLine.TrimStart().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
-                return false;
+                return true;
             }
 
             var gitdir = firstLine[(firstLine.IndexOf(':') + 1)..].Trim();
-            var normalized = gitdir.Replace('/', Path.DirectorySeparatorChar);
+            var normalized = gitdir
+                .Replace('\\', Path.DirectorySeparatorChar)
+                .Replace('/', Path.DirectorySeparatorChar);
             var marker = string.Join(Path.DirectorySeparatorChar.ToString(), new[] { ".git", "modules" });
-            if (normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                isSubmoduleWorkingTree = true;
-            }
-
+            isSubmoduleWorkingTree = normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0;
+            isRepository = true;
             return true;
         }
-        catch
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
         {
+            error = ex;
             return false;
         }
     }
@@ -601,18 +722,6 @@ internal static class GitRepositorySupport
         }
 
         return normalized;
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-        }
-        catch
-        {
-            return true;
-        }
     }
 
     private static bool IsIgnoredDirName(string? name)

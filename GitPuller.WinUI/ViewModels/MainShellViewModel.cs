@@ -7,15 +7,21 @@ using GitPuller_WinUI.Services;
 
 namespace GitPuller_WinUI.ViewModels;
 
-public sealed class MainShellViewModel : ObservableObject
+public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDisposable
 {
     private readonly IGitPullerSyncService? syncService;
     private readonly IRepositoryManagementService? repositoryManagementService;
     private readonly IFileSystemLauncher? launcher;
     private readonly IAppSettingsService? appSettingsService;
     private readonly IRunStateStore? runStateStore;
+    private readonly RunStateCheckpointWriter? runStateCheckpointWriter;
     private readonly IRemoteLinkBuilder remoteLinkBuilder;
     private readonly IViewModelDispatcher dispatcher;
+    private readonly IDisposable? ownedLifetime;
+    private readonly BulkObservableCollection<RepositoryResultViewModel> repositoryResultsCollection;
+    private readonly Dictionary<string, int> repositoryResultIndex = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RepositoryDescriptor> repositoryDescriptorByPath = new(StringComparer.OrdinalIgnoreCase);
+    private bool isInternalRepositoryResultMutation;
     private bool showCleanRepositories;
     private bool isRunning;
     private bool isRepositoryManagementBusy;
@@ -72,6 +78,16 @@ public sealed class MainShellViewModel : ObservableObject
     private bool advancedNoStaleLockCleanup = !new GitPullerOptions().StaleGitLockCleanup;
     private bool advancedVerboseReport = new GitPullerOptions().VerboseReport;
     private bool advancedInitMissingSubmodules = new GitPullerOptions().InitMissingSubmodules;
+    private bool disposed;
+    private int failedResultCount;
+    private int warningResultCount;
+    private int retryableResultCount;
+    private int updatedResultCount;
+    private int cleanResultCount;
+    private int totalResultCount;
+    private long runStateRootGeneration = 1;
+    private long nextRunStateGeneration;
+    private RunStateVersion? activeRunStateVersion;
 
     public MainShellViewModel(
         string libraryRoot,
@@ -81,7 +97,9 @@ public sealed class MainShellViewModel : ObservableObject
         IFileSystemLauncher? launcher = null,
         IAppSettingsService? appSettingsService = null,
         IRunStateStore? runStateStore = null,
-        IRemoteLinkBuilder? remoteLinkBuilder = null)
+        IRemoteLinkBuilder? remoteLinkBuilder = null,
+        IDisposable? ownedLifetime = null,
+        RunStateCheckpointWriter? runStateCheckpointWriter = null)
         : this(
             libraryRoot,
             categories: [],
@@ -93,7 +111,9 @@ public sealed class MainShellViewModel : ObservableObject
             launcher,
             appSettingsService,
             runStateStore,
-            remoteLinkBuilder)
+            remoteLinkBuilder,
+            ownedLifetime,
+            runStateCheckpointWriter)
     {
     }
 
@@ -108,7 +128,9 @@ public sealed class MainShellViewModel : ObservableObject
         IFileSystemLauncher? launcher = null,
         IAppSettingsService? appSettingsService = null,
         IRunStateStore? runStateStore = null,
-        IRemoteLinkBuilder? remoteLinkBuilder = null)
+        IRemoteLinkBuilder? remoteLinkBuilder = null,
+        IDisposable? ownedLifetime = null,
+        RunStateCheckpointWriter? runStateCheckpointWriter = null)
     {
         this.libraryRoot = string.IsNullOrWhiteSpace(libraryRoot) ? string.Empty : libraryRoot;
         this.syncService = syncService;
@@ -116,16 +138,22 @@ public sealed class MainShellViewModel : ObservableObject
         this.launcher = launcher;
         this.appSettingsService = appSettingsService;
         this.runStateStore = runStateStore;
+        this.runStateCheckpointWriter = runStateCheckpointWriter
+            ?? (runStateStore is null ? null : new RunStateCheckpointWriter(runStateStore));
         this.remoteLinkBuilder = remoteLinkBuilder ?? RemoteLinkBuilder.Instance;
         this.dispatcher = dispatcher ?? ImmediateViewModelDispatcher.Instance;
+        this.ownedLifetime = ownedLifetime;
 
         Categories = new ObservableCollection<CategoryNavigationItemViewModel>(categories);
         RepositoryTreeNodes = new ObservableCollection<RepositoryTreeNodeViewModel>();
-        RepositoryResults = new ObservableCollection<RepositoryResultViewModel>(repositoryResults);
+        repositoryResultsCollection = new BulkObservableCollection<RepositoryResultViewModel>(repositoryResults);
+        RepositoryResults = repositoryResultsCollection;
         RemovedRepositories = new ObservableCollection<RemovedRepositoryViewModel>(removedRepositories);
         RecentLibraryRoots = new ObservableCollection<string>(CreateRecentLibraryRootList(this.libraryRoot));
+        RecalculateResultCounters();
         allRepositoriesNavigationItem = CreateAllRepositoriesNavigationItem();
         selectedNavigationItem = allRepositoriesNavigationItem;
+        RebuildRepositoryResultIndex();
         selectedResult = VisibleResults.FirstOrDefault();
         selectedResultPath = NormalizePathForComparison(selectedResult?.Path ?? string.Empty);
 
@@ -174,6 +202,7 @@ public sealed class MainShellViewModel : ObservableObject
         {
             if (SetProperty(ref libraryRoot, value))
             {
+                runStateRootGeneration++;
                 OnPropertyChanged(nameof(CanOpenLibraryFolder));
                 OnPropertyChanged(nameof(LatestReportPath));
                 OnPropertyChanged(nameof(CanOpenLatestReport));
@@ -239,6 +268,8 @@ public sealed class MainShellViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanCloneRepository));
                 OnPropertyChanged(nameof(CanSaveAdvancedOptions));
+                OnPropertyChanged(nameof(CanRunSync));
+                OnPropertyChanged(nameof(CanChangeLibraryRoot));
                 RaiseCommandCanExecuteChanged();
             }
         }
@@ -246,6 +277,7 @@ public sealed class MainShellViewModel : ObservableObject
 
     public bool CanRunSync =>
         !IsRunning
+        && !IsRepositoryManagementBusy
         && syncService is not null
         && !string.IsNullOrWhiteSpace(LibraryRoot);
 
@@ -556,6 +588,7 @@ public sealed class MainShellViewModel : ObservableObject
         && !string.IsNullOrWhiteSpace(LibraryRoot);
     public bool CanChangeLibraryRoot =>
         !IsRunning
+        && !IsRepositoryManagementBusy
         && syncService is not null;
 
     public string RemovedRepositoryStatusMessage => removedRepositoryStatusMessage;
@@ -608,13 +641,13 @@ public sealed class MainShellViewModel : ObservableObject
         && SelectedCategory is not null
         && !string.IsNullOrWhiteSpace(RepositoryUrlToAdd);
 
-    public int FailedCount => RepositoryResults.Count(result => result.Status == RepositoryResultStatus.Failed);
-    public int WarningCount => RepositoryResults.Count(result => result.Status == RepositoryResultStatus.Warning);
-    public int RetryableCount => RepositoryResults.Count(IsRetryableIssue);
-    public int UpdatedCount => RepositoryResults.Count(result => result.Status == RepositoryResultStatus.Updated);
-    public int CleanCount => RepositoryResults.Count(result => result.Status == RepositoryResultStatus.Clean);
+    public int FailedCount => failedResultCount;
+    public int WarningCount => warningResultCount;
+    public int RetryableCount => retryableResultCount;
+    public int UpdatedCount => updatedResultCount;
+    public int CleanCount => cleanResultCount;
     public int VisibleResultCount => VisibleResults.Count;
-    public int TotalResultCount => RepositoryResults.Count;
+    public int TotalResultCount => totalResultCount;
     public int RemovedRepositoryCount => RemovedRepositories.Count;
     public double RunProgress => RunProgressTotal == 0
         ? 0
@@ -685,6 +718,12 @@ public sealed class MainShellViewModel : ObservableObject
     public bool SelectedResultCanRetry => CanRetrySelected;
     public int SelectedRetryIssueCount => RetryableResults.Count(result =>
         selectedRetryIssuePaths.Contains(NormalizePathForComparison(result.Path)));
+    public string SelectedRetryIssueSummary => SelectedRetryIssueCount switch
+    {
+        0 => "No repositories selected for retry",
+        1 => "1 repository selected for retry",
+        _ => $"{SelectedRetryIssueCount} repositories selected for retry"
+    };
     public bool HasSelectedRetryIssues => SelectedRetryIssueCount > 0;
     public string RetrySelectedIssuesButtonText => $"Retry selected ({SelectedRetryIssueCount})";
     public string RetrySelectedIssuesToolTipText => GetRetrySelectedIssuesToolTipText();
@@ -812,8 +851,17 @@ public sealed class MainShellViewModel : ObservableObject
         try
         {
             await LoadAppSettingsAsync(cancellationToken);
-            var loadResult = await LoadLibraryForCurrentRootAsync(resetResults: false, cancellationToken);
-            if (!ApplyPersistedRunState(loadResult))
+            var loadResult = await LoadLibraryForCurrentRootAsync(
+                resetResults: false,
+                cancellationToken,
+                applyLibraryResult: false);
+            var persistedRunState = await LoadPersistedRunStateAsync(loadResult.LibraryRoot, cancellationToken);
+            await PersistInterruptedRunStateAsync(persistedRunState, cancellationToken);
+            ApplyLibraryLoadResult(
+                loadResult,
+                resetResults: false,
+                refreshNavigation: persistedRunState is null);
+            if (!ApplyPersistedRunState(loadResult, persistedRunState))
             {
                 SetRunProgress(
                     0,
@@ -868,33 +916,87 @@ public sealed class MainShellViewModel : ObservableObject
         ClearRunError();
         SetRunProgress(0, 0, "Scanning library...");
 
+        var previousRecentRoots = RecentLibraryRoots.ToArray();
+        var previousSettings = JsonAppSettingsService.Normalize(new AppSettings(
+            LibraryRoot,
+            previousRecentRoots));
+        AppSettings? candidateSettings = null;
+        GitPullerLibraryLoadResult? candidate = null;
+        PreparedPersistedRunState? persistedRunState = null;
+        var activated = false;
+        var candidateSettingsPersisted = false;
         try
         {
-            var loadResult = await LoadLibraryForRootAsync(normalizedRoot, cancellationToken);
-            await SaveAppSettingsAsync(loadResult.LibraryRoot, cancellationToken);
+            candidate = await LoadLibraryForRootAsync(normalizedRoot, cancellationToken);
+            candidateSettings = JsonAppSettingsService.Normalize(new AppSettings(
+                candidate.LibraryRoot,
+                CreateRecentLibraryRootList(candidate.LibraryRoot, previousRecentRoots)));
+            persistedRunState = await LoadPersistedRunStateAsync(candidate.LibraryRoot, cancellationToken);
+            await PersistInterruptedRunStateAsync(persistedRunState, cancellationToken);
+            if (appSettingsService is not null)
+            {
+                await appSettingsService.SaveAsync(candidateSettings, cancellationToken);
+                candidateSettingsPersisted = true;
+            }
+
+            if (!syncService.TryActivateLibrary(candidate))
+            {
+                syncService.DiscardLibraryCandidate(candidate);
+                candidate = await syncService.LoadLibraryAsync(
+                    normalizedRoot,
+                    RepositoryInventoryFreshness.ForceRescan,
+                    cancellationToken);
+                if (!syncService.TryActivateLibrary(candidate))
+                {
+                    throw new InvalidOperationException("The selected library changed while it was being activated. Try again.");
+                }
+            }
+
+            activated = true;
+            ReplaceRecentLibraryRoots(candidateSettings.RecentLibraryRoots);
             ClearLoadedRunState();
             ClearAddRepositoryMessages();
-            ApplyLibraryLoadResult(loadResult, resetResults: true);
-            if (!ApplyPersistedRunState(loadResult))
+            ApplyLibraryLoadResult(
+                candidate,
+                resetResults: true,
+                refreshNavigation: persistedRunState is null);
+            if (!ApplyPersistedRunState(candidate, persistedRunState))
             {
                 SetRunProgress(
                     0,
-                    loadResult.Inventory.Repositories.Count,
-                    loadResult.Inventory.Repositories.Count == 0
+                    candidate.Inventory.Repositories.Count,
+                    candidate.Inventory.Repositories.Count == 0
                         ? "No repositories found in the selected library root."
-                        : $"Ready to run {loadResult.Inventory.Repositories.Count} repositories.");
+                        : $"Ready to run {candidate.Inventory.Repositories.Count} repositories.");
             }
         }
         catch (OperationCanceledException)
         {
+            if (candidateSettingsPersisted && !activated)
+            {
+                await RestoreAppSettingsAfterFailedActivationAsync(previousSettings);
+                ReplaceRecentLibraryRoots(previousRecentRoots);
+            }
+
             SetRunError("Library root change was canceled.");
         }
         catch (Exception ex)
         {
+            if (candidateSettingsPersisted && !activated)
+            {
+                await RestoreAppSettingsAfterFailedActivationAsync(previousSettings);
+                ReplaceRecentLibraryRoots(previousRecentRoots);
+            }
+
             SetRunError(ex.Message);
         }
         finally
         {
+            if (!activated && candidate is not null)
+            {
+                syncService.DiscardLibraryCandidate(candidate);
+            }
+
             IsRunning = false;
         }
     }
@@ -910,6 +1012,8 @@ public sealed class MainShellViewModel : ObservableObject
         ClearRunError();
         ClearLoadedRunState();
         SetRunProgress(0, 0, "Scanning library...");
+        RunStateVersion? runStateVersion = null;
+        CoalescingProgress? progress = null;
 
         try
         {
@@ -919,24 +1023,51 @@ public sealed class MainShellViewModel : ObservableObject
             runCompletionApplied = false;
             currentRunStartedAt = DateTimeOffset.Now;
             SetRunProgress(0, request.Inventory.Repositories.Count, "Starting sync...");
-            PersistCurrentRunState(PersistedRunStatus.Running);
+            runStateVersion = await BeginRunStateAsync();
 
             deferRepositoryNavigationRefresh = true;
+            progress = CreateProgress(runStateVersion);
             var runResult = await syncService.RunAllAsync(
                 request,
-                CreateProgress(),
+                progress,
                 cancellationToken);
-            await dispatcher.EnqueueAsync(() => ApplyRunCompleted(runResult));
+            await progress.CompleteAsync(runResult);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                string.IsNullOrWhiteSpace(runResult.ErrorMessage)
+                    ? PersistedRunStatus.Completed
+                    : PersistedRunStatus.Failed,
+                runResult.CompletedAt == default ? DateTimeOffset.Now : runResult.CompletedAt,
+                runResult.ErrorMessage,
+                runResult.WarningMessage);
         }
         catch (OperationCanceledException)
         {
+            if (progress is not null)
+            {
+                await progress.StopAsync();
+            }
+
             SetRunError("Sync was canceled.", canceled: true);
-            PersistCurrentRunState(PersistedRunStatus.Canceled, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Canceled,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         catch (Exception ex)
         {
+            if (progress is not null)
+            {
+                await progress.StopAsync();
+            }
+
             SetRunError(ex.Message);
-            PersistCurrentRunState(PersistedRunStatus.Failed, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Failed,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         finally
         {
@@ -958,26 +1089,42 @@ public sealed class MainShellViewModel : ObservableObject
         ClearRunError();
         currentRunStartedAt = DateTimeOffset.Now;
         SetRunProgress(0, 1, $"Retrying {resultToRetry.Name}...");
-        PersistCurrentRunState(PersistedRunStatus.Running);
+        var runStateVersion = await BeginRunStateAsync();
+        var progress = CreateProgress(runStateVersion);
 
         try
         {
             var retryResult = await syncService.RetryRepositoryAsync(
                 currentRunRequest,
                 resultToRetry.Path,
-                CreateProgress(),
+                progress,
                 cancellationToken);
+            await progress.StopAsync();
             await dispatcher.EnqueueAsync(() => ApplyRetryCompleted(retryResult));
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Completed,
+                completedAt: retryResult.CompletedAt == default ? DateTimeOffset.Now : retryResult.CompletedAt);
         }
         catch (OperationCanceledException)
         {
+            await progress.StopAsync();
             SetRunError("Retry was canceled.", canceled: true);
-            PersistCurrentRunState(PersistedRunStatus.Canceled, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Canceled,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         catch (Exception ex)
         {
+            await progress.StopAsync();
             SetRunError(ex.Message);
-            PersistCurrentRunState(PersistedRunStatus.Failed, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Failed,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         finally
         {
@@ -993,12 +1140,8 @@ public sealed class MainShellViewModel : ObservableObject
         }
 
         var request = currentRunRequest;
-        var targets = RetryableResults
-            .Where(result => IsRetryIssueSelected(result.Path))
-            .OrderBy(result => GetStatusSortOrder(result.Status))
-            .ThenBy(result => result.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (targets.Length == 0)
+        var targetPaths = GetSelectedRetryRepositoryPaths(request);
+        if (targetPaths.Count == 0)
         {
             RaiseRetryIssueSelectionPropertiesChanged();
             return;
@@ -1007,46 +1150,75 @@ public sealed class MainShellViewModel : ObservableObject
         IsRunning = true;
         ClearRunError();
         currentRunStartedAt = DateTimeOffset.Now;
-        SetRunProgress(0, targets.Length, $"Retrying {targets.Length} repositories...");
-        PersistCurrentRunState(PersistedRunStatus.Running);
+        SetRunProgress(0, targetPaths.Count, $"Retrying {targetPaths.Count} repositories...");
+        var runStateVersion = await BeginRunStateAsync();
+        CoalescingProgress? progress = null;
 
-        var completed = 0;
         try
         {
-            foreach (var target in targets)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                SetRunProgress(completed, targets.Length, $"Retrying {target.Name}...");
-                PersistCurrentRunState(PersistedRunStatus.Running);
+            deferRepositoryNavigationRefresh = true;
+            progress = CreateProgress(runStateVersion, applyRunCompletion: false);
+            var runResult = await syncService.RetryRepositoriesAsync(
+                request,
+                targetPaths,
+                progress,
+                cancellationToken);
+            await progress.CompleteAsync(runResult);
 
-                var retryResult = await syncService.RetryRepositoryAsync(
-                    request,
-                    target.Path,
-                    progress: null,
-                    cancellationToken);
-                await dispatcher.EnqueueAsync(() =>
-                {
-                    UpsertRepositoryResult(retryResult, FindRepositoryDescriptor(retryResult.Path));
-                    completed++;
-                    SetRunProgress(completed, targets.Length, $"Retried {completed} of {targets.Length} repositories.");
-                    PersistCurrentRunState(PersistedRunStatus.Running);
-                });
+            if (runResult.WasCanceled)
+            {
+                await dispatcher.EnqueueAsync(() => ApplyRetryIssuesCanceled(
+                    targetPaths.Count,
+                    runResult.RepositoryResults));
+                await WriteFinalRunStateAsync(
+                    runStateVersion,
+                    PersistedRunStatus.Canceled,
+                    completedAt: runResult.CompletedAt == default ? DateTimeOffset.Now : runResult.CompletedAt,
+                    errorMessage: RunErrorMessage);
+                return;
             }
 
-            await dispatcher.EnqueueAsync(() => ApplyRetryIssuesCompleted(targets.Length));
+            await dispatcher.EnqueueAsync(() => ApplyRetryIssuesCompleted(
+                targetPaths.Count,
+                runResult.RepositoryResults));
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Completed,
+                completedAt: runResult.CompletedAt == default ? DateTimeOffset.Now : runResult.CompletedAt,
+                warningMessage: runResult.WarningMessage);
         }
         catch (OperationCanceledException)
         {
+            if (progress is not null)
+            {
+                await progress.StopAsync();
+            }
+
             SetRunError("Retry selected was canceled.", canceled: true);
-            PersistCurrentRunState(PersistedRunStatus.Canceled, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Canceled,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         catch (Exception ex)
         {
+            if (progress is not null)
+            {
+                await progress.StopAsync();
+            }
+
             SetRunError(ex.Message);
-            PersistCurrentRunState(PersistedRunStatus.Failed, completedAt: DateTimeOffset.Now, errorMessage: RunErrorMessage);
+            await WriteFinalRunStateAsync(
+                runStateVersion,
+                PersistedRunStatus.Failed,
+                completedAt: DateTimeOffset.Now,
+                errorMessage: RunErrorMessage);
         }
         finally
         {
+            deferRepositoryNavigationRefresh = false;
+            FlushDeferredRepositoryNavigationRefresh();
             IsRunning = false;
         }
     }
@@ -1105,6 +1277,7 @@ public sealed class MainShellViewModel : ObservableObject
             return;
         }
 
+        var operationContext = CaptureManagementOperationContext();
         IsRepositoryManagementBusy = true;
         ClearAddRepositoryMessages();
 
@@ -1130,12 +1303,14 @@ public sealed class MainShellViewModel : ObservableObject
                 return;
             }
 
-            if (result.LibraryLoadResult is not null)
+            var canApplyResult = result.LibraryLoadResult is not null
+                && IsCurrentManagementResult(operationContext, result.LibraryLoadResult);
+            if (canApplyResult)
             {
-                ApplyLibraryLoadResult(result.LibraryLoadResult, resetResults: false);
+                ApplyLibraryLoadResult(result.LibraryLoadResult!, resetResults: false);
             }
 
-            if (result.CloneResult.Repository is not null)
+            if (canApplyResult && result.CloneResult.Repository is not null)
             {
                 UpsertRepositoryResult(
                     new RepoResult
@@ -1147,7 +1322,9 @@ public sealed class MainShellViewModel : ObservableObject
                     result.CloneResult.Repository);
             }
 
-            SetAddRepositoryStatus($"Cloned {result.CloneResult.Repository?.Name ?? "repository"}.");
+            SetAddRepositoryStatus(canApplyResult
+                ? $"Cloned {result.CloneResult.Repository?.Name ?? "repository"}."
+                : $"Cloned {result.CloneResult.Repository?.Name ?? "repository"}; the active library changed, so its inventory was not applied.");
             RepositoryUrlToAdd = string.Empty;
             addRepositoryUrl = string.Empty;
             addRepositoryFolderName = string.Empty;
@@ -1178,6 +1355,7 @@ public sealed class MainShellViewModel : ObservableObject
             return;
         }
 
+        var operationContext = CaptureManagementOperationContext();
         IsRepositoryManagementBusy = true;
         ClearAdvancedOptionsMessages();
 
@@ -1188,8 +1366,15 @@ public sealed class MainShellViewModel : ObservableObject
                 LibraryRoot,
                 options,
                 cancellationToken);
-            ApplyLibraryLoadResult(loadResult, resetResults: false);
-            SetAdvancedOptionsStatus("Advanced options saved.");
+            if (IsCurrentManagementResult(operationContext, loadResult))
+            {
+                ApplyLibraryLoadResult(loadResult, resetResults: false);
+                SetAdvancedOptionsStatus("Advanced options saved.");
+            }
+            else
+            {
+                SetAdvancedOptionsStatus("Advanced options saved; the active library changed, so the stale result was not applied.");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1301,15 +1486,25 @@ public sealed class MainShellViewModel : ObservableObject
     public static MainShellViewModel CreateDefault(IViewModelDispatcher? dispatcher = null)
     {
         var appSettingsService = new JsonAppSettingsService();
-        var service = new CoreGitPullerSyncService();
+        var runStateStore = new JsonRunStateStore();
+        var runStateCheckpointWriter = new RunStateCheckpointWriter(runStateStore);
+        var configStore = new LibraryConfigStore();
+        var inventoryCoordinator = new RepositoryInventoryCoordinator();
+        var service = new CoreGitPullerSyncService(
+            configStore: configStore,
+            inventoryCoordinator: inventoryCoordinator);
         return new MainShellViewModel(
             service.GetDefaultLibraryRoot(),
             service,
             dispatcher,
-            new CoreRepositoryManagementService(),
+            new CoreRepositoryManagementService(
+                configStore: configStore,
+                inventoryCoordinator: inventoryCoordinator),
             new WinUiFileSystemLauncher(),
             appSettingsService,
-            new JsonRunStateStore());
+            runStateStore,
+            ownedLifetime: inventoryCoordinator,
+            runStateCheckpointWriter: runStateCheckpointWriter);
     }
 
     public static MainShellViewModel CreateSample()
@@ -1457,18 +1652,23 @@ public sealed class MainShellViewModel : ObservableObject
         ReplaceRecentLibraryRoots(CreateRecentLibraryRootList(selectedRoot, normalized.RecentLibraryRoots));
     }
 
-    private async Task SaveAppSettingsAsync(string selectedRoot, CancellationToken cancellationToken)
+    private async Task RestoreAppSettingsAfterFailedActivationAsync(AppSettings previousSettings)
     {
-        var recentRoots = CreateRecentLibraryRootList(selectedRoot, RecentLibraryRoots);
-
-        if (appSettingsService is not null)
+        if (appSettingsService is null)
         {
-            await appSettingsService.SaveAsync(
-                new AppSettings(selectedRoot, recentRoots),
-                cancellationToken);
+            return;
         }
 
-        ReplaceRecentLibraryRoots(recentRoots);
+        try
+        {
+            await appSettingsService
+                .SaveAsync(previousSettings, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Preserve the original activation failure; compensation is best effort.
+        }
     }
 
     private void ReplaceRecentLibraryRoots(IEnumerable<string> roots)
@@ -1675,14 +1875,22 @@ public sealed class MainShellViewModel : ObservableObject
         string successMessage,
         CancellationToken cancellationToken)
     {
+        var operationContext = CaptureManagementOperationContext();
         IsRepositoryManagementBusy = true;
         ClearRemovedRepositoryMessages();
 
         try
         {
             var loadResult = await operation();
-            ApplyLibraryLoadResult(loadResult, resetResults: false);
-            SetRemovedRepositoryStatus(successMessage);
+            if (IsCurrentManagementResult(operationContext, loadResult))
+            {
+                ApplyLibraryLoadResult(loadResult, resetResults: false);
+                SetRemovedRepositoryStatus(successMessage);
+            }
+            else
+            {
+                SetRemovedRepositoryStatus($"{successMessage} The active library changed, so the stale inventory result was not applied.");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1836,10 +2044,34 @@ public sealed class MainShellViewModel : ObservableObject
 
     private async Task<GitPullerLibraryLoadResult> LoadLibraryForCurrentRootAsync(
         bool resetResults,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool applyLibraryResult = true)
     {
         var loadResult = await LoadLibraryForRootAsync(LibraryRoot, cancellationToken);
-        ApplyLibraryLoadResult(loadResult, resetResults);
+        if (syncService is null)
+        {
+            throw new InvalidOperationException("Sync service is not configured.");
+        }
+
+        if (!syncService.TryActivateLibrary(loadResult))
+        {
+            syncService.DiscardLibraryCandidate(loadResult);
+            loadResult = await syncService.LoadLibraryAsync(
+                LibraryRoot,
+                RepositoryInventoryFreshness.ForceRescan,
+                cancellationToken);
+            if (!syncService.TryActivateLibrary(loadResult))
+            {
+                syncService.DiscardLibraryCandidate(loadResult);
+                throw new InvalidOperationException("The library changed while it was being loaded. Try again.");
+            }
+        }
+
+        if (applyLibraryResult)
+        {
+            ApplyLibraryLoadResult(loadResult, resetResults);
+        }
+
         return loadResult;
     }
 
@@ -1855,31 +2087,72 @@ public sealed class MainShellViewModel : ObservableObject
         return await syncService.LoadLibraryAsync(libraryRoot, cancellationToken);
     }
 
-    private IProgress<GitPullerProgressEvent> CreateProgress()
+    private CoalescingProgress CreateProgress(
+        RunStateVersion? runStateVersion = null,
+        bool applyRunCompletion = true)
     {
-        return new DispatchingProgress(dispatcher, ApplyProgressEvent);
+        return new CoalescingProgress(
+            dispatcher,
+            progressEvents => ApplyProgressBatch(
+                progressEvents,
+                runStateVersion,
+                applyRunCompletion));
     }
 
-    private void ApplyProgressEvent(GitPullerProgressEvent progressEvent)
+    private void ApplyProgressBatch(
+        IReadOnlyList<GitPullerProgressEvent> progressEvents,
+        RunStateVersion? runStateVersion,
+        bool applyRunCompletion)
+    {
+        if (progressEvents.Count == 1)
+        {
+            ApplyProgressEvent(progressEvents[0], runStateVersion, applyRunCompletion);
+            return;
+        }
+
+        var completionEvents = progressEvents
+            .Where(progressEvent =>
+                progressEvent.Kind == GitPullerProgressEventKind.RepositoryCompleted
+                && progressEvent.RepositoryResult is not null)
+            .ToArray();
+        if (completionEvents.Length > 0)
+        {
+            ApplyRepositoryCompletionBatch(completionEvents);
+        }
+
+        var finalResult = progressEvents
+            .LastOrDefault(progressEvent => progressEvent.Kind == GitPullerProgressEventKind.RunCompleted)
+            ?.RunResult;
+        if (finalResult is not null)
+        {
+            if (applyRunCompletion)
+            {
+                ApplyRunCompleted(finalResult);
+            }
+
+            return;
+        }
+
+        var latestProgress = progressEvents[^1];
+        ApplyProgressStatus(latestProgress);
+        TryCheckpointRunState(runStateVersion);
+    }
+
+    private void ApplyProgressEvent(
+        GitPullerProgressEvent progressEvent,
+        RunStateVersion? runStateVersion,
+        bool applyRunCompletion)
     {
         switch (progressEvent.Kind)
         {
             case GitPullerProgressEventKind.RunStarted:
-                SetRunProgress(
-                    progressEvent.CompletedRepositories,
-                    progressEvent.TotalRepositories,
-                    progressEvent.Message ?? "Sync started.");
-                PersistCurrentRunState(PersistedRunStatus.Running);
+                ApplyProgressStatus(progressEvent);
+                TryCheckpointRunState(runStateVersion);
                 break;
 
             case GitPullerProgressEventKind.RepositoryStarted:
-                SetRunProgress(
-                    progressEvent.CompletedRepositories,
-                    progressEvent.TotalRepositories,
-                    progressEvent.Repository is null
-                        ? "Running repository..."
-                        : $"Running {progressEvent.Repository.Name}...");
-                PersistCurrentRunState(PersistedRunStatus.Running);
+                ApplyProgressStatus(progressEvent);
+                TryCheckpointRunState(runStateVersion);
                 break;
 
             case GitPullerProgressEventKind.RepositoryCompleted:
@@ -1888,21 +2161,80 @@ public sealed class MainShellViewModel : ObservableObject
                     UpsertRepositoryResult(progressEvent.RepositoryResult, progressEvent.Repository);
                 }
 
-                SetRunProgress(
-                    progressEvent.CompletedRepositories,
-                    progressEvent.TotalRepositories,
-                    progressEvent.Repository is null
-                        ? "Repository completed."
-                        : $"Completed {progressEvent.Repository.Name}.");
-                PersistCurrentRunState(PersistedRunStatus.Running);
+                ApplyProgressStatus(progressEvent);
+                TryCheckpointRunState(runStateVersion);
                 break;
 
             case GitPullerProgressEventKind.RunCompleted:
-                if (progressEvent.RunResult is not null)
+                if (applyRunCompletion && progressEvent.RunResult is not null)
                 {
                     ApplyRunCompleted(progressEvent.RunResult);
                 }
                 break;
+        }
+    }
+
+    private void ApplyProgressStatus(GitPullerProgressEvent progressEvent)
+    {
+        var message = progressEvent.Kind switch
+        {
+            GitPullerProgressEventKind.RunStarted => progressEvent.Message ?? "Sync started.",
+            GitPullerProgressEventKind.RepositoryStarted => progressEvent.Repository is null
+                ? "Running repository..."
+                : $"Running {progressEvent.Repository.Name}...",
+            GitPullerProgressEventKind.RepositoryCompleted => progressEvent.Repository is null
+                ? "Repository completed."
+                : $"Completed {progressEvent.Repository.Name}.",
+            _ => progressEvent.Message ?? CurrentProgressMessage
+        };
+        SetRunProgress(
+            progressEvent.CompletedRepositories,
+            progressEvent.TotalRepositories,
+            message);
+    }
+
+    private void ApplyRepositoryCompletionBatch(
+        IReadOnlyList<GitPullerProgressEvent> completionEvents)
+    {
+        var reconciled = RepositoryResults.ToList();
+        var reconciledIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < reconciled.Count; index++)
+        {
+            var normalizedPath = NormalizePathForComparison(reconciled[index].Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                reconciledIndex.TryAdd(normalizedPath, index);
+            }
+        }
+
+        var changed = false;
+        foreach (var progressEvent in completionEvents)
+        {
+            var result = progressEvent.RepositoryResult!;
+            var viewModel = RepositoryResultViewModel.FromResult(
+                result,
+                progressEvent.Repository ?? FindRepositoryDescriptor(result.Path));
+            var normalizedPath = NormalizePathForComparison(viewModel.Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath)
+                && reconciledIndex.TryGetValue(normalizedPath, out var existingIndex))
+            {
+                if (!AreEquivalentRepositoryResults(reconciled[existingIndex], viewModel))
+                {
+                    reconciled[existingIndex] = viewModel;
+                    changed = true;
+                }
+
+                continue;
+            }
+
+            reconciledIndex[normalizedPath] = reconciled.Count;
+            reconciled.Add(viewModel);
+            changed = true;
+        }
+
+        if (changed)
+        {
+            repositoryResultsCollection.ReplaceAll(reconciled);
         }
     }
 
@@ -1915,10 +2247,7 @@ public sealed class MainShellViewModel : ObservableObject
 
         runCompletionApplied = true;
 
-        foreach (var result in runResult.RepositoryResults)
-        {
-            UpsertRepositoryResult(result, FindRepositoryDescriptor(result.Path));
-        }
+        ReconcileFinalRepositoryResults(runResult.RepositoryResults);
 
         SetLatestReportPath(runResult.LatestReportPath);
         lastSyncCompletedAt = runResult.CompletedAt == default ? DateTimeOffset.Now : runResult.CompletedAt;
@@ -1936,31 +2265,124 @@ public sealed class MainShellViewModel : ObservableObject
             AppendReportPath(
                 GetRunCompletedMessage(runResult),
                 runResult.LatestReportPath));
-        PersistCurrentRunState(
-            string.IsNullOrWhiteSpace(runResult.ErrorMessage)
-                ? PersistedRunStatus.Completed
-                : PersistedRunStatus.Failed,
-            runResult.CompletedAt == default ? DateTimeOffset.Now : runResult.CompletedAt,
-            runResult.ErrorMessage,
-            runResult.WarningMessage);
         FlushDeferredRepositoryNavigationRefresh();
     }
 
-    private bool ApplyPersistedRunState(GitPullerLibraryLoadResult loadResult)
+    private async Task<PreparedPersistedRunState?> LoadPersistedRunStateAsync(
+        string libraryRoot,
+        CancellationToken cancellationToken)
     {
-        if (runStateStore?.Load(loadResult.LibraryRoot) is not { } state
-            || !PathsEqual(state.LibraryRoot, loadResult.LibraryRoot))
+        if (runStateStore is null)
+        {
+            return null;
+        }
+
+        var state = await runStateStore
+            .LoadAsync(libraryRoot, cancellationToken)
+            .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (state is null || !PathsEqual(state.LibraryRoot, libraryRoot))
+        {
+            return null;
+        }
+
+        return await Task.Run(
+            () => PreparePersistedRunState(state),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static PreparedPersistedRunState PreparePersistedRunState(PersistedRunState state)
+    {
+        var repositoryResults = (state.RepositoryResults ?? [])
+            .Select(result => result.ToViewModel())
+            .ToArray();
+        return new PreparedPersistedRunState(
+            state,
+            repositoryResults,
+            state.Status == PersistedRunStatus.Running
+                ? CreateInterruptedRunState(state)
+                : null);
+    }
+
+    private static PersistedRunState CreateInterruptedRunState(PersistedRunState state)
+    {
+        var previousMessage = string.IsNullOrWhiteSpace(state.Message)
+            ? GetDefaultPersistedRunMessage(state.Status)
+            : state.Message;
+        var repositoryResults = state.RepositoryResults ?? [];
+        var totalRepositories = Math.Max(
+            Math.Max(0, state.TotalRepositories),
+            Math.Max(repositoryResults.Count, state.CompletedRepositories));
+        var completedRepositories = Math.Clamp(
+            state.CompletedRepositories,
+            0,
+            totalRepositories == 0 ? int.MaxValue : totalRepositories);
+        return new PersistedRunState
+        {
+            LibraryRoot = state.LibraryRoot,
+            Status = PersistedRunStatus.Interrupted,
+            StartedAt = state.StartedAt,
+            CompletedAt = DateTimeOffset.Now,
+            CompletedRepositories = completedRepositories,
+            TotalRepositories = totalRepositories,
+            Message = $"Previous sync was interrupted. Last saved progress: {previousMessage}",
+            ErrorMessage = $"Previous sync was interrupted before completion. Last saved progress: {previousMessage}",
+            WarningMessage = state.WarningMessage,
+            LatestReportPath = state.LatestReportPath,
+            RepositoryResults = repositoryResults
+                .Select(ClonePersistedRepositoryResult)
+                .ToList()
+        };
+    }
+
+    private static PersistedRepositoryResult ClonePersistedRepositoryResult(PersistedRepositoryResult result)
+    {
+        return new PersistedRepositoryResult
+        {
+            Name = result.Name,
+            Category = result.Category,
+            Path = result.Path,
+            RemoteUrl = result.RemoteUrl,
+            Status = result.Status,
+            NewCommitsCount = result.NewCommitsCount,
+            ElapsedMilliseconds = result.ElapsedMilliseconds,
+            CompletedAt = result.CompletedAt,
+            Diagnostic = result.Diagnostic,
+            LogLines = result.LogLines?.ToList() ?? []
+        };
+    }
+
+    private async Task PersistInterruptedRunStateAsync(
+        PreparedPersistedRunState? preparedRunState,
+        CancellationToken cancellationToken)
+    {
+        if (runStateStore is null || preparedRunState?.InterruptedState is not { } interruptedState)
+        {
+            return;
+        }
+
+        await runStateStore
+            .SaveAsync(interruptedState, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private bool ApplyPersistedRunState(
+        GitPullerLibraryLoadResult loadResult,
+        PreparedPersistedRunState? preparedRunState)
+    {
+        if (preparedRunState is not { } prepared
+            || !PathsEqual(prepared.State.LibraryRoot, loadResult.LibraryRoot))
         {
             return false;
         }
 
-        RepositoryResults.Clear();
-        foreach (var result in state.RepositoryResults)
+        var state = prepared.State;
+        if (!repositoryResultsCollection.ReplaceAll(prepared.RepositoryResults))
         {
-            RepositoryResults.Add(result.ToViewModel());
+            RefreshCategoryNavigationItems();
         }
 
-        SelectedResult = VisibleResults.FirstOrDefault();
+        EnsureSelectedResultIsVisible();
         SetLatestReportPath(state.LatestReportPath);
         currentRunStartedAt = state.StartedAt;
 
@@ -1991,10 +2413,6 @@ public sealed class MainShellViewModel : ObservableObject
                 SetRunError(
                     $"Previous sync was interrupted before completion. Last saved progress: {message}",
                     interrupted: true);
-                PersistCurrentRunState(
-                    PersistedRunStatus.Interrupted,
-                    DateTimeOffset.Now,
-                    RunErrorMessage);
                 break;
 
             case PersistedRunStatus.Failed:
@@ -2029,25 +2447,17 @@ public sealed class MainShellViewModel : ObservableObject
         };
     }
 
-    private void PersistCurrentRunState(
+    private PersistedRunState CreateRunStateSnapshot(
         PersistedRunStatus status,
         DateTimeOffset? completedAt = null,
         string? errorMessage = null,
         string? warningMessage = null)
     {
-        if (runStateStore is null || string.IsNullOrWhiteSpace(LibraryRoot))
-        {
-            return;
-        }
-
-        var startedAt = currentRunStartedAt == default
-            ? DateTimeOffset.Now
-            : currentRunStartedAt;
-        runStateStore.Save(new PersistedRunState
+        return new PersistedRunState
         {
             LibraryRoot = LibraryRoot,
             Status = status,
-            StartedAt = startedAt,
+            StartedAt = currentRunStartedAt == default ? DateTimeOffset.Now : currentRunStartedAt,
             CompletedAt = completedAt,
             CompletedRepositories = RunProgressCompleted,
             TotalRepositories = RunProgressTotal,
@@ -2058,7 +2468,88 @@ public sealed class MainShellViewModel : ObservableObject
             RepositoryResults = RepositoryResults
                 .Select(PersistedRepositoryResult.FromViewModel)
                 .ToList()
-        });
+        };
+    }
+
+    private async Task<RunStateVersion?> BeginRunStateAsync()
+    {
+        if (runStateCheckpointWriter is null)
+        {
+            return null;
+        }
+
+        var version = new RunStateVersion(
+            runStateRootGeneration,
+            Interlocked.Increment(ref nextRunStateGeneration));
+        activeRunStateVersion = version;
+        try
+        {
+            await runStateCheckpointWriter.BeginRunAsync(
+                version.RootGeneration,
+                version.RunGeneration,
+                version.NextSequence(),
+                CreateRunStateSnapshot(PersistedRunStatus.Running));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or ArgumentException or InvalidOperationException)
+        {
+            // Persistence is best effort and must not fail a Git operation.
+        }
+
+        return version;
+    }
+
+    private void TryCheckpointRunState(RunStateVersion? version)
+    {
+        if (version is null || runStateCheckpointWriter is null)
+        {
+            return;
+        }
+
+        try
+        {
+            runStateCheckpointWriter.TryCheckpoint(
+                version.RootGeneration,
+                version.RunGeneration,
+                version.NextSequence(),
+                CreateRunStateSnapshot(PersistedRunStatus.Running));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or ArgumentException or InvalidOperationException)
+        {
+            // Persistence is best effort and must not fail a Git operation.
+        }
+    }
+
+    private async Task WriteFinalRunStateAsync(
+        RunStateVersion? version,
+        PersistedRunStatus status,
+        DateTimeOffset? completedAt = null,
+        string? errorMessage = null,
+        string? warningMessage = null)
+    {
+        if (version is null || runStateCheckpointWriter is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await runStateCheckpointWriter.WriteFinalAsync(
+                version.RootGeneration,
+                version.RunGeneration,
+                version.NextSequence(),
+                CreateRunStateSnapshot(status, completedAt, errorMessage, warningMessage));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or ArgumentException or InvalidOperationException)
+        {
+            // Persistence is best effort and must not fail a Git operation.
+        }
+        finally
+        {
+            if (ReferenceEquals(activeRunStateVersion, version))
+            {
+                activeRunStateVersion = null;
+            }
+        }
     }
 
     private static string GetRunCompletedMessage(GitPullerRunResult runResult)
@@ -2079,30 +2570,44 @@ public sealed class MainShellViewModel : ObservableObject
     {
         UpsertRepositoryResult(retryResult, FindRepositoryDescriptor(retryResult.Path));
         SetRunProgress(1, 1, $"Retry completed: {retryResult.Name}");
-        PersistCurrentRunState(PersistedRunStatus.Completed, completedAt: retryResult.CompletedAt);
     }
 
-    private void ApplyRetryIssuesCompleted(int attemptedCount)
+    private void ApplyRetryIssuesCompleted(
+        int requestedCount,
+        IReadOnlyList<RepoResult> completedResults)
     {
+        ReconcileFinalRepositoryResults(completedResults);
         var remainingRetryableCount = RetryableCount;
         var message = remainingRetryableCount == 0
-            ? $"Retried {attemptedCount} repositories. No retryable issues remain."
-            : $"Retried {attemptedCount} repositories. {remainingRetryableCount} retryable issue(s) remain.";
-        SetRunProgress(attemptedCount, attemptedCount, message);
-        PersistCurrentRunState(PersistedRunStatus.Completed, completedAt: DateTimeOffset.Now);
+            ? $"Retried {completedResults.Count} repositories. No retryable issues remain."
+            : $"Retried {completedResults.Count} repositories. {remainingRetryableCount} retryable issue(s) remain.";
+        SetRunProgress(completedResults.Count, requestedCount, message);
+    }
+
+    private void ApplyRetryIssuesCanceled(
+        int requestedCount,
+        IReadOnlyList<RepoResult> completedResults)
+    {
+        ReconcileFinalRepositoryResults(completedResults);
+        SetRunProgress(
+            completedResults.Count,
+            requestedCount,
+            $"Retry selected was canceled after {completedResults.Count} of {requestedCount} repositories.");
+        SetRunError("Retry selected was canceled.", canceled: true);
     }
 
     private void ClearLoadedRunState()
     {
         currentLibraryLoad = null;
         currentRunRequest = null;
+        repositoryDescriptorByPath.Clear();
         runCompletionApplied = false;
         currentRunStartedAt = default;
         SetLatestReportPath(null);
 
         Categories.Clear();
         RemovedRepositories.Clear();
-        RepositoryResults.Clear();
+        repositoryResultsCollection.ReplaceAll([]);
         SelectedResult = null;
         selectedRetryIssuePaths.Clear();
         RaiseRetryIssueSelectionPropertiesChanged();
@@ -2110,20 +2615,52 @@ public sealed class MainShellViewModel : ObservableObject
         RaiseCommandCanExecuteChanged();
     }
 
-    private void ApplyLibraryLoadResult(GitPullerLibraryLoadResult loadResult, bool resetResults)
+    private void ApplyLibraryLoadResult(
+        GitPullerLibraryLoadResult loadResult,
+        bool resetResults,
+        bool refreshNavigation = true)
     {
         currentLibraryLoad = loadResult;
         currentRunRequest = loadResult.CreateRunRequest();
+        RebuildRepositoryDescriptorIndex();
         LibraryRoot = loadResult.LibraryRoot;
         ApplyAdvancedOptions(loadResult.Options);
-        RefreshCategoryNavigationItems();
-        ReplaceRemovedRepositories(loadResult.RemovedRepositories);
 
+        var resultsReset = resetResults && repositoryResultsCollection.ReplaceAll([]);
         if (resetResults)
         {
-            RepositoryResults.Clear();
             SelectedResult = null;
         }
+
+        if (refreshNavigation && !resultsReset)
+        {
+            RefreshCategoryNavigationItems();
+        }
+
+        ReplaceRemovedRepositories(loadResult.RemovedRepositories);
+    }
+
+    private ManagementOperationContext CaptureManagementOperationContext()
+    {
+        return new ManagementOperationContext(
+            LibraryRoot,
+            currentLibraryLoad?.InventoryStamp?.RootGeneration);
+    }
+
+    private bool IsCurrentManagementResult(
+        ManagementOperationContext operationContext,
+        GitPullerLibraryLoadResult loadResult)
+    {
+        if (!PathsEqual(operationContext.LibraryRoot, LibraryRoot)
+            || !PathsEqual(operationContext.LibraryRoot, loadResult.LibraryRoot))
+        {
+            return false;
+        }
+
+        var currentGeneration = currentLibraryLoad?.InventoryStamp?.RootGeneration;
+        var resultGeneration = loadResult.InventoryStamp?.RootGeneration;
+        return operationContext.RootGeneration is not { } expectedGeneration
+            || (currentGeneration == expectedGeneration && resultGeneration == expectedGeneration);
     }
 
     private void SetLatestReportPath(string? path)
@@ -2172,11 +2709,53 @@ public sealed class MainShellViewModel : ObservableObject
 
         if (existingIndex >= 0)
         {
-            RepositoryResults[existingIndex] = viewModel;
+            if (AreEquivalentRepositoryResults(RepositoryResults[existingIndex], viewModel))
+            {
+                if (shouldSelect)
+                {
+                    SelectedResult = RepositoryResults[existingIndex];
+                }
+
+                return;
+            }
+
+            isInternalRepositoryResultMutation = true;
+            try
+            {
+                RepositoryResults[existingIndex] = viewModel;
+            }
+            finally
+            {
+                isInternalRepositoryResultMutation = false;
+            }
         }
         else
         {
-            RepositoryResults.Add(viewModel);
+            var normalizedPath = NormalizePathForComparison(viewModel.Path);
+            var newIndex = RepositoryResults.Count;
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                repositoryResultIndex[normalizedPath] = newIndex;
+            }
+
+            isInternalRepositoryResultMutation = true;
+            try
+            {
+                RepositoryResults.Add(viewModel);
+            }
+            catch
+            {
+                if (!string.IsNullOrWhiteSpace(normalizedPath))
+                {
+                    repositoryResultIndex.Remove(normalizedPath);
+                }
+
+                throw;
+            }
+            finally
+            {
+                isInternalRepositoryResultMutation = false;
+            }
         }
 
         if (shouldSelect)
@@ -2185,23 +2764,120 @@ public sealed class MainShellViewModel : ObservableObject
         }
     }
 
-    private int IndexOfResult(string path)
+    private void ReconcileFinalRepositoryResults(IEnumerable<RepoResult> finalResults)
     {
-        for (var index = 0; index < RepositoryResults.Count; index++)
+        var reconciled = RepositoryResults.ToList();
+        var reconciledIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < reconciled.Count; index++)
         {
-            if (PathsEqual(RepositoryResults[index].Path, path))
+            var normalizedPath = NormalizePathForComparison(reconciled[index].Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
             {
-                return index;
+                reconciledIndex.TryAdd(normalizedPath, index);
             }
         }
 
-        return -1;
+        var changed = false;
+        foreach (var result in finalResults)
+        {
+            var viewModel = RepositoryResultViewModel.FromResult(
+                result,
+                FindRepositoryDescriptor(result.Path));
+            var normalizedPath = NormalizePathForComparison(viewModel.Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath)
+                && reconciledIndex.TryGetValue(normalizedPath, out var existingIndex))
+            {
+                if (!AreEquivalentRepositoryResults(reconciled[existingIndex], viewModel))
+                {
+                    reconciled[existingIndex] = viewModel;
+                    changed = true;
+                }
+
+                continue;
+            }
+
+            var newIndex = reconciled.Count;
+            reconciled.Add(viewModel);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                reconciledIndex.TryAdd(normalizedPath, newIndex);
+            }
+
+            changed = true;
+        }
+
+        if (changed)
+        {
+            repositoryResultsCollection.ReplaceAll(reconciled);
+        }
+    }
+
+    private static bool AreEquivalentRepositoryResults(
+        RepositoryResultViewModel left,
+        RepositoryResultViewModel right)
+    {
+        return string.Equals(left.Name, right.Name, StringComparison.Ordinal)
+            && string.Equals(left.Category, right.Category, StringComparison.Ordinal)
+            && PathsEqual(left.Path, right.Path)
+            && string.Equals(left.RemoteUrl, right.RemoteUrl, StringComparison.Ordinal)
+            && left.Status == right.Status
+            && left.NewCommitsCount == right.NewCommitsCount
+            && left.Elapsed == right.Elapsed
+            && left.CompletedAt == right.CompletedAt
+            && Equals(left.Diagnostic, right.Diagnostic)
+            && left.LogLines.SequenceEqual(right.LogLines, StringComparer.Ordinal);
+    }
+
+    private int IndexOfResult(string path)
+    {
+        var normalizedPath = NormalizePathForComparison(path);
+        return !string.IsNullOrWhiteSpace(normalizedPath)
+            && repositoryResultIndex.TryGetValue(normalizedPath, out var index)
+            ? index
+            : -1;
+    }
+
+    private RepositoryResultViewModel? FindRepositoryResult(string path)
+    {
+        var index = IndexOfResult(path);
+        return index >= 0 && index < RepositoryResults.Count
+            ? RepositoryResults[index]
+            : null;
+    }
+
+    private void RebuildRepositoryResultIndex()
+    {
+        repositoryResultIndex.Clear();
+        for (var index = 0; index < RepositoryResults.Count; index++)
+        {
+            var normalizedPath = NormalizePathForComparison(RepositoryResults[index].Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                repositoryResultIndex.TryAdd(normalizedPath, index);
+            }
+        }
     }
 
     private RepositoryDescriptor? FindRepositoryDescriptor(string path)
     {
-        return currentRunRequest?.Inventory.Repositories.FirstOrDefault(repository =>
-            PathsEqual(repository.Path, path));
+        var normalizedPath = NormalizePathForComparison(path);
+        return !string.IsNullOrWhiteSpace(normalizedPath)
+            && repositoryDescriptorByPath.TryGetValue(normalizedPath, out var repository)
+            ? repository
+            : null;
+    }
+
+    private void RebuildRepositoryDescriptorIndex()
+    {
+        repositoryDescriptorByPath.Clear();
+        foreach (var repository in currentRunRequest?.Inventory.Repositories ?? [])
+        {
+            var normalizedPath = NormalizePathForComparison(repository.Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                repositoryDescriptorByPath.TryAdd(normalizedPath, repository);
+            }
+        }
     }
 
     private static bool PathsEqual(string left, string right)
@@ -2253,22 +2929,59 @@ public sealed class MainShellViewModel : ObservableObject
 
     private void SetRunProgress(int completedRepositories, int totalRepositories, string message)
     {
-        runProgressCompleted = Math.Max(0, completedRepositories);
-        runProgressTotal = Math.Max(0, totalRepositories);
-        currentProgressMessage = message;
-        OnPropertyChanged(nameof(RunProgressCompleted));
-        OnPropertyChanged(nameof(RunProgressTotal));
-        OnPropertyChanged(nameof(CurrentProgressMessage));
-        OnPropertyChanged(nameof(RunProgress));
-        OnPropertyChanged(nameof(RunProgressText));
-        OnPropertyChanged(nameof(IsRunProgressIndeterminate));
-        OnPropertyChanged(nameof(HasRunStatus));
-        OnPropertyChanged(nameof(HasRunInfoStatus));
-        OnPropertyChanged(nameof(RunStatusMessage));
-        OnPropertyChanged(nameof(RunStatusTitle));
-        OnPropertyChanged(nameof(RunCompletionStatusText));
-        OnPropertyChanged(nameof(FooterRunStateText));
-        RaiseRunStatusIndicatorPropertiesChanged();
+        var normalizedCompleted = Math.Max(0, completedRepositories);
+        var normalizedTotal = Math.Max(0, totalRepositories);
+        var normalizedMessage = message ?? string.Empty;
+        var completedChanged = runProgressCompleted != normalizedCompleted;
+        var totalChanged = runProgressTotal != normalizedTotal;
+        var messageChanged = !string.Equals(currentProgressMessage, normalizedMessage, StringComparison.Ordinal);
+        if (!completedChanged && !totalChanged && !messageChanged)
+        {
+            return;
+        }
+
+        var hadRunStatus = HasRunStatus;
+        var hadRunInfoStatus = HasRunInfoStatus;
+        runProgressCompleted = normalizedCompleted;
+        runProgressTotal = normalizedTotal;
+        currentProgressMessage = normalizedMessage;
+
+        if (completedChanged)
+        {
+            OnPropertyChanged(nameof(RunProgressCompleted));
+        }
+
+        if (totalChanged)
+        {
+            OnPropertyChanged(nameof(RunProgressTotal));
+            OnPropertyChanged(nameof(IsRunProgressIndeterminate));
+        }
+
+        if (messageChanged)
+        {
+            OnPropertyChanged(nameof(CurrentProgressMessage));
+            if (!HasRunError)
+            {
+                OnPropertyChanged(nameof(RunStatusMessage));
+            }
+        }
+
+        if (completedChanged || totalChanged)
+        {
+            OnPropertyChanged(nameof(RunProgress));
+            OnPropertyChanged(nameof(RunProgressText));
+            OnPropertyChanged(nameof(FooterRunStateText));
+        }
+
+        if (hadRunStatus != HasRunStatus)
+        {
+            OnPropertyChanged(nameof(HasRunStatus));
+        }
+
+        if (hadRunInfoStatus != HasRunInfoStatus)
+        {
+            OnPropertyChanged(nameof(HasRunInfoStatus));
+        }
     }
 
     private void SetRunError(string message, bool interrupted = false, bool canceled = false)
@@ -2320,23 +3033,30 @@ public sealed class MainShellViewModel : ObservableObject
         RaiseRunStatusIndicatorPropertiesChanged();
     }
 
-    private void SetSelectedCategory(CategoryNavigationItemViewModel? value, bool updateNavigation)
+    private bool SetSelectedCategory(CategoryNavigationItemViewModel? value, bool updateNavigation)
     {
         var normalizedValue = value is null
             ? null
             : Categories.FirstOrDefault(category =>
                 ReferenceEquals(category, value)
                 || string.Equals(category.Name, value.Name, StringComparison.OrdinalIgnoreCase));
+        var selectionChanged = !string.Equals(
+            selectedCategory?.Name,
+            normalizedValue?.Name,
+            StringComparison.OrdinalIgnoreCase);
 
-        if (SetProperty(ref selectedCategory, normalizedValue, nameof(SelectedCategory)))
+        if (SetProperty(ref selectedCategory, normalizedValue, nameof(SelectedCategory))
+            && selectionChanged)
         {
             RaiseCategorySelectionDerivedPropertiesChanged();
-
-            if (updateNavigation)
-            {
-                SetSelectedNavigationItem(normalizedValue ?? AllRepositoriesNavigationItem, updateCategory: false);
-            }
         }
+
+        if (updateNavigation)
+        {
+            SetSelectedNavigationItem(normalizedValue ?? AllRepositoriesNavigationItem, updateCategory: false);
+        }
+
+        return selectionChanged;
     }
 
     private void SetSelectedNavigationItem(CategoryNavigationItemViewModel? value, bool updateCategory)
@@ -2389,7 +3109,7 @@ public sealed class MainShellViewModel : ObservableObject
         }
 
         var result = node.RepositoryResult
-            ?? RepositoryResults.FirstOrDefault(candidate => PathsEqual(candidate.Path, node.FullPath));
+            ?? FindRepositoryResult(node.FullPath);
         if (result is not null)
         {
             SelectedResult = result;
@@ -2399,6 +3119,7 @@ public sealed class MainShellViewModel : ObservableObject
     private void SetSelectedFolderNode(RepositoryTreeNodeViewModel? value)
     {
         var normalizedValue = NormalizeSelectedFolderNode(value);
+        var selectionChanged = !AreEquivalentFolderSelections(selectedFolderNode, normalizedValue);
         if (SetProperty(ref selectedFolderNode, normalizedValue, nameof(SelectedFolderNode)))
         {
             if (normalizedValue is not null && !ReferenceEquals(selectedTreeNode, normalizedValue))
@@ -2407,20 +3128,35 @@ public sealed class MainShellViewModel : ObservableObject
                 OnPropertyChanged(nameof(SelectedTreeNode));
             }
 
-            UpdateSelectedCategoryFromFolderNode(normalizedValue);
-            RaiseFolderSelectionDerivedPropertiesChanged();
+            var categorySelectionChanged = UpdateSelectedCategoryFromFolderNode(normalizedValue);
+            if (selectionChanged && !categorySelectionChanged)
+            {
+                RaiseFolderSelectionDerivedPropertiesChanged();
+            }
         }
     }
 
-    private void UpdateSelectedCategoryFromFolderNode(RepositoryTreeNodeViewModel? folderNode)
+    private static bool AreEquivalentFolderSelections(
+        RepositoryTreeNodeViewModel? left,
+        RepositoryTreeNodeViewModel? right)
+    {
+        var leftCategory = left is null || left.IsAllRepositories
+            ? string.Empty
+            : left.FullCategoryName;
+        var rightCategory = right is null || right.IsAllRepositories
+            ? string.Empty
+            : right.FullCategoryName;
+        return string.Equals(leftCategory, rightCategory, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool UpdateSelectedCategoryFromFolderNode(RepositoryTreeNodeViewModel? folderNode)
     {
         if (folderNode is null || folderNode.IsAllRepositories)
         {
-            SetSelectedCategory(null, updateNavigation: false);
-            return;
+            return SetSelectedCategory(null, updateNavigation: false);
         }
 
-        SetSelectedCategory(
+        return SetSelectedCategory(
             Categories.FirstOrDefault(category =>
                 string.Equals(category.Name, folderNode.FullCategoryName, StringComparison.OrdinalIgnoreCase)),
             updateNavigation: false);
@@ -2451,9 +3187,94 @@ public sealed class MainShellViewModel : ObservableObject
 
     private void RepositoryResults_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        var previousCounts = CaptureResultCounts();
+        UpdateResultCounters(e);
+        if (!isInternalRepositoryResultMutation)
+        {
+            RebuildRepositoryResultIndex();
+        }
+
         RefreshRepositoryNavigationForResults();
-        RaiseResultDerivedPropertiesChanged();
+        RaiseResultDerivedPropertiesChanged(previousCounts);
         EnsureSelectedResultIsVisible();
+    }
+
+    private ResultCountSnapshot CaptureResultCounts()
+    {
+        return new ResultCountSnapshot(
+            FailedCount,
+            WarningCount,
+            RetryableCount,
+            UpdatedCount,
+            CleanCount,
+            TotalResultCount);
+    }
+
+    private void UpdateResultCounters(NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            RecalculateResultCounters();
+            return;
+        }
+
+        if (e.OldItems is not null)
+        {
+            foreach (var result in e.OldItems.OfType<RepositoryResultViewModel>())
+            {
+                AdjustResultCounters(result, -1);
+            }
+
+            totalResultCount -= e.OldItems.Count;
+        }
+
+        if (e.NewItems is not null)
+        {
+            foreach (var result in e.NewItems.OfType<RepositoryResultViewModel>())
+            {
+                AdjustResultCounters(result, 1);
+            }
+
+            totalResultCount += e.NewItems.Count;
+        }
+    }
+
+    private void RecalculateResultCounters()
+    {
+        failedResultCount = 0;
+        warningResultCount = 0;
+        retryableResultCount = 0;
+        updatedResultCount = 0;
+        cleanResultCount = 0;
+        totalResultCount = RepositoryResults.Count;
+        foreach (var result in RepositoryResults)
+        {
+            AdjustResultCounters(result, 1);
+        }
+    }
+
+    private void AdjustResultCounters(RepositoryResultViewModel result, int delta)
+    {
+        switch (result.Status)
+        {
+            case RepositoryResultStatus.Failed:
+                failedResultCount += delta;
+                break;
+            case RepositoryResultStatus.Warning:
+                warningResultCount += delta;
+                break;
+            case RepositoryResultStatus.Updated:
+                updatedResultCount += delta;
+                break;
+            case RepositoryResultStatus.Clean:
+                cleanResultCount += delta;
+                break;
+        }
+
+        if (IsRetryableIssue(result))
+        {
+            retryableResultCount += delta;
+        }
     }
 
     private void RemovedRepositories_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -2514,7 +3335,6 @@ public sealed class MainShellViewModel : ObservableObject
             Categories.CollectionChanged += Categories_CollectionChanged;
         }
 
-        OnPropertyChanged(nameof(CategoryNavigationItems));
         RefreshAllRepositoriesNavigationItem();
         RefreshRepositoryTreeNodes();
 
@@ -2629,7 +3449,7 @@ public sealed class MainShellViewModel : ObservableObject
         {
             foreach (var repository in currentLibraryLoad.Inventory.Repositories)
             {
-                var result = RepositoryResults.FirstOrDefault(candidate => PathsEqual(candidate.Path, repository.Path));
+                var result = FindRepositoryResult(repository.Path);
                 leaves.Add(new RepositoryTreeLeafSource(
                     repository.Name,
                     NormalizeCategoryName(repository.Category),
@@ -2948,6 +3768,30 @@ public sealed class MainShellViewModel : ObservableObject
             .Where(IsRetryableIssue)
             .ToArray();
 
+    private IReadOnlyList<string> GetSelectedRetryRepositoryPaths(GitPullerRunRequest request)
+    {
+        var selectedPaths = RetryableResults
+            .Select(result => NormalizePathForComparison(result.Path))
+            .Where(path => !string.IsNullOrWhiteSpace(path) && selectedRetryIssuePaths.Contains(path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (selectedPaths.Count == 0)
+        {
+            return [];
+        }
+
+        var repositoryPaths = new List<string>(selectedPaths.Count);
+        foreach (var repository in request.Inventory.Repositories)
+        {
+            var normalizedPath = NormalizePathForComparison(repository.Path);
+            if (!string.IsNullOrWhiteSpace(normalizedPath) && selectedPaths.Remove(normalizedPath))
+            {
+                repositoryPaths.Add(repository.Path);
+            }
+        }
+
+        return repositoryPaths;
+    }
+
     private bool IsRetryableIssuePath(string normalizedPath)
     {
         return RetryableResults.Any(result =>
@@ -3033,33 +3877,71 @@ public sealed class MainShellViewModel : ObservableObject
         EnsureSelectedResultIsVisible();
     }
 
-    private void RaiseResultDerivedPropertiesChanged()
+    private void RaiseResultDerivedPropertiesChanged(ResultCountSnapshot previous)
     {
         InvalidateVisibleResults();
         var selectionChanged = PruneSelectedRetryIssuePaths();
-        OnPropertyChanged(nameof(FailedCount));
-        OnPropertyChanged(nameof(WarningCount));
-        OnPropertyChanged(nameof(RetryableCount));
-        OnPropertyChanged(nameof(UpdatedCount));
-        OnPropertyChanged(nameof(CleanCount));
-        OnPropertyChanged(nameof(VisibleResultCount));
-        OnPropertyChanged(nameof(TotalResultCount));
-        OnPropertyChanged(nameof(HasAttentionItems));
-        OnPropertyChanged(nameof(AttentionSummary));
-        OnPropertyChanged(nameof(ResultSummary));
-        OnPropertyChanged(nameof(AllFilterText));
-        OnPropertyChanged(nameof(FailedFilterText));
-        OnPropertyChanged(nameof(WarningFilterText));
-        OnPropertyChanged(nameof(RetryableFilterText));
-        OnPropertyChanged(nameof(UpdatedFilterText));
-        OnPropertyChanged(nameof(CleanFilterText));
-        OnPropertyChanged(nameof(FooterSummaryText));
-        OnPropertyChanged(nameof(UpdatedFooterText));
-        OnPropertyChanged(nameof(CleanFooterText));
-        OnPropertyChanged(nameof(WarningFooterText));
-        OnPropertyChanged(nameof(FailedFooterText));
-        OnPropertyChanged(nameof(FooterRunStateText));
-        RaiseRunStatusIndicatorPropertiesChanged();
+        var failedChanged = previous.Failed != FailedCount;
+        var warningChanged = previous.Warning != WarningCount;
+        var retryableChanged = previous.Retryable != RetryableCount;
+        var updatedChanged = previous.Updated != UpdatedCount;
+        var cleanChanged = previous.Clean != CleanCount;
+        var totalChanged = previous.Total != TotalResultCount;
+        var attentionChanged = (previous.Failed > 0 || previous.Warning > 0) != HasAttentionItems;
+
+        if (failedChanged)
+        {
+            OnPropertyChanged(nameof(FailedCount));
+            OnPropertyChanged(nameof(FailedFilterText));
+            OnPropertyChanged(nameof(FailedFooterText));
+        }
+
+        if (warningChanged)
+        {
+            OnPropertyChanged(nameof(WarningCount));
+            OnPropertyChanged(nameof(WarningFilterText));
+            OnPropertyChanged(nameof(WarningFooterText));
+        }
+
+        if (retryableChanged)
+        {
+            OnPropertyChanged(nameof(RetryableCount));
+            OnPropertyChanged(nameof(RetryableFilterText));
+        }
+
+        if (updatedChanged)
+        {
+            OnPropertyChanged(nameof(UpdatedCount));
+            OnPropertyChanged(nameof(UpdatedFilterText));
+            OnPropertyChanged(nameof(UpdatedFooterText));
+        }
+
+        if (cleanChanged)
+        {
+            OnPropertyChanged(nameof(CleanCount));
+            OnPropertyChanged(nameof(CleanFilterText));
+            OnPropertyChanged(nameof(CleanFooterText));
+        }
+
+        if (failedChanged || warningChanged || updatedChanged || cleanChanged)
+        {
+            OnPropertyChanged(nameof(AttentionSummary));
+        }
+
+        if (totalChanged)
+        {
+            OnPropertyChanged(nameof(TotalResultCount));
+            OnPropertyChanged(nameof(AllFilterText));
+            OnPropertyChanged(nameof(FooterSummaryText));
+        }
+
+        if (attentionChanged)
+        {
+            OnPropertyChanged(nameof(HasAttentionItems));
+            OnPropertyChanged(nameof(FooterRunStateText));
+            RaiseRunStatusIndicatorPropertiesChanged();
+        }
+
         if (selectionChanged)
         {
             RaiseRetryIssueSelectionPropertiesChanged();
@@ -3113,6 +3995,7 @@ public sealed class MainShellViewModel : ObservableObject
     private void RaiseRetryIssueSelectionPropertiesChanged()
     {
         OnPropertyChanged(nameof(SelectedRetryIssueCount));
+        OnPropertyChanged(nameof(SelectedRetryIssueSummary));
         OnPropertyChanged(nameof(HasSelectedRetryIssues));
         OnPropertyChanged(nameof(RetrySelectedIssuesButtonText));
         OnPropertyChanged(nameof(RetrySelectedIssuesToolTipText));
@@ -3181,6 +4064,60 @@ public sealed class MainShellViewModel : ObservableObject
         OnPropertyChanged(nameof(CanRetrySelectedIssues));
         OnPropertyChanged(nameof(RetrySelectedIssuesToolTipText));
     }
+
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        if (runStateCheckpointWriter is not null)
+        {
+            await runStateCheckpointWriter.DisposeAsync().ConfigureAwait(false);
+        }
+
+        ownedLifetime?.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    private sealed record PreparedPersistedRunState(
+        PersistedRunState State,
+        IReadOnlyList<RepositoryResultViewModel> RepositoryResults,
+        PersistedRunState? InterruptedState);
+
+    private sealed class RunStateVersion
+    {
+        private long sequence = -1;
+
+        public RunStateVersion(long rootGeneration, long runGeneration)
+        {
+            RootGeneration = rootGeneration;
+            RunGeneration = runGeneration;
+        }
+
+        public long RootGeneration { get; }
+        public long RunGeneration { get; }
+        public long NextSequence() => Interlocked.Increment(ref sequence);
+    }
+
+    private readonly record struct ManagementOperationContext(
+        string LibraryRoot,
+        long? RootGeneration);
+
+    private readonly record struct ResultCountSnapshot(
+        int Failed,
+        int Warning,
+        int Retryable,
+        int Updated,
+        int Clean,
+        int Total);
 }
 
 internal sealed class RepositoryFolderNodeBuilder
@@ -3296,24 +4233,5 @@ public sealed class AsyncRelayCommand : ICommand
     public void RaiseCanExecuteChanged()
     {
         CanExecuteChanged?.Invoke(this, EventArgs.Empty);
-    }
-}
-
-internal sealed class DispatchingProgress : IProgress<GitPullerProgressEvent>
-{
-    private readonly IViewModelDispatcher dispatcher;
-    private readonly Action<GitPullerProgressEvent> report;
-
-    public DispatchingProgress(
-        IViewModelDispatcher dispatcher,
-        Action<GitPullerProgressEvent> report)
-    {
-        this.dispatcher = dispatcher;
-        this.report = report;
-    }
-
-    public void Report(GitPullerProgressEvent value)
-    {
-        dispatcher.Enqueue(() => report(value));
     }
 }

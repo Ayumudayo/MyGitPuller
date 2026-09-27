@@ -299,14 +299,6 @@ public static class GitFailureClassifier
 
     private static (string Title, string Explanation, string SuggestedAction) GetRepositoryWarningDetails(string evidence)
     {
-        if (Contains(evidence, "git lfs fetch failed"))
-        {
-            return (
-                "Git LFS fetch warning needs review",
-                "The repository completed, but the Git LFS fetch step reported a warning.",
-                "Review the LFS warning and run 'git lfs fetch --all --prune' in the repository if required content is missing.");
-        }
-
         if (Contains(evidence, "git clean failed"))
         {
             return (
@@ -426,11 +418,6 @@ public static class GitFailureClassifier
 
     private static int GetRepositoryWarningPriority(string evidence)
     {
-        if (Contains(evidence, "git lfs fetch failed"))
-        {
-            return 4;
-        }
-
         if (Contains(evidence, "git clean failed"))
         {
             return 3;
@@ -476,8 +463,7 @@ public static class GitFailureClassifier
             || command.IndexOf("git clone", StringComparison.OrdinalIgnoreCase) >= 0
             || command.IndexOf("git pull", StringComparison.OrdinalIgnoreCase) >= 0
             || command.IndexOf("submodule fetch", StringComparison.OrdinalIgnoreCase) >= 0
-            || command.IndexOf("submodule update", StringComparison.OrdinalIgnoreCase) >= 0
-            || command.IndexOf("lfs fetch", StringComparison.OrdinalIgnoreCase) >= 0;
+            || command.IndexOf("submodule update", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     private static bool IsRemoteNotFoundOrNoAccessText(string text)

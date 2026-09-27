@@ -58,8 +58,28 @@ if ($Trim.IsPresent -and -not $selfContainedPublish) {
     throw '-Trim requires -SelfContained or -Mode SingleFile.'
 }
 
-if ($Clean -and (Test-Path -LiteralPath $publishPath)) {
-    Remove-Item -LiteralPath $publishPath -Recurse -Force
+if ($Clean) {
+    $cleanArguments = @(
+        'clean', $projectPath,
+        '-c', $Configuration,
+        '-f', 'net8.0-windows10.0.26100.0',
+        '-r', $runtimeIdentifier,
+        "-p:Platform=$Arch",
+        '-p:PublishProfile=',
+        '-p:WindowsPackageType=None',
+        "-p:WindowsAppSDKSelfContained=$($selfContainedPublish.ToString().ToLowerInvariant())",
+        "-p:SelfContained=$($selfContainedPublish.ToString().ToLowerInvariant())"
+    )
+
+    Write-Host "Cleaning GitPuller.WinUI ($Configuration, $runtimeIdentifier, $outputPrefix)..." -ForegroundColor Cyan
+    & dotnet @cleanArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet clean failed with exit code $LASTEXITCODE."
+    }
+
+    if (Test-Path -LiteralPath $publishPath) {
+        Remove-Item -LiteralPath $publishPath -Recurse -Force
+    }
 }
 
 New-Item -ItemType Directory -Path $publishPath -Force | Out-Null
@@ -70,6 +90,7 @@ $publishArguments = @(
     '-c', $Configuration,
     '-f', 'net8.0-windows10.0.26100.0',
     '-r', $runtimeIdentifier,
+    "-p:Platform=$Arch",
     '-p:PublishProfile=',
     '-p:WindowsPackageType=None',
     "-p:WindowsAppSDKSelfContained=$($selfContainedPublish.ToString().ToLowerInvariant())",

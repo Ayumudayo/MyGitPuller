@@ -9,6 +9,7 @@ public sealed class LibraryConfigStore
     {
         WriteIndented = true
     };
+    private readonly RollbackExclusionManifestStore rollbackExclusionManifestStore = new();
 
     public static string GetDefaultConfigPath(string libraryRoot)
     {
@@ -31,7 +32,16 @@ public sealed class LibraryConfigStore
         try
         {
             var config = JsonSerializer.Deserialize<LibraryConfig>(json, SerializerOptions) ?? new LibraryConfig();
-            return NormalizeConfig(config, normalizedLibraryRoot);
+            try
+            {
+                return NormalizeConfig(config, normalizedLibraryRoot);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new InvalidOperationException(
+                    $"Library configuration contains an invalid excluded path: {configPath}",
+                    ex);
+            }
         }
         catch (JsonException ex)
         {
@@ -41,12 +51,32 @@ public sealed class LibraryConfigStore
         }
     }
 
-    public async Task SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
+    public async Task<LibraryConfig> SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentException.ThrowIfNullOrWhiteSpace(config.LibraryRoot);
 
-        var normalized = NormalizeConfig(config, Path.GetFullPath(config.LibraryRoot));
+        LibraryConfig normalized;
+        try
+        {
+            normalized = NormalizeConfig(config, Path.GetFullPath(config.LibraryRoot));
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidOperationException(
+                $"Library configuration contains an invalid excluded path: {GetDefaultConfigPath(config.LibraryRoot)}",
+                ex);
+        }
+
+        var existingConfig = await LoadAsync(normalized.LibraryRoot, cancellationToken).ConfigureAwait(false);
+        var exclusionsToPreserve = existingConfig.ExcludedPaths
+            .Concat(normalized.ExcludedPaths)
+            .ToArray();
+        await rollbackExclusionManifestStore.PreserveCurrentExclusionsAsync(
+            normalized.LibraryRoot,
+            exclusionsToPreserve,
+            cancellationToken).ConfigureAwait(false);
+
         var configPath = GetDefaultConfigPath(normalized.LibraryRoot);
         var configDirectory = Path.GetDirectoryName(configPath)!;
         Directory.CreateDirectory(configDirectory);
@@ -79,6 +109,8 @@ public sealed class LibraryConfigStore
             {
             }
         }
+
+        return normalized;
     }
 
     private static LibraryConfig CreateDefaultConfig(string libraryRoot)
@@ -108,6 +140,10 @@ public sealed class LibraryConfigStore
             RemovedRepositories = (config.RemovedRepositories ?? [])
                 .OfType<RemovedRepositoryRecord>()
                 .Select(NormalizeRemovedRepository)
+                .ToList(),
+            ExcludedPaths = GitRepositoryScanPolicy.NormalizeExcludedRelativePaths(
+                    libraryRoot,
+                    config.ExcludedPaths)
                 .ToList(),
             DefaultOptions = config.DefaultOptions ?? new GitPullerOptions()
         };

@@ -1,8 +1,7 @@
 using System.Globalization;
-using System.Diagnostics;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 
 namespace GitPuller
 {
@@ -12,14 +11,13 @@ namespace GitPuller
         private const int DefaultMaxDegreeOfParallelism = 6;
         private const int DefaultGitTimeoutSeconds = 60;
         private const int MinGitTimeoutSeconds = 1;
-        private const string CacheFileName = ".git_repo_cache.json";
+        private const string LegacyCacheFileName = ".git_repo_cache.json";
         private static readonly string RunId = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
 
         private static int maxDegreeOfParallelism = DefaultMaxDegreeOfParallelism;
         private static bool initMissingSubmodules = true;
         private static bool forceSync = true;
         private static bool cleanUntracked = true;
-        private static bool forceRescan;
         private static bool pullFfOnly = true;
         private static bool syncAllBranches = true;
         private static bool staleGitLockCleanup = true;
@@ -74,19 +72,23 @@ namespace GitPuller
                     return 1;
                 }
 
-                var scanner = new GitRepositoryScanner();
-                RepositoryInventory inventory;
-                if (!forceRescan && TryLoadCache(out var cachedRepos))
-                {
-                    Console.WriteLine($"Loaded {cachedRepos.Count} repositories from cache.");
-                    inventory = BuildInventoryFromCachedRepoPaths(rootDir, cachedRepos);
-                }
-                else
-                {
-                    Console.WriteLine($"Scanning {rootDir} for git repositories...");
-                    inventory = scanner.ScanLibraryRoot(rootDir);
-                    SaveCache(inventory.Repositories.Select(x => x.Path).ToList());
-                }
+                using var commandObserver = GitCommandRunObserver.CreateFromEnvironment(metricScope: "runner+inventory");
+                var commandExecutor = new GitCommandExecutor(commandObserver);
+                var config = new LibraryConfigStore()
+                    .LoadAsync(rootDir, CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult();
+                var scanPolicy = GitRepositoryScanPolicy.FromConfig(config);
+                var scanner = new GitRepositoryScanner(commandExecutor);
+                Console.WriteLine($"Scanning {config.LibraryRoot} for git repositories...");
+                var scanResult = scanner.ScanLibraryRoot(
+                    config.LibraryRoot,
+                    scanPolicy,
+                    CancellationToken.None);
+                ReportInventoryWarnings(scanResult.Metrics);
+                PreserveRollbackExclusionManifest(scanPolicy);
+                MigrateLegacyCache(config.LibraryRoot);
+                var inventory = scanResult.Inventory;
 
                 ResetRunStats(inventory.Repositories.Count);
                 if (totalRepos == 0)
@@ -102,7 +104,7 @@ namespace GitPuller
 
                 var options = CreateOptions();
                 var request = new GitPullerRunRequest(options, inventory);
-                var runner = new GitPullerRunner();
+                var runner = new GitPullerRunner(commandExecutor);
                 var progress = new InlineProgress<GitPullerProgressEvent>(HandleProgressEvent);
                 var runResult = runner.RunAllAsync(request, progress, CancellationToken.None).GetAwaiter().GetResult();
 
@@ -115,6 +117,7 @@ namespace GitPuller
                     return 1;
                 }
 
+                ReportDuplicateRemoteWarning(inventory, runResult);
                 WriteSummary(runResult, options);
                 return runResult.FailCount > 0 ? 1 : 0;
             }
@@ -238,7 +241,7 @@ namespace GitPuller
                 }
                 else if (args[i] == "--rescan")
                 {
-                    forceRescan = true;
+                    // Compatibility no-op: strict full discovery is now performed on every run.
                 }
                 else if (args[i] == "--force-sync")
                 {
@@ -333,7 +336,7 @@ namespace GitPuller
             Console.WriteLine();
             Console.WriteLine("Options:");
             Console.WriteLine($"  -w <number>                 Number of parallel workers (default: {DefaultMaxDegreeOfParallelism})");
-            Console.WriteLine("  --rescan                    Ignore cache and rescan directories");
+            Console.WriteLine("  --rescan                    Compatibility no-op; every run performs a full scan");
             Console.WriteLine("  --init-missing-submodules   Initialize missing submodules when updating");
             Console.WriteLine("  --no-init-submodules        Do not initialize new submodules");
             Console.WriteLine("  --no-pull                   Skip git pull (fetch/report only)");
@@ -426,262 +429,159 @@ namespace GitPuller
                 || arg == "--help";
         }
 
-        private static bool TryLoadCache(out List<string> repos)
+        private static void ReportInventoryWarnings(RepositoryScanMetrics metrics)
         {
-            repos = new List<string>();
-            var cachePath = Path.Combine(rootDir, CacheFileName);
-            if (!File.Exists(cachePath))
+            foreach (var warning in metrics.Warnings)
             {
-                return false;
+                Console.WriteLine(
+                    $"Warning: Could not inspect '{warning.DirectoryPath}' ({warning.ErrorType}): {warning.Message}");
             }
 
-            try
+            var omittedWarningCount = metrics.DirectoryErrorCount - metrics.Warnings.Count;
+            if (omittedWarningCount > 0)
             {
-                var json = File.ReadAllText(cachePath, Encoding.UTF8);
-                var cached = JsonSerializer.Deserialize<List<string>>(json);
-                if (cached == null)
-                {
-                    return false;
-                }
-
-                var valid = new List<string>();
-                foreach (var path in cached)
-                {
-                    if (!TryNormalizeRepoPath(path, out var normalizedPath)
-                        || !IsPathUnderRoot(rootDir, normalizedPath)
-                        || !IsGitRepoRoot(normalizedPath, out var isSubmodule)
-                        || isSubmodule)
-                    {
-                        return false;
-                    }
-
-                    valid.Add(normalizedPath);
-                }
-
-                repos = NormalizeRepoList(valid);
-                return true;
-            }
-            catch
-            {
-                return false;
+                Console.WriteLine($"Warning: {omittedWarningCount} additional inventory errors were omitted from console output.");
             }
         }
 
-        private static void SaveCache(List<string> repos)
+        private static void ReportDuplicateRemoteWarning(
+            RepositoryInventory inventory,
+            GitPullerRunResult runResult)
         {
             try
             {
-                var cachePath = Path.Combine(rootDir, CacheFileName);
-                var json = JsonSerializer.Serialize(repos, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(cachePath, json, Encoding.UTF8);
+                var resultsByPath = new Dictionary<string, RepoResult>(StringComparer.OrdinalIgnoreCase);
+                foreach (var result in runResult.RepositoryResults)
+                {
+                    if (string.IsNullOrWhiteSpace(result.Path))
+                    {
+                        continue;
+                    }
+
+                    resultsByPath.TryAdd(GitRepositorySupport.NormalizeRepoPath(result.Path), result);
+                }
+
+                var observations = new List<RepositoryRemoteObservation>(inventory.Repositories.Count);
+                foreach (var repository in inventory.Repositories)
+                {
+                    var normalizedPath = GitRepositorySupport.NormalizeRepoPath(repository.Path);
+                    if (resultsByPath.TryGetValue(normalizedPath, out var result))
+                    {
+                        observations.Add(new RepositoryRemoteObservation(
+                            repository.Path,
+                            repository.RemoteUrl,
+                            result.Elapsed));
+                    }
+                }
+
+                var duplicateGroups = DuplicateRemoteDetector.FindDuplicateGroups(observations);
+                if (duplicateGroups.Count == 0)
+                {
+                    return;
+                }
+
+                var warning = new StringBuilder();
+                warning.Append("Warning: Duplicate remote checkouts detected in ");
+                warning.Append(duplicateGroups.Count.ToString(CultureInfo.InvariantCulture));
+                warning.AppendLine(" group(s). This diagnostic is detection-only; it did not skip or mutate any checkout, remote, or shared object store.");
+
+                foreach (var group in duplicateGroups)
+                {
+                    warning.Append("  Remote fingerprint: ");
+                    warning.AppendLine(group.RemoteFingerprint);
+                    warning.Append("    Checkouts: ");
+                    warning.AppendLine(group.RepositoryCount.ToString(CultureInfo.InvariantCulture));
+                    warning.Append("    Aggregate elapsed: ");
+                    warning.Append(group.AggregateElapsed.TotalSeconds.ToString("F3", CultureInfo.InvariantCulture));
+                    warning.AppendLine("s");
+                    warning.AppendLine("    Repository paths:");
+                    foreach (var repository in group.Repositories)
+                    {
+                        warning.Append("      - ");
+                        warning.AppendLine(repository.RepositoryPath);
+                    }
+                }
+
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine(warning.ToString().TrimEnd());
+                Console.ResetColor();
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Warning: Failed to save cache: {ex.Message}");
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine(
+                    $"Warning: Duplicate remote diagnostics were unavailable ({ex.GetType().Name}); no diagnostic mutation was attempted.");
+                Console.ResetColor();
             }
         }
 
-        private static RepositoryInventory BuildInventoryFromCachedRepoPaths(string libraryRoot, IEnumerable<string> repoPaths)
+        private static void PreserveRollbackExclusionManifest(GitRepositoryScanPolicy scanPolicy)
         {
-            var normalizedRoot = Path.GetFullPath(libraryRoot);
-            var repositories = NormalizeRepoList(repoPaths)
-                .Select(repoPath => new RepositoryDescriptor(
-                    repoPath,
-                    Path.GetFileName(repoPath),
-                    GetRepositoryCategory(normalizedRoot, repoPath),
-                    TryGetOriginRemoteUrl(repoPath)))
-                .ToList();
-
-            return new RepositoryInventory(normalizedRoot, repositories);
-        }
-
-        private static bool TryNormalizeRepoPath(string repoPath, out string normalizedPath)
-        {
-            normalizedPath = string.Empty;
-            if (string.IsNullOrWhiteSpace(repoPath))
+            if (scanPolicy.ExcludedRelativePaths.Count == 0)
             {
-                return false;
+                return;
             }
 
+            var store = new RollbackExclusionManifestStore();
+            store.PreserveCurrentExclusions(
+                scanPolicy.LibraryRoot,
+                scanPolicy.ExcludedRelativePaths);
+            Console.WriteLine(
+                $"Preserved rollback exclusion manifest: {RollbackExclusionManifestStore.GetManifestPath(scanPolicy.LibraryRoot)}");
+        }
+
+        private static void MigrateLegacyCache(string libraryRoot)
+        {
+            var legacyCachePath = Path.Combine(libraryRoot, LegacyCacheFileName);
             try
             {
-                normalizedPath = Path.GetFullPath(repoPath)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                return true;
+                _ = File.GetAttributes(legacyCachePath);
             }
-            catch
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
-                return false;
+                return;
             }
-        }
-
-        private static bool IsPathUnderRoot(string root, string path)
-        {
-            var relativePath = Path.GetRelativePath(root, path);
-            return relativePath == "."
-                || (!Path.IsPathRooted(relativePath)
-                    && !relativePath.Equals("..", StringComparison.Ordinal)
-                    && !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-                    && !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal));
-        }
-
-        private static string? TryGetOriginRemoteUrl(string repoPath)
-        {
-            try
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
             {
-                var processStartInfo = new ProcessStartInfo
-                {
-                    FileName = "git",
-                    WorkingDirectory = repoPath,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8
-                };
-
-                processStartInfo.ArgumentList.Add("remote");
-                processStartInfo.ArgumentList.Add("get-url");
-                processStartInfo.ArgumentList.Add("origin");
-                processStartInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
-                processStartInfo.Environment["GCM_INTERACTIVE"] = "never";
-
-                using var process = Process.Start(processStartInfo);
-                if (process == null)
-                {
-                    return null;
-                }
-
-                var stdout = process.StandardOutput.ReadToEndAsync();
-                var stderr = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(10000))
-                {
-                    try
-                    {
-                        if (!process.HasExited)
-                        {
-                            process.Kill(entireProcessTree: true);
-                        }
-                    }
-                    catch
-                    {
-                    }
-
-                    return null;
-                }
-
-                Task.WaitAll(stdout, stderr);
-                if (process.ExitCode != 0)
-                {
-                    return null;
-                }
-
-                var remoteUrl = stdout.Result.Trim();
-                return string.IsNullOrWhiteSpace(remoteUrl) ? null : remoteUrl;
+                ReportLegacyCacheMigrationFailure(legacyCachePath, ex.Message);
+                return;
             }
-            catch
-            {
-                return null;
-            }
-        }
 
-        private static List<string> NormalizeRepoList(IEnumerable<string> repoPaths)
-        {
-            var repos = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var repoPath in repoPaths)
+            var timestamp = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ", CultureInfo.InvariantCulture);
+            for (var suffix = 0; suffix < 1000; suffix++)
             {
-                if (string.IsNullOrWhiteSpace(repoPath))
+                var suffixText = suffix == 0 ? string.Empty : $"-{suffix:D3}";
+                var backupPath = $"{legacyCachePath}.legacy-v1.{timestamp}{suffixText}.bak";
+                if (File.Exists(backupPath))
                 {
                     continue;
                 }
 
-                string normalized;
                 try
                 {
-                    normalized = Path.GetFullPath(repoPath)
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    File.Move(legacyCachePath, backupPath);
+                    Console.WriteLine($"Archived legacy repository cache: {backupPath}");
+                    return;
                 }
-                catch
+                catch (IOException) when (File.Exists(backupPath))
                 {
-                    normalized = repoPath.Trim()
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    continue;
                 }
-
-                if (seen.Add(normalized))
+                catch (Exception ex)
                 {
-                    repos.Add(normalized);
+                    ReportLegacyCacheMigrationFailure(legacyCachePath, ex.Message);
+                    return;
                 }
             }
 
-            repos.Sort(StringComparer.OrdinalIgnoreCase);
-            return repos;
+            ReportLegacyCacheMigrationFailure(legacyCachePath, "No unique backup filename was available.");
         }
 
-        private static string GetRepositoryCategory(string libraryRoot, string repoPath)
+        private static void ReportLegacyCacheMigrationFailure(string legacyCachePath, string reason)
         {
-            var relativePath = Path.GetRelativePath(libraryRoot, repoPath);
-            var category = Path.GetDirectoryName(relativePath) ?? string.Empty;
-            if (string.Equals(category, ".", StringComparison.Ordinal))
-            {
-                category = string.Empty;
-            }
-
-            return category
-                .Replace(Path.DirectorySeparatorChar, '/')
-                .Replace(Path.AltDirectorySeparatorChar, '/');
-        }
-
-        private static bool IsGitRepoRoot(string path, out bool isSubmoduleWorkingTree)
-        {
-            isSubmoduleWorkingTree = false;
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return false;
-            }
-
-            var gitPath = Path.Combine(path, ".git");
-            if (Directory.Exists(gitPath))
-            {
-                return true;
-            }
-
-            if (!File.Exists(gitPath))
-            {
-                return false;
-            }
-
-            try
-            {
-                var text = File.ReadAllText(gitPath, Encoding.UTF8);
-                var firstLine = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                if (firstLine == null)
-                {
-                    return false;
-                }
-
-                const string prefix = "gitdir:";
-                if (!firstLine.TrimStart().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-
-                var gitdir = firstLine[(firstLine.IndexOf(':') + 1)..].Trim();
-                var normalized = gitdir.Replace('/', Path.DirectorySeparatorChar);
-                var marker = string.Join(Path.DirectorySeparatorChar.ToString(), new[] { ".git", "modules" });
-                if (normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    isSubmoduleWorkingTree = true;
-                }
-
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            Console.WriteLine($"Warning: Failed to archive legacy repository cache '{legacyCachePath}': {reason}");
+            Console.WriteLine(
+                $"Warning: Before rolling back to an older binary, run scripts\\Test-MyGitPullerRollback.ps1 for this library root; it verifies current and historically recorded exclusions plus '{legacyCachePath}'.");
         }
 
         private static RootMutexLease? TryAcquireRootMutex()

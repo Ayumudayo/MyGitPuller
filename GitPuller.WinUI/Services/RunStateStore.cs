@@ -9,7 +9,34 @@ public interface IRunStateStore
 {
     PersistedRunState? Load(string libraryRoot);
 
+    Task<PersistedRunState?> LoadAsync(
+        string libraryRoot,
+        CancellationToken cancellationToken = default)
+    {
+        return Task.Run(
+            () =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Load(libraryRoot);
+            },
+            cancellationToken);
+    }
+
     void Save(PersistedRunState state);
+
+    Task SaveAsync(
+        PersistedRunState state,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        return Task.Run(
+            () =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Save(state);
+            },
+            cancellationToken);
+    }
 }
 
 public enum PersistedRunStatus
@@ -109,30 +136,44 @@ public sealed class JsonRunStateStore : IRunStateStore
                 return null;
             }
 
-            var state = JsonSerializer.Deserialize<PersistedRunState>(
-                File.ReadAllText(path),
-                SerializerOptions);
-            if (state is null || string.IsNullOrWhiteSpace(state.LibraryRoot))
-            {
-                return null;
-            }
-
-            state.RepositoryResults = state.RepositoryResults?.OfType<PersistedRepositoryResult>().ToList() ?? [];
-            foreach (var result in state.RepositoryResults)
-            {
-                result.Name ??= string.Empty;
-                result.Category ??= string.Empty;
-                result.Path ??= string.Empty;
-                result.RemoteUrl ??= string.Empty;
-                result.LogLines ??= [];
-            }
-
-            return state;
+            return DeserializeAndNormalize(File.ReadAllText(path));
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
         }
+    }
+
+    public Task<PersistedRunState?> LoadAsync(
+        string libraryRoot,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(libraryRoot))
+        {
+            return Task.FromResult<PersistedRunState?>(null);
+        }
+
+        return Task.Run(
+            async () =>
+            {
+                try
+                {
+                    var path = GetRunStatePath(libraryRoot);
+                    if (!File.Exists(path))
+                    {
+                        return null;
+                    }
+
+                    var json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return DeserializeAndNormalize(json);
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    return null;
+                }
+            },
+            cancellationToken);
     }
 
     public void Save(PersistedRunState state)
@@ -166,5 +207,26 @@ public sealed class JsonRunStateStore : IRunStateStore
     public static string GetRunStatePath(string libraryRoot)
     {
         return Path.Combine(Path.GetFullPath(libraryRoot), ".mygitpuller", RunStateFileName);
+    }
+
+    private static PersistedRunState? DeserializeAndNormalize(string json)
+    {
+        var state = JsonSerializer.Deserialize<PersistedRunState>(json, SerializerOptions);
+        if (state is null || string.IsNullOrWhiteSpace(state.LibraryRoot))
+        {
+            return null;
+        }
+
+        state.RepositoryResults = state.RepositoryResults?.OfType<PersistedRepositoryResult>().ToList() ?? [];
+        foreach (var result in state.RepositoryResults)
+        {
+            result.Name ??= string.Empty;
+            result.Category ??= string.Empty;
+            result.Path ??= string.Empty;
+            result.RemoteUrl ??= string.Empty;
+            result.LogLines ??= [];
+        }
+
+        return state;
     }
 }

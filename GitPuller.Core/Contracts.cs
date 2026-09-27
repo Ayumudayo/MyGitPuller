@@ -22,6 +22,7 @@ public sealed class GitPullerRunResult
     public DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset CompletedAt { get; init; }
     public TimeSpan Elapsed { get; init; }
+    public bool WasCanceled { get; init; }
     public string? ErrorMessage { get; init; }
     public string? WarningMessage { get; init; }
     public string? LatestReportPath { get; init; }

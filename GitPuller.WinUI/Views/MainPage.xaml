@@ -604,13 +604,22 @@
                             Style="{StaticResource GitPullerStatusFilterButtonStyle}" />
                     </StackPanel>
 
-                    <TextBlock
-                        Grid.Column="1"
-                        FontSize="12"
-                        Foreground="{ThemeResource GitPullerSubtleTextBrush}"
-                        Text="{Binding ResultSummary}"
-                        TextTrimming="CharacterEllipsis"
-                        VerticalAlignment="Center" />
+                                <StackPanel
+                                    Grid.Column="1"
+                                    Spacing="2"
+                                    VerticalAlignment="Center">
+                                    <TextBlock
+                                        FontSize="12"
+                                        Foreground="{ThemeResource GitPullerSubtleTextBrush}"
+                                        Text="{Binding ResultSummary}"
+                                        TextTrimming="CharacterEllipsis" />
+                                    <TextBlock
+                                        AutomationProperties.LiveSetting="Polite"
+                                        FontSize="11"
+                                        Foreground="{ThemeResource GitPullerAccentBrush}"
+                                        Text="{Binding SelectedRetryIssueSummary}"
+                                        TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
 
                     <StackPanel
                         Grid.Column="2"
@@ -619,11 +628,11 @@
                         VerticalAlignment="Center">
                         <Button
                             Click="SelectAllRetryableIssuesButton_Click"
-                            Content="Select all"
+                            Content="Select retryable"
                             Style="{StaticResource GitPullerChromeButtonStyle}" />
                         <Button
                             Click="ClearSelectedRetryableIssuesButton_Click"
-                            Content="Clear"
+                            Content="Clear selection"
                             Style="{StaticResource GitPullerChromeButtonStyle}" />
                         <TextBox
                             Width="260"
@@ -711,6 +720,13 @@
                                     <ColumnDefinition Width="2*" />
                                     <ColumnDefinition Width="150" />
                                 </Grid.ColumnDefinitions>
+
+                                <Border
+                                    x:Name="RetryIssueSelectionHighlight"
+                                    Grid.ColumnSpan="7"
+                                    Background="{ThemeResource GitPullerSelectedRowBrush}"
+                                    IsHitTestVisible="False"
+                                    Opacity="0" />
 
                                 <StackPanel
                                     MinWidth="0"

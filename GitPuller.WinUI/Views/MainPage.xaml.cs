@@ -8,6 +8,7 @@ using GitPuller_WinUI.ViewModels;
 using GitPuller_WinUI.Views.Dialogs;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -47,9 +48,10 @@ public sealed partial class MainPage : Page
         await ViewModel.InitializeAsync();
     }
 
-    private void MainPage_Unloaded(object sender, RoutedEventArgs e)
+    private async void MainPage_Unloaded(object sender, RoutedEventArgs e)
     {
         ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+        await ViewModel.DisposeAsync();
         Unloaded -= MainPage_Unloaded;
     }
 
@@ -314,17 +316,30 @@ public sealed partial class MainPage : Page
             return;
         }
 
+        var selected = ViewModel.IsRetryIssueSelected(path);
         if (VisualTreeHelper.GetParent(checkBox) is FrameworkElement { Name: "RetryIssueSelectorHost" } selectorHost)
         {
-            selectorHost.Visibility = ViewModel.IsRetryableFilterSelected && checkBox.IsEnabled
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            selectorHost.Visibility = checkBox.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (checkBox.DataContext is RepositoryResultViewModel repositoryResult)
+        {
+            AutomationProperties.SetName(
+                checkBox,
+                $"{repositoryResult.Name}: {(selected ? "selected for retry" : "select for retry")}");
+            AutomationProperties.SetHelpText(checkBox, "Adds or removes this repository from the retry selection.");
         }
 
         suppressRetryIssueCheckBoxChange = true;
         try
         {
-            checkBox.IsChecked = ViewModel.IsRetryIssueSelected(path);
+            checkBox.IsChecked = selected;
+
+            if (RepositoryResultsListView.ContainerFromItem(checkBox.DataContext) is DependencyObject container
+                && FindDescendantByName<Border>(container, "RetryIssueSelectionHighlight") is { } selectionHighlight)
+            {
+                selectionHighlight.Opacity = selected ? 1 : 0;
+            }
         }
         finally
         {

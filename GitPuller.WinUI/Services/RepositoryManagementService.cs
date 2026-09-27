@@ -45,7 +45,7 @@ public interface IRepositoryManagementConfigStore
 {
     Task<LibraryConfig> LoadAsync(string libraryRoot, CancellationToken cancellationToken);
 
-    Task SaveAsync(LibraryConfig config, CancellationToken cancellationToken);
+    Task<LibraryConfig> SaveAsync(LibraryConfig config, CancellationToken cancellationToken);
 }
 
 public interface IRemovedRepositoryDirectoryDeleter
@@ -62,19 +62,22 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
     private readonly RepositoryCloneService cloneService;
     private readonly RepositoryRemovalService removalService;
     private readonly IRemovedRepositoryDirectoryDeleter removedRepositoryDirectoryDeleter;
+    private readonly RepositoryInventoryCoordinator inventoryCoordinator;
 
     public CoreRepositoryManagementService(
         LibraryConfigStore? configStore = null,
         GitRepositoryScanner? scanner = null,
         RepositoryCloneService? cloneService = null,
         RepositoryRemovalService? removalService = null,
-        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null,
+        RepositoryInventoryCoordinator? inventoryCoordinator = null)
         : this(
             new LibraryConfigStoreAdapter(configStore ?? new LibraryConfigStore()),
             scanner,
             cloneService,
             removalService,
-            removedRepositoryDirectoryDeleter)
+            removedRepositoryDirectoryDeleter,
+            inventoryCoordinator)
     {
     }
 
@@ -83,13 +86,16 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
         GitRepositoryScanner? scanner = null,
         RepositoryCloneService? cloneService = null,
         RepositoryRemovalService? removalService = null,
-        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null,
+        RepositoryInventoryCoordinator? inventoryCoordinator = null)
     {
         this.configStore = configStore;
         this.scanner = scanner ?? new GitRepositoryScanner();
         this.cloneService = cloneService ?? new RepositoryCloneService();
         this.removalService = removalService ?? new RepositoryRemovalService();
         this.removedRepositoryDirectoryDeleter = removedRepositoryDirectoryDeleter ?? RemovedRepositoryDirectoryDeleter.Instance;
+        this.inventoryCoordinator = inventoryCoordinator
+            ?? new RepositoryInventoryCoordinator(this.scanner);
     }
 
     public RepositoryAddPreview PreviewAddRepository(RepositoryAddRequest request)
@@ -108,12 +114,24 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
         var config = await configStore.LoadAsync(request.LibraryRoot, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         var normalizedRequest = request with { LibraryRoot = config.LibraryRoot };
-        var cloneResult = await Task.Run(
-            () => cloneService.Clone(normalizedRequest, options, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        var preview = cloneService.Preview(normalizedRequest);
+        var mutation = inventoryCoordinator.BeginMutation(config.LibraryRoot, preview.TargetPath);
+        RepositoryAddResult cloneResult;
+        try
+        {
+            cloneResult = await Task.Run(
+                () => cloneService.Clone(normalizedRequest, options, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
 
         if (!cloneResult.Succeeded || cloneResult.Repository is null)
         {
+            inventoryCoordinator.AbortMutation(mutation);
             return new RepositoryAddWorkflowResult(cloneResult, LibraryLoadResult: null);
         }
 
@@ -121,11 +139,12 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
         AddRepositoryMetadata(config, cloneResult.Repository);
         try
         {
-            await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception saveException)
         {
             var rollbackException = TryDeleteDirectory(cloneResult.Repository.Path);
+            inventoryCoordinator.AbortMutation(mutation, markDirty: rollbackException is not null);
             ThrowIfCompensationFailed(
                 "Repository clone metadata save failed and rollback cleanup also failed.",
                 saveException,
@@ -133,8 +152,13 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             throw;
         }
 
-        var savedConfig = await configStore.LoadAsync(config.LibraryRoot, CancellationToken.None).ConfigureAwait(false);
-        return new RepositoryAddWorkflowResult(cloneResult, CreateLoadResult(savedConfig, CancellationToken.None));
+        var inventory = inventoryCoordinator.TryApplyAddedRepository(
+            mutation,
+            cloneResult.Repository,
+            out var candidate)
+            ? candidate
+            : null;
+        return new RepositoryAddWorkflowResult(cloneResult, CreateLoadResult(config, inventory));
     }
 
     public async Task<GitPullerLibraryLoadResult> SaveDefaultOptionsAsync(
@@ -147,12 +171,19 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
 
         var config = await configStore.LoadAsync(libraryRoot, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        var inventory = scanner.ScanLibraryRoot(config.LibraryRoot, cancellationToken);
+        var mutation = inventoryCoordinator.BeginMutation(config.LibraryRoot);
         config.DefaultOptions = options;
-        await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
 
-        var savedConfig = await configStore.LoadAsync(config.LibraryRoot, CancellationToken.None).ConfigureAwait(false);
-        return CreateLoadResult(savedConfig, inventory);
+        return CreateLoadResult(config, inventoryCoordinator.CompleteMutation(mutation));
     }
 
     public async Task<GitPullerLibraryLoadResult> RestoreRepositoryAsync(
@@ -165,14 +196,28 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
 
         var config = await configStore.LoadAsync(libraryRoot, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        var restored = removalService.RestoreRepository(config, removedRepository);
+        var mutation = inventoryCoordinator.BeginMutation(
+            config.LibraryRoot,
+            removedRepository.RemovedPath,
+            removedRepository.OriginalPath);
+        RepositoryDescriptor restored;
         try
         {
-            await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+            restored = removalService.RestoreRepository(config, removedRepository);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
+        try
+        {
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception saveException)
         {
             var rollbackException = TryMoveDirectory(restored.Path, removedRepository.RemovedPath);
+            inventoryCoordinator.AbortMutation(mutation, markDirty: rollbackException is not null);
             ThrowIfCompensationFailed(
                 "Repository restore metadata save failed and rollback move also failed.",
                 saveException,
@@ -180,8 +225,10 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             throw;
         }
 
-        var savedConfig = await configStore.LoadAsync(config.LibraryRoot, CancellationToken.None).ConfigureAwait(false);
-        return CreateLoadResult(savedConfig, CancellationToken.None);
+        var inventory = inventoryCoordinator.TryApplyAddedRepository(mutation, restored, out var candidate)
+            ? candidate
+            : null;
+        return CreateLoadResult(config, inventory);
     }
 
     public async Task<GitPullerLibraryLoadResult> RestoreRepositoryAsAsync(
@@ -210,18 +257,32 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             throw new InvalidOperationException(BuildDiagnosticMessage(validationPreview.Diagnostic));
         }
 
-        var restored = removalService.RestoreRepositoryAs(
-            config,
-            removedRepository,
-            validationPreview.Category,
+        var mutation = inventoryCoordinator.BeginMutation(
+            config.LibraryRoot,
+            removedRepository.RemovedPath,
             validationPreview.TargetPath);
+        RepositoryDescriptor restored;
         try
         {
-            await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+            restored = removalService.RestoreRepositoryAs(
+                config,
+                removedRepository,
+                validationPreview.Category,
+                validationPreview.TargetPath);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
+        try
+        {
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception saveException)
         {
             var rollbackException = TryMoveDirectory(restored.Path, removedRepository.RemovedPath);
+            inventoryCoordinator.AbortMutation(mutation, markDirty: rollbackException is not null);
             ThrowIfCompensationFailed(
                 "Repository restore-as metadata save failed and rollback move also failed.",
                 saveException,
@@ -229,8 +290,10 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             throw;
         }
 
-        var savedConfig = await configStore.LoadAsync(config.LibraryRoot, CancellationToken.None).ConfigureAwait(false);
-        return CreateLoadResult(savedConfig, CancellationToken.None);
+        var inventory = inventoryCoordinator.TryApplyAddedRepository(mutation, restored, out var candidate)
+            ? candidate
+            : null;
+        return CreateLoadResult(config, inventory);
     }
 
     public async Task<GitPullerLibraryLoadResult> PermanentlyDeleteRepositoryAsync(
@@ -243,8 +306,26 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
 
         var config = await configStore.LoadAsync(libraryRoot, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        var removedPath = removalService.PreparePermanentDelete(config, removedRepository);
-        await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+        var mutation = inventoryCoordinator.BeginMutation(config.LibraryRoot, removedRepository.RemovedPath);
+        string removedPath;
+        try
+        {
+            removedPath = removalService.PreparePermanentDelete(config, removedRepository);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
+        try
+        {
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
 
         if (Directory.Exists(removedPath))
         {
@@ -259,19 +340,20 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
                     removedRepository).ConfigureAwait(false);
                 if (rollbackException is null)
                 {
+                    inventoryCoordinator.AbortMutation(mutation);
                     throw new InvalidOperationException(
                         "Permanent delete failed after metadata was saved; removed repository metadata was restored.",
                         deleteException);
                 }
 
+                inventoryCoordinator.AbortMutation(mutation, markDirty: true);
                 throw new InvalidOperationException(
                     "Permanent delete failed after metadata was saved, and metadata rollback also failed.",
                     new AggregateException(deleteException, rollbackException));
             }
         }
 
-        var savedConfig = await configStore.LoadAsync(config.LibraryRoot, CancellationToken.None).ConfigureAwait(false);
-        return CreateLoadResult(savedConfig, CancellationToken.None);
+        return CreateLoadResult(config, inventoryCoordinator.CompleteMutation(mutation));
     }
 
     private async Task<Exception?> TryRestorePermanentDeleteMetadataAsync(
@@ -290,24 +372,37 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
         }
     }
 
-    private GitPullerLibraryLoadResult CreateLoadResult(
-        LibraryConfig config,
-        CancellationToken cancellationToken)
-    {
-        var inventory = scanner.ScanLibraryRoot(config.LibraryRoot, cancellationToken);
-        return CreateLoadResult(config, inventory);
-    }
-
     private static GitPullerLibraryLoadResult CreateLoadResult(
         LibraryConfig config,
-        RepositoryInventory inventory)
+        RepositoryInventoryCandidate? candidate)
     {
+        var inventory = candidate?.Inventory ?? CreateConfigInventory(config);
         return new GitPullerLibraryLoadResult(
             config.LibraryRoot,
             config.DefaultOptions,
             inventory,
             config.RemovedRepositories.ToArray(),
-            config.Categories.ToArray());
+            config.Categories.ToArray(),
+            candidate?.Stamp,
+            candidate?.Metrics ?? new RepositoryScanMetrics
+            {
+                RepositoriesFound = inventory.Repositories.Count,
+                InventorySource = "winui-config-fallback"
+            });
+    }
+
+    private static RepositoryInventory CreateConfigInventory(LibraryConfig config)
+    {
+        var repositories = (config.Repositories ?? [])
+            .Where(repository => !string.IsNullOrWhiteSpace(repository.Path))
+            .Select(repository => new RepositoryDescriptor(
+                repository.Path,
+                repository.Name,
+                repository.Category,
+                repository.RemoteUrl))
+            .OrderBy(repository => repository.Path, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return new RepositoryInventory(config.LibraryRoot, repositories);
     }
 
     private static void AddRepositoryMetadata(LibraryConfig config, RepositoryDescriptor repository)
@@ -494,7 +589,7 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             return inner.LoadAsync(libraryRoot, cancellationToken);
         }
 
-        public Task SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
+        public Task<LibraryConfig> SaveAsync(LibraryConfig config, CancellationToken cancellationToken)
         {
             return inner.SaveAsync(config, cancellationToken);
         }

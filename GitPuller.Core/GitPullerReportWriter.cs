@@ -81,22 +81,6 @@ public static class GitPullerReportWriter
                     reportBuilder.AppendLine($"- Completed At: {result.CompletedAt:yyyy-MM-dd HH:mm:ss zzz}");
                     reportBuilder.AppendLine($"- Total Elapsed: {result.Elapsed.TotalSeconds:F2}s");
 
-                    if (result.Operations.Count > 0)
-                    {
-                        reportBuilder.AppendLine("- Operations:");
-                        foreach (var operation in result.Operations)
-                        {
-                            var status = operation.TimedOut
-                                ? "timeout"
-                                : operation.ExitCode == 0 ? "ok" : $"rc={operation.ExitCode}";
-                            reportBuilder.AppendLine($"  - {operation.StartedAt:HH:mm:ss} | `{operation.Command}` | {operation.Elapsed.TotalSeconds:F2}s | {status}");
-                        }
-                    }
-                    else
-                    {
-                        reportBuilder.AppendLine("- Operations: none recorded");
-                    }
-
                     reportBuilder.AppendLine();
                 }
             }
@@ -115,6 +99,28 @@ public static class GitPullerReportWriter
             if (result.NewCommitsCount > 0)
             {
                 reportBuilder.AppendLine($"- New Commits: {result.NewCommitsCount}");
+            }
+
+            reportBuilder.AppendLine("### Git Commands");
+            if (result.Operations.Count == 0)
+            {
+                reportBuilder.AppendLine("- No Git commands were recorded.");
+            }
+            else
+            {
+                reportBuilder.AppendLine("| Started | Working Directory | Category | Purpose | Duration | Result | Command |");
+                reportBuilder.AppendLine("| --- | --- | --- | --- | ---: | --- | --- |");
+                foreach (var operation in result.Operations.OrderBy(operation => operation.StartedAt))
+                {
+                    var status = operation.TimedOut
+                        ? "timeout"
+                        : operation.ExitCode == 0 ? "success" : $"exit {operation.ExitCode}";
+                    var purpose = EscapeTableCell(operation.Purpose);
+                    var command = EscapeTableCell(operation.Command);
+                    var category = EscapeTableCell(operation.Category);
+                    var workingDirectory = EscapeTableCell(operation.WorkingDirectory);
+                    reportBuilder.AppendLine($"| {operation.StartedAt:HH:mm:ss.fff zzz} | {workingDirectory} | {category} | {purpose} | {operation.Elapsed.TotalSeconds:F3}s | {status} | `{command}` |");
+                }
             }
 
             if (result.Logs.Count > 0)
@@ -139,5 +145,10 @@ public static class GitPullerReportWriter
         return string.IsNullOrWhiteSpace(runId)
             ? DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")
             : runId.Trim();
+    }
+
+    private static string EscapeTableCell(string value)
+    {
+        return value.Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
     }
 }

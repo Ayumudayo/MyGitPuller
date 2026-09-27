@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mygitpuller.invalid/schemas/benchmark-result-v1.json",
+  "title": "MyGitPuller benchmark result v1",
+  "type": "object",
+  "required": ["SchemaVersion", "Manifest", "Cells"],
+  "properties": {
+    "SchemaVersion": { "const": 1 },
+    "Manifest": {
+      "type": "object",
+      "required": ["CommitSha", "RandomSeed", "PlannedCliProcessRunCount", "HostileInheritedEnvironmentSelfTestPassed", "DetailedTracePolicy", "CanonicalPostStateParityRequiredForPairs", "Executables", "Cells"],
+      "properties": {
+        "CommitSha": { "type": "string" },
+        "RandomSeed": { "type": "integer" },
+        "PlannedCliProcessRunCount": { "type": "integer", "minimum": 1 },
+        "HostileInheritedEnvironmentSelfTestPassed": { "type": "boolean" },
+        "TraceCommands": { "type": "boolean" },
+        "DetailedTracePolicy": { "const": "automatic for correctness/custom; opt-in elsewhere" },
+        "CanonicalPostStateParityRequiredForPairs": { "const": true },
+        "Executables": { "type": "array", "minItems": 1, "maxItems": 2 },
+        "Cells": { "type": "array", "minItems": 1 }
+      }
+    },
+    "Cells": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["CellKey", "Statistics", "SampleCount", "PairParityRequired", "PairParityArtifactCount"],
+        "properties": {
+          "CellKey": { "type": "string" },
+          "SampleCount": { "type": "integer", "minimum": 1 },
+          "PairParityRequired": { "type": "boolean" },
+          "PairParityArtifactCount": { "type": "integer", "minimum": 0 },
+          "Statistics": {
+            "type": "object",
+            "required": ["SampleScope", "ValidMeasuredSampleCount", "RunWallMedian", "ComparisonStatus"],
+            "properties": {
+              "SampleScope": { "type": "string" },
+              "ValidMeasuredSampleCount": { "type": "integer", "minimum": 0 },
+              "RunWallMedian": { "type": "object" },
+              "RunWallP95": { "type": ["object", "null"] },
+              "CompleteProcessPairCount": { "type": "integer", "minimum": 0 },
+              "ProcessPairingComplete": { "type": "boolean" },
+              "PreconditionPairMismatchCount": { "type": "integer", "minimum": 0 },
+              "CanonicalPostStateMismatchCount": { "type": "integer", "minimum": 0 },
+              "CandidateToBaselineP95RatioConfidenceInterval95": { "type": ["object", "null"] },
+              "TailGateStatus": { "type": "string" },
+              "RepoElapsedP95": { "type": ["object", "null"] },
+              "MatchedRepositoryObservationCount": { "type": "integer", "minimum": 0 },
+              "RepositoryIdentityMismatchCount": { "type": "integer", "minimum": 0 },
+              "PairedRepoDeltaP95": { "type": ["number", "null"] },
+              "BaselineCoefficientOfVariation": { "type": ["number", "null"] },
+              "PairedRelativeDeltaMad": { "type": ["number", "null"] },
+              "CandidateToBaselineMedianRatioConfidenceInterval95": { "type": ["object", "null"] },
+              "ComparisonStatus": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sample": {
+      "type": "object",
+      "required": [
+        "SchemaVersion", "SampleId", "CellKey", "Tier", "Scenario", "Phase", "PairIndex",
+        "BinaryRole", "BinaryUnderTest", "FixtureGenerationId", "PreconditionHash",
+        "CanonicalPostStateHash", "ReportContractHash", "WallMilliseconds", "ExitCode",
+        "OraclePassed", "CommandSummary", "TraceEnabled"
+      ],
+      "properties": {
+        "SchemaVersion": { "const": 1 },
+        "PreconditionHash": { "$ref": "#/$defs/sha256" },
+        "CanonicalPostStateHash": { "$ref": "#/$defs/sha256" },
+        "ReportContractHash": { "$ref": "#/$defs/sha256" },
+        "OraclePassed": { "const": true },
+        "CommandSummary": { "type": "object" },
+        "TraceEnabled": { "type": "boolean" }
+      }
+    },
+    "pairParity": {
+      "type": "object",
+      "required": ["SchemaVersion", "CellKey", "Phase", "PairIndex", "Complete", "SamePreconditionHash", "CanonicalPostStateParity", "TimingEligible"],
+      "properties": {
+        "SchemaVersion": { "const": 1 },
+        "Complete": { "const": true },
+        "SamePreconditionHash": { "const": true },
+        "CanonicalPostStateParity": { "const": true },
+        "TimingEligible": { "const": true }
+      }
+    },
+    "canonicalPostState": {
+      "type": "object",
+      "required": ["SchemaVersion", "CanonicalPostStateHash", "ReportContractHash", "Manifest"],
+      "properties": {
+        "SchemaVersion": { "const": 1 },
+        "CanonicalPostStateHash": { "$ref": "#/$defs/sha256" },
+        "ReportContractHash": { "$ref": "#/$defs/sha256" },
+        "Manifest": {
+          "type": "object",
+          "required": ["SchemaVersion", "Scenario", "NormalizedRepositorySet", "ReportedNormalizedRepositorySet", "Repositories", "ReportContract"]
+        }
+      }
+    }
+  }
+}

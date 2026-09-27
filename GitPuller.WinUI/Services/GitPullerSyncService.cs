@@ -10,6 +10,23 @@ public interface IGitPullerSyncService
         string libraryRoot,
         CancellationToken cancellationToken);
 
+    Task<GitPullerLibraryLoadResult> LoadLibraryAsync(
+        string libraryRoot,
+        RepositoryInventoryFreshness freshness,
+        CancellationToken cancellationToken)
+    {
+        return LoadLibraryAsync(libraryRoot, cancellationToken);
+    }
+
+    bool TryActivateLibrary(GitPullerLibraryLoadResult loadResult)
+    {
+        return true;
+    }
+
+    void DiscardLibraryCandidate(GitPullerLibraryLoadResult loadResult)
+    {
+    }
+
     Task<GitPullerRunResult> RunAllAsync(
         GitPullerRunRequest request,
         IProgress<GitPullerProgressEvent>? progress,
@@ -20,6 +37,12 @@ public interface IGitPullerSyncService
         string repoPath,
         IProgress<GitPullerProgressEvent>? progress,
         CancellationToken cancellationToken);
+
+    Task<GitPullerRunResult> RetryRepositoriesAsync(
+        GitPullerRunRequest previousRunRequest,
+        IReadOnlyCollection<string> repositoryPaths,
+        IProgress<GitPullerProgressEvent>? progress,
+        CancellationToken cancellationToken);
 }
 
 public sealed record GitPullerLibraryLoadResult(
@@ -27,7 +50,9 @@ public sealed record GitPullerLibraryLoadResult(
     GitPullerOptions Options,
     RepositoryInventory Inventory,
     IReadOnlyList<RemovedRepositoryRecord> RemovedRepositories,
-    IReadOnlyList<string> ConfiguredCategories)
+    IReadOnlyList<string> ConfiguredCategories,
+    RepositoryInventoryStamp? InventoryStamp = null,
+    RepositoryScanMetrics? ScanMetrics = null)
 {
     public GitPullerRunRequest CreateRunRequest()
     {
@@ -69,6 +94,12 @@ public interface IGitPullerRunner
         string repoPath,
         IProgress<GitPullerProgressEvent>? progress,
         CancellationToken cancellationToken);
+
+    Task<GitPullerRunResult> RetryRepositoriesAsync(
+        GitPullerRunRequest previousRunRequest,
+        IReadOnlyCollection<string> repositoryPaths,
+        IProgress<GitPullerProgressEvent>? progress,
+        CancellationToken cancellationToken);
 }
 
 public sealed class GitPullerRunnerAdapter : IGitPullerRunner
@@ -96,6 +127,15 @@ public sealed class GitPullerRunnerAdapter : IGitPullerRunner
     {
         return inner.RetryRepositoryAsync(previousRunRequest, repoPath, progress, cancellationToken);
     }
+
+    public Task<GitPullerRunResult> RetryRepositoriesAsync(
+        GitPullerRunRequest previousRunRequest,
+        IReadOnlyCollection<string> repositoryPaths,
+        IProgress<GitPullerProgressEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        return inner.RetryRepositoriesAsync(previousRunRequest, repositoryPaths, progress, cancellationToken);
+    }
 }
 
 public sealed class CoreGitPullerSyncService : IGitPullerSyncService
@@ -103,8 +143,8 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
     private const string PreferredDefaultLibraryRoot = @"E:\FF14\Repos\Remotes";
     private const string FallbackLibraryRoot = @"E:\FF14\Repos\MyRepos";
 
-    private readonly GitRepositoryScanner scanner;
     private readonly LibraryConfigStore configStore;
+    private readonly RepositoryInventoryCoordinator inventoryCoordinator;
     private readonly IGitPullerRunner runner;
     private readonly IGitPullerReportService reportService;
     private readonly Func<string, bool> directoryExists;
@@ -117,10 +157,12 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
         IGitPullerRunner? gitPullerRunner = null,
         IGitPullerReportService? reportService = null,
         Func<string, bool>? directoryExists = null,
-        string? defaultLibraryRoot = null)
+        string? defaultLibraryRoot = null,
+        RepositoryInventoryCoordinator? inventoryCoordinator = null)
     {
-        this.scanner = scanner ?? new GitRepositoryScanner();
         this.configStore = configStore ?? new LibraryConfigStore();
+        this.inventoryCoordinator = inventoryCoordinator
+            ?? new RepositoryInventoryCoordinator(scanner ?? new GitRepositoryScanner());
         this.runner = gitPullerRunner ?? new GitPullerRunnerAdapter(runner ?? new GitPullerRunner());
         this.reportService = reportService ?? new GitPullerReportService();
         this.directoryExists = directoryExists ?? Directory.Exists;
@@ -154,18 +196,62 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
         string libraryRoot,
         CancellationToken cancellationToken)
     {
+        return await LoadLibraryAsync(
+            libraryRoot,
+            RepositoryInventoryFreshness.PreferFresh,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<GitPullerLibraryLoadResult> LoadLibraryAsync(
+        string libraryRoot,
+        RepositoryInventoryFreshness freshness,
+        CancellationToken cancellationToken)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(libraryRoot);
 
         var config = await configStore.LoadAsync(libraryRoot, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var inventory = scanner.ScanLibraryRoot(config.LibraryRoot, cancellationToken);
+        var candidate = await inventoryCoordinator.GetCandidateAsync(
+            config,
+            freshness,
+            cancellationToken).ConfigureAwait(false);
         return new GitPullerLibraryLoadResult(
             config.LibraryRoot,
             config.DefaultOptions,
-            inventory,
+            candidate.Inventory,
             config.RemovedRepositories,
-            config.Categories);
+            config.Categories,
+            candidate.Stamp,
+            candidate.Metrics);
+    }
+
+    public bool TryActivateLibrary(GitPullerLibraryLoadResult loadResult)
+    {
+        ArgumentNullException.ThrowIfNull(loadResult);
+        return TryCreateCandidate(loadResult, out var candidate)
+            && inventoryCoordinator.TryActivate(candidate);
+    }
+
+    public void DiscardLibraryCandidate(GitPullerLibraryLoadResult loadResult)
+    {
+        ArgumentNullException.ThrowIfNull(loadResult);
+        if (TryCreateCandidate(loadResult, out var candidate))
+        {
+            inventoryCoordinator.DiscardCandidate(candidate);
+        }
+    }
+
+    private static bool TryCreateCandidate(
+        GitPullerLibraryLoadResult loadResult,
+        out RepositoryInventoryCandidate candidate)
+    {
+        if (loadResult.InventoryStamp is not { } stamp || loadResult.ScanMetrics is not { } metrics)
+        {
+            candidate = null!;
+            return false;
+        }
+
+        candidate = new RepositoryInventoryCandidate(loadResult.Inventory, metrics, stamp);
+        return true;
     }
 
     public async Task<GitPullerRunResult> RunAllAsync(
@@ -226,6 +312,15 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
         CancellationToken cancellationToken)
     {
         return runner.RetryRepositoryAsync(previousRunRequest, repoPath, progress, cancellationToken);
+    }
+
+    public Task<GitPullerRunResult> RetryRepositoriesAsync(
+        GitPullerRunRequest previousRunRequest,
+        IReadOnlyCollection<string> repositoryPaths,
+        IProgress<GitPullerProgressEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        return runner.RetryRepositoriesAsync(previousRunRequest, repositoryPaths, progress, cancellationToken);
     }
 }
 

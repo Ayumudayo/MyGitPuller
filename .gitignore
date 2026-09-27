@@ -47,6 +47,7 @@ Thumbs.db
 artifacts/
 Publish/
 .git_repo_cache.json
+.git_repo_cache.json.legacy-v1.*.bak
 git_update_report.md
 git_update_report-*.md
 

@@ -6,6 +6,7 @@ public sealed class LibraryConfig
     public List<string> Categories { get; set; } = [];
     public List<LibraryRepositoryConfig> Repositories { get; set; } = [];
     public List<RemovedRepositoryRecord> RemovedRepositories { get; set; } = [];
+    public List<string> ExcludedPaths { get; set; } = [];
     public GitPullerOptions DefaultOptions { get; set; } = new();
 }
 

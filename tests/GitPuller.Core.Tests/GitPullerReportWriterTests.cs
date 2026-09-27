@@ -34,14 +34,15 @@ public sealed class GitPullerReportWriterTests : IDisposable
     }
 
     [Fact]
-    public void BuildReport_LeavesOperationDetailsOut_WhenVerboseReportIsDisabled()
+    public void BuildReport_IncludesCommandPurposeAndDuration_WhenVerboseReportIsDisabled()
     {
         var report = GitPullerReportWriter.BuildReport(
             CreateRunResult(),
             new GitPullerOptions { VerboseReport = false });
 
         Assert.DoesNotContain("## Worker Execution Details", report);
-        Assert.DoesNotContain("Operations:", report);
+        Assert.Contains("### Git Commands", report);
+        Assert.Contains("| E:\\Repos\\UpdatedRepo | fetch | Fetch remote branches and tags and prune deleted remote refs. | 1.000s | success | `git fetch --all` |", report);
         Assert.Contains("UpdatedRepo", report);
     }
 
@@ -74,6 +75,8 @@ public sealed class GitPullerReportWriterTests : IDisposable
         result.Operations.Add(new RepoOperation
         {
             Command = "git fetch --all",
+            Category = "fetch",
+            Purpose = "Fetch remote branches and tags and prune deleted remote refs.",
             WorkingDirectory = result.Path,
             StartedAt = result.StartedAt,
             Elapsed = TimeSpan.FromSeconds(1),
