@@ -1,5 +1,3 @@
-using System.Threading;
-
 namespace GitPuller;
 
 public sealed class RepoResult
@@ -69,35 +67,6 @@ internal sealed class RemoteBranchRef
     public string RemoteShortName { get; set; } = string.Empty;
     public string RemoteRefName { get; set; } = string.Empty;
     public string Sha { get; set; } = string.Empty;
-}
-
-internal sealed class RepoMutexLease : IDisposable
-{
-    private readonly Mutex mutex;
-    private bool disposed;
-
-    public RepoMutexLease(Mutex mutex)
-    {
-        this.mutex = mutex;
-    }
-
-    public void Dispose()
-    {
-        if (disposed)
-        {
-            return;
-        }
-
-        disposed = true;
-        try
-        {
-            mutex.ReleaseMutex();
-        }
-        finally
-        {
-            mutex.Dispose();
-        }
-    }
 }
 
 public sealed class LogItem

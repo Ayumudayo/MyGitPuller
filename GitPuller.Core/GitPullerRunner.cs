@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 
 namespace GitPuller;
 
@@ -18,6 +16,7 @@ public sealed class GitPullerRunner
     private readonly CommitDeltaReportingWorkflow commitDeltaReportingWorkflow;
     private readonly RemoteRefsSnapshotReader remoteRefsSnapshotReader;
     private readonly GitLockRecoveryService lockRecoveryService;
+    private readonly RepositoryMutex repositoryMutex = new();
 
     public GitPullerRunner()
         : this(new GitCommandExecutor(), remoteRefsSnapshotReader: null, fetchRetryBackoff: null)
@@ -50,7 +49,7 @@ public sealed class GitPullerRunner
             gitCommandGateway,
             gitFetchRetryWorkflow,
             this.lockRecoveryService,
-            TryAcquireRepoMutex);
+            repositoryMutex.TryAcquire);
         repositoryWorktreeSynchronizationWorkflow = new RepositoryWorktreeSynchronizationWorkflow(
             gitCommandGateway,
             gitFetchRetryWorkflow);
@@ -286,7 +285,7 @@ public sealed class GitPullerRunner
             return result;
         }
 
-        using var repoLease = TryAcquireRepoMutex(repository.Path, options, result);
+        using var repoLease = repositoryMutex.TryAcquire(repository.Path, options, result);
         if (repoLease == null)
         {
             return result;
@@ -389,61 +388,6 @@ public sealed class GitPullerRunner
                 options,
                 result,
                 cancellationToken));
-    }
-
-    private static RepoMutexLease? TryAcquireRepoMutex(string repoPath, GitPullerOptions options, RepoResult result)
-    {
-        string normalized;
-        try
-        {
-            normalized = GitRepositorySupport.GetRepoMutexIdentityPath(repoPath)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                .ToUpperInvariant();
-        }
-        catch
-        {
-            normalized = repoPath.ToUpperInvariant();
-        }
-
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)));
-        var mutexName = $"MyGitPuller_{hash}";
-        var mutex = new Mutex(false, mutexName);
-
-        try
-        {
-            if (!mutex.WaitOne(options.GitTimeoutMilliseconds))
-            {
-                mutex.Dispose();
-                result.Failed = true;
-                result.Logs.Add(new LogItem
-                {
-                    Text = $"Timed out waiting for another GitPuller worker using this repository: {repoPath}",
-                    IsError = true
-                });
-                return null;
-            }
-        }
-        catch (AbandonedMutexException)
-        {
-            result.Logs.Add(new LogItem
-            {
-                Text = "Recovered an abandoned GitPuller repository mutex; continuing after previous process exit.",
-                IsWarning = true
-            });
-        }
-        catch (Exception ex)
-        {
-            mutex.Dispose();
-            result.Failed = true;
-            result.Logs.Add(new LogItem
-            {
-                Text = $"Could not acquire repository mutex: {ex.Message}",
-                IsError = true
-            });
-            return null;
-        }
-
-        return new RepoMutexLease(mutex);
     }
 
     private void TrySyncLocalBranchesIfRefsAvailable(
