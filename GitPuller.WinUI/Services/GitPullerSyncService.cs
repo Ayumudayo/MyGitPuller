@@ -141,7 +141,7 @@ public sealed class GitPullerRunnerAdapter : IGitPullerRunner
     }
 }
 
-public sealed class CoreGitPullerSyncService : IGitPullerSyncService
+public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposable
 {
     private const string PreferredDefaultLibraryRoot = @"E:\FF14\Repos\Remotes";
     private const string FallbackLibraryRoot = @"E:\FF14\Repos\MyRepos";
@@ -152,25 +152,55 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
     private readonly IGitPullerReportService reportService;
     private readonly Func<string, bool> directoryExists;
     private readonly string? defaultLibraryRoot;
+    private RepositoryInventoryCoordinator? ownedInventoryCoordinator;
 
     public CoreGitPullerSyncService(
+        RepositoryInventoryCoordinator inventoryCoordinator,
         GitRepositoryScanner? scanner = null,
         LibraryConfigStore? configStore = null,
         GitPullerRunner? runner = null,
         IGitPullerRunner? gitPullerRunner = null,
         IGitPullerReportService? reportService = null,
         Func<string, bool>? directoryExists = null,
-        string? defaultLibraryRoot = null,
-        RepositoryInventoryCoordinator? inventoryCoordinator = null)
+        string? defaultLibraryRoot = null)
     {
         this.configStore = configStore ?? new LibraryConfigStore();
         this.inventoryCoordinator = inventoryCoordinator
-            ?? new RepositoryInventoryCoordinator(scanner ?? new GitRepositoryScanner());
+            ?? throw new ArgumentNullException(nameof(inventoryCoordinator));
         this.runner = gitPullerRunner ?? new GitPullerRunnerAdapter(runner ?? new GitPullerRunner());
         this.reportService = reportService ?? new GitPullerReportService();
         this.directoryExists = directoryExists ?? Directory.Exists;
         this.defaultLibraryRoot = defaultLibraryRoot;
     }
+
+    /// <summary>
+    /// Creates a service with its own inventory coordinator for isolated tests and samples.
+    /// Production composition should pass a coordinator shared with repository management.
+    /// </summary>
+    internal static CoreGitPullerSyncService CreateIsolated(
+        GitRepositoryScanner? scanner = null,
+        LibraryConfigStore? configStore = null,
+        GitPullerRunner? runner = null,
+        IGitPullerRunner? gitPullerRunner = null,
+        IGitPullerReportService? reportService = null,
+        Func<string, bool>? directoryExists = null,
+        string? defaultLibraryRoot = null)
+    {
+        var inventoryCoordinator = new RepositoryInventoryCoordinator(scanner ?? new GitRepositoryScanner());
+        var service = new CoreGitPullerSyncService(
+            inventoryCoordinator,
+            scanner,
+            configStore,
+            runner,
+            gitPullerRunner,
+            reportService,
+            directoryExists,
+            defaultLibraryRoot);
+        service.ownedInventoryCoordinator = inventoryCoordinator;
+        return service;
+    }
+
+    public void Dispose() => Interlocked.Exchange(ref ownedInventoryCoordinator, null)?.Dispose();
 
     public string GetDefaultLibraryRoot()
     {

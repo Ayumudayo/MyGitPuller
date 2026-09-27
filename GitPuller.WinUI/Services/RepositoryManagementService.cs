@@ -53,7 +53,7 @@ public interface IRemovedRepositoryDirectoryDeleter
     void Delete(string removedPath);
 }
 
-public sealed class CoreRepositoryManagementService : IRepositoryManagementService
+public sealed class CoreRepositoryManagementService : IRepositoryManagementService, IDisposable
 {
     private const string RestoreValidationRemoteUrl = "https://example.invalid/restore.git";
 
@@ -63,40 +63,87 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
     private readonly RepositoryRemovalService removalService;
     private readonly IRemovedRepositoryDirectoryDeleter removedRepositoryDirectoryDeleter;
     private readonly RepositoryInventoryCoordinator inventoryCoordinator;
+    private RepositoryInventoryCoordinator? ownedInventoryCoordinator;
 
     public CoreRepositoryManagementService(
+        RepositoryInventoryCoordinator inventoryCoordinator,
         LibraryConfigStore? configStore = null,
         GitRepositoryScanner? scanner = null,
         RepositoryCloneService? cloneService = null,
         RepositoryRemovalService? removalService = null,
-        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null,
-        RepositoryInventoryCoordinator? inventoryCoordinator = null)
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
         : this(
+            inventoryCoordinator,
             new LibraryConfigStoreAdapter(configStore ?? new LibraryConfigStore()),
             scanner,
             cloneService,
             removalService,
-            removedRepositoryDirectoryDeleter,
-            inventoryCoordinator)
+            removedRepositoryDirectoryDeleter)
     {
     }
 
     public CoreRepositoryManagementService(
+        RepositoryInventoryCoordinator inventoryCoordinator,
         IRepositoryManagementConfigStore configStore,
         GitRepositoryScanner? scanner = null,
         RepositoryCloneService? cloneService = null,
         RepositoryRemovalService? removalService = null,
-        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null,
-        RepositoryInventoryCoordinator? inventoryCoordinator = null)
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
     {
-        this.configStore = configStore;
+        this.configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         this.scanner = scanner ?? new GitRepositoryScanner();
         this.cloneService = cloneService ?? new RepositoryCloneService();
         this.removalService = removalService ?? new RepositoryRemovalService();
         this.removedRepositoryDirectoryDeleter = removedRepositoryDirectoryDeleter ?? RemovedRepositoryDirectoryDeleter.Instance;
         this.inventoryCoordinator = inventoryCoordinator
-            ?? new RepositoryInventoryCoordinator(this.scanner);
+            ?? throw new ArgumentNullException(nameof(inventoryCoordinator));
     }
+
+    /// <summary>
+    /// Creates an isolated inventory owner for tests and samples that do not share state with sync.
+    /// Production composition should pass the same coordinator to sync and repository management.
+    /// </summary>
+    internal static CoreRepositoryManagementService CreateIsolated(
+        LibraryConfigStore? configStore = null,
+        GitRepositoryScanner? scanner = null,
+        RepositoryCloneService? cloneService = null,
+        RepositoryRemovalService? removalService = null,
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
+    {
+        var effectiveScanner = scanner ?? new GitRepositoryScanner();
+        var inventoryCoordinator = new RepositoryInventoryCoordinator(effectiveScanner);
+        var service = new CoreRepositoryManagementService(
+            inventoryCoordinator,
+            configStore,
+            effectiveScanner,
+            cloneService,
+            removalService,
+            removedRepositoryDirectoryDeleter);
+        service.ownedInventoryCoordinator = inventoryCoordinator;
+        return service;
+    }
+
+    internal static CoreRepositoryManagementService CreateIsolated(
+        IRepositoryManagementConfigStore configStore,
+        GitRepositoryScanner? scanner = null,
+        RepositoryCloneService? cloneService = null,
+        RepositoryRemovalService? removalService = null,
+        IRemovedRepositoryDirectoryDeleter? removedRepositoryDirectoryDeleter = null)
+    {
+        var effectiveScanner = scanner ?? new GitRepositoryScanner();
+        var inventoryCoordinator = new RepositoryInventoryCoordinator(effectiveScanner);
+        var service = new CoreRepositoryManagementService(
+            inventoryCoordinator,
+            configStore,
+            effectiveScanner,
+            cloneService,
+            removalService,
+            removedRepositoryDirectoryDeleter);
+        service.ownedInventoryCoordinator = inventoryCoordinator;
+        return service;
+    }
+
+    public void Dispose() => Interlocked.Exchange(ref ownedInventoryCoordinator, null)?.Dispose();
 
     public RepositoryAddPreview PreviewAddRepository(RepositoryAddRequest request)
     {

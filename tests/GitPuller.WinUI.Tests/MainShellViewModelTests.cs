@@ -1961,7 +1961,7 @@ public sealed class MainShellViewModelTests
         };
         var configStore = new LibraryConfigStore();
         await configStore.SaveAsync(config, CancellationToken.None);
-        var service = new CoreRepositoryManagementService(configStore);
+        using var service = CoreRepositoryManagementService.CreateIsolated(configStore);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RestoreRepositoryAsAsync(libraryRoot, removed, "Plugins", " ", CancellationToken.None));
@@ -1984,7 +1984,7 @@ public sealed class MainShellViewModelTests
         {
             RespectCancellationOnSave = true
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
         using var cancellationTokenSource = new CancellationTokenSource();
         cancellationTokenSource.Cancel();
 
@@ -2018,9 +2018,7 @@ public sealed class MainShellViewModelTests
             RepositoryInventoryFreshness.PreferFresh,
             CancellationToken.None);
         Assert.True(inventoryCoordinator.TryActivate(initialInventory));
-        var service = new CoreRepositoryManagementService(
-            store,
-            inventoryCoordinator: inventoryCoordinator);
+        var service = new CoreRepositoryManagementService(inventoryCoordinator, store);
 
         var result = await service.SaveDefaultOptionsAsync(libraryRoot, options, cancellationTokenSource.Token);
 
@@ -2046,7 +2044,7 @@ public sealed class MainShellViewModelTests
         {
             ThrowOnSave = true
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.CloneRepositoryAsync(
             new RepositoryAddRequest(libraryRoot, "Plugins", remotePath),
@@ -2078,7 +2076,7 @@ public sealed class MainShellViewModelTests
                 lockHandle = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         try
         {
@@ -2117,7 +2115,7 @@ public sealed class MainShellViewModelTests
         {
             ThrowOnSave = true
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RestoreRepositoryAsync(libraryRoot, removed, CancellationToken.None));
@@ -2143,7 +2141,7 @@ public sealed class MainShellViewModelTests
             ThrowOnSave = true,
             BeforeSaveFailure = () => Directory.CreateDirectory(removed.RemovedPath)
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RestoreRepositoryAsync(libraryRoot, removed, CancellationToken.None));
@@ -2175,7 +2173,7 @@ public sealed class MainShellViewModelTests
         {
             ThrowOnSave = true
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RestoreRepositoryAsAsync(libraryRoot, removed, "Tools", "RestoreAsLocal", CancellationToken.None));
@@ -2202,7 +2200,7 @@ public sealed class MainShellViewModelTests
             ThrowOnSave = true,
             BeforeSaveFailure = () => Directory.CreateDirectory(removed.RemovedPath)
         };
-        var service = new CoreRepositoryManagementService(store);
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RestoreRepositoryAsAsync(libraryRoot, removed, "Tools", "RestoreAsLocal", CancellationToken.None));
@@ -2234,7 +2232,7 @@ public sealed class MainShellViewModelTests
             ThrowOnSave = true
         };
         var deleter = new RecordingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2270,7 +2268,7 @@ public sealed class MainShellViewModelTests
             },
             CancellationToken.None);
         var deleter = new RecordingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             configStore,
             removedRepositoryDirectoryDeleter: deleter);
         var manifestPath = RollbackExclusionManifestStore.GetManifestPath(libraryRoot);
@@ -2306,7 +2304,7 @@ public sealed class MainShellViewModelTests
             RemovedRepositories = [removed]
         });
         var deleter = new ThrowingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2338,7 +2336,7 @@ public sealed class MainShellViewModelTests
         };
         using var cts = new CancellationTokenSource();
         var deleter = new CancellingThrowingRemovedRepositoryDirectoryDeleter(cts);
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2369,7 +2367,7 @@ public sealed class MainShellViewModelTests
             ThrowOnSave = true
         };
         var deleter = new RecordingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2399,7 +2397,7 @@ public sealed class MainShellViewModelTests
             ThrowOnSaveCall = 2
         };
         var deleter = new ThrowingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2428,7 +2426,7 @@ public sealed class MainShellViewModelTests
             RemovedRepositories = [removed]
         });
         var deleter = new RecordingRemovedRepositoryDirectoryDeleter();
-        var service = new CoreRepositoryManagementService(
+        using var service = CoreRepositoryManagementService.CreateIsolated(
             store,
             removedRepositoryDirectoryDeleter: deleter);
 
@@ -2987,7 +2985,7 @@ public sealed class MainShellViewModelTests
                         remotePath)
                 ]));
 
-        var service = new CoreGitPullerSyncService();
+        using var service = CoreGitPullerSyncService.CreateIsolated();
         var result = await service.RunAllAsync(request, progress: null, CancellationToken.None);
 
         Assert.Equal(Path.Combine(libraryRoot, GitPullerReportWriter.LatestReportFileName), result.LatestReportPath);
@@ -3002,7 +3000,7 @@ public sealed class MainShellViewModelTests
     {
         var libraryRoot = Path.Combine(TestRoot, "sync-service", Guid.NewGuid().ToString("N"), "library");
         CreateRepositoryDirectory(Path.Combine(libraryRoot, "Plugins", "RepoA"));
-        var service = new CoreGitPullerSyncService();
+        using var service = CoreGitPullerSyncService.CreateIsolated();
         using var cancellationTokenSource = new CancellationTokenSource();
         cancellationTokenSource.Cancel();
 
@@ -3034,7 +3032,7 @@ public sealed class MainShellViewModelTests
                         remotePath)
                 ]));
         var progress = new CapturingProgress();
-        var service = new CoreGitPullerSyncService(
+        using var service = CoreGitPullerSyncService.CreateIsolated(
             reportService: new ThrowingGitPullerReportService(new IOException("Report target is unavailable.")));
 
         var result = await service.RunAllAsync(request, progress, CancellationToken.None);
@@ -3101,7 +3099,7 @@ public sealed class MainShellViewModelTests
                 ]));
         using var cts = new CancellationTokenSource();
         var progress = new CapturingProgress();
-        var service = new CoreGitPullerSyncService(
+        using var service = CoreGitPullerSyncService.CreateIsolated(
             reportService: new ThrowingGitPullerReportService(new OperationCanceledException(cts.Token)));
 
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
@@ -3128,7 +3126,7 @@ public sealed class MainShellViewModelTests
             LatestReportPath = runnerLatestReportPath,
             RunReportPath = runnerRunReportPath
         });
-        var service = new CoreGitPullerSyncService(
+        using var service = CoreGitPullerSyncService.CreateIsolated(
             gitPullerRunner: runner,
             reportService: new ThrowingGitPullerReportService(new IOException("Report writer failed.")));
 
@@ -3153,7 +3151,7 @@ public sealed class MainShellViewModelTests
             RepositoryResults = []
         };
         var runner = new FakeGitPullerRunner(expected);
-        var service = new CoreGitPullerSyncService(gitPullerRunner: runner);
+        using var service = CoreGitPullerSyncService.CreateIsolated(gitPullerRunner: runner);
         var progress = new CapturingProgress();
         using var cancellationTokenSource = new CancellationTokenSource();
         var repositoryPaths = new[]

@@ -38,7 +38,7 @@ public sealed class RepositoryInventoryCoordinatorTests
         using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
         var initial = await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
         Assert.True(coordinator.TryActivate(initial));
-        var service = new CoreRepositoryManagementService(store, inventoryCoordinator: coordinator);
+        var service = new CoreRepositoryManagementService(coordinator, store);
 
         var optionsResult = await service.SaveDefaultOptionsAsync(
             root,
@@ -116,7 +116,7 @@ public sealed class RepositoryInventoryCoordinatorTests
         using var coordinator = CreateCoordinator(scanner, watcherFactory);
         var initial = await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
         Assert.True(coordinator.TryActivate(initial));
-        var service = new CoreRepositoryManagementService(store, inventoryCoordinator: coordinator);
+        var service = new CoreRepositoryManagementService(coordinator, store);
 
         var result = await service.RestoreRepositoryAsync(root, removed, CancellationToken.None);
 
@@ -160,7 +160,7 @@ public sealed class RepositoryInventoryCoordinatorTests
             RepositoryWatcherChangeKind.Created,
             Path.Combine(root, "unrelated"),
             IsDirectory: true));
-        var service = new CoreRepositoryManagementService(store, inventoryCoordinator: coordinator);
+        var service = new CoreRepositoryManagementService(coordinator, store);
 
         var committed = await service.RestoreRepositoryAsync(root, removed, CancellationToken.None);
 
@@ -196,7 +196,7 @@ public sealed class RepositoryInventoryCoordinatorTests
         using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
         var initial = await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
         Assert.True(coordinator.TryActivate(initial));
-        var service = new CoreRepositoryManagementService(store, inventoryCoordinator: coordinator);
+        var service = new CoreRepositoryManagementService(coordinator, store);
 
         var result = await service.CloneRepositoryAsync(
             new RepositoryAddRequest(libraryRoot, "Plugins", remote, "Cloned"),
@@ -219,9 +219,9 @@ public sealed class RepositoryInventoryCoordinatorTests
         using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
         var root = TestRoot("sync-service-reuse");
         var service = new CoreGitPullerSyncService(
+            coordinator,
             configStore: new LibraryConfigStore(),
-            defaultLibraryRoot: root,
-            inventoryCoordinator: coordinator);
+            defaultLibraryRoot: root);
 
         var initialized = await service.LoadLibraryAsync(root, CancellationToken.None);
         Assert.True(service.TryActivateLibrary(initialized));
@@ -229,6 +229,39 @@ public sealed class RepositoryInventoryCoordinatorTests
 
         Assert.Equal(1, scanner.CallCount);
         Assert.Equal(initialized.InventoryStamp, immediateSyncLoad.InventoryStamp);
+    }
+
+    [Fact]
+    public async Task SyncAndManagementServices_UseTheSameInjectedCoordinator()
+    {
+        var root = UniquePhysicalRoot("shared-service-coordinator");
+        Directory.CreateDirectory(root);
+        var configStore = new LibraryConfigStore();
+        await configStore.SaveAsync(new LibraryConfig
+        {
+            LibraryRoot = root,
+            Categories = ["Plugins"]
+        }, CancellationToken.None);
+
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot, "scanned"));
+        using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
+        var syncService = new CoreGitPullerSyncService(
+            coordinator,
+            configStore: configStore,
+            defaultLibraryRoot: root);
+        var managementService = new CoreRepositoryManagementService(coordinator, configStore);
+
+        var initial = await syncService.LoadLibraryAsync(root, CancellationToken.None);
+        Assert.True(syncService.TryActivateLibrary(initial));
+        var updated = await managementService.SaveDefaultOptionsAsync(
+            root,
+            new GitPullerOptions { GitTimeoutMilliseconds = 4321 },
+            CancellationToken.None);
+
+        Assert.Equal(1, scanner.CallCount);
+        Assert.Equal(initial.InventoryStamp?.RootGeneration, updated.InventoryStamp?.RootGeneration);
+        Assert.Equal("winui-full-scan", updated.ScanMetrics?.InventorySource);
+        TryDelete(root);
     }
 
     [Fact]

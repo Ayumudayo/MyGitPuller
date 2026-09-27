@@ -37,7 +37,7 @@ public sealed class GitPullerInventoryMetricsTests
             RepositoriesFound = 1
         };
         var reportService = new CapturingReportService();
-        var syncService = new CoreGitPullerSyncService(
+        using var syncService = CoreGitPullerSyncService.CreateIsolated(
             gitPullerRunner: new StaticRunner(new GitPullerRunResult()),
             reportService: reportService);
         var request = new GitPullerRunRequest(

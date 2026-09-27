@@ -17,11 +17,11 @@ internal static class MainShellCompositionRoot
         var configStore = new LibraryConfigStore();
         var inventoryCoordinator = new RepositoryInventoryCoordinator();
         var syncService = new CoreGitPullerSyncService(
-            configStore: configStore,
-            inventoryCoordinator: inventoryCoordinator);
+            inventoryCoordinator,
+            configStore: configStore);
         var repositoryManagementService = new CoreRepositoryManagementService(
-            configStore: configStore,
-            inventoryCoordinator: inventoryCoordinator);
+            inventoryCoordinator,
+            configStore: configStore);
 
         return new MainShellViewModel(
             syncService.GetDefaultLibraryRoot(),
