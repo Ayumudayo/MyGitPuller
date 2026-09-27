@@ -159,8 +159,11 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                     {
                         state.LastInvalidationReason = RepositoryInventoryInvalidationReason.ExplicitForceRescan;
                     }
-                    else if (state.Snapshot is not null
-                        && timeProvider.GetUtcNow() - state.ScannedAt > sessionMaximumAge)
+                    else if (RepositoryInventoryInvalidationPolicy.HasExceededSessionMaximumAge(
+                        state.Snapshot is not null,
+                        state.ScannedAt,
+                        timeProvider.GetUtcNow(),
+                        sessionMaximumAge))
                     {
                         state.LastInvalidationReason = RepositoryInventoryInvalidationReason.SessionMaximumAge;
                     }
@@ -402,7 +405,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
 
         var state = stateStore.GetOrCreate(
             root,
-            CreatePolicyFingerprint(config));
+            RepositoryInventoryInvalidationPolicy.CreateScanPolicyFingerprint(config));
 
         return state;
     }
@@ -471,25 +474,27 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
 
     private void ApplyScanPolicy(RepositoryInventoryRootState state, LibraryConfig config)
     {
-        var fingerprint = CreatePolicyFingerprint(config);
-        if (string.Equals(state.ScanPolicyFingerprint, fingerprint, StringComparison.Ordinal))
+        var evaluation = RepositoryInventoryInvalidationPolicy.EvaluateScanPolicy(
+            state.ScanPolicyFingerprint,
+            config);
+        state.ScanPolicyFingerprint = evaluation.Fingerprint;
+        if (!evaluation.Invalidation.ShouldInvalidate)
         {
             return;
         }
 
-        state.ScanPolicyFingerprint = fingerprint;
-        MarkDirtyState(
-            state,
-            RepositoryInventoryDirtyKind.Topology,
-            RepositoryInventoryInvalidationReason.ScanPolicyChanged);
+        MarkDirtyState(state, evaluation.Invalidation.DirtyKind, evaluation.Invalidation.Reason!.Value);
     }
 
     private bool CanReuseSnapshot(RepositoryInventoryRootState state)
     {
-        return state.Snapshot is not null
-            && state.DirtyKind == RepositoryInventoryDirtyKind.None
-            && state.WatcherAvailable
-            && timeProvider.GetUtcNow() - state.ScannedAt <= sessionMaximumAge;
+        return RepositoryInventoryInvalidationPolicy.CanReuseSnapshot(
+            state.Snapshot is not null,
+            state.DirtyKind,
+            state.WatcherAvailable,
+            state.ScannedAt,
+            timeProvider.GetUtcNow(),
+            sessionMaximumAge);
     }
 
     private async Task<RepositoryInventoryScanPublishResult> ScanAndPublishAsync(
@@ -563,10 +568,11 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 // Invalidate callbacks immediately, then let the next coordinator
                 // request dispose/recreate the watcher outside the event callback.
                 state.WatcherGeneration++;
-                MarkDirtyState(
-                    state,
-                    RepositoryInventoryDirtyKind.Topology,
-                    RepositoryInventoryInvalidationReason.WatcherOverflow);
+                var errorDecision = RepositoryInventoryInvalidationPolicy.ClassifyWatcherChange(
+                    state.LibraryRoot,
+                    state.Snapshot,
+                    change);
+                MarkDirtyState(state, errorDecision.DirtyKind, errorDecision.Reason!.Value);
                 return;
             }
 
@@ -575,96 +581,17 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 return;
             }
 
-            var dirtyKind = ClassifyChange(state, change);
-            if (dirtyKind == RepositoryInventoryDirtyKind.None)
+            var decision = RepositoryInventoryInvalidationPolicy.ClassifyWatcherChange(
+                state.LibraryRoot,
+                state.Snapshot,
+                change);
+            if (!decision.ShouldInvalidate)
             {
                 return;
             }
 
-            MarkDirtyState(
-                state,
-                dirtyKind,
-                dirtyKind == RepositoryInventoryDirtyKind.Metadata
-                    ? RepositoryInventoryInvalidationReason.WatcherMetadataChanged
-                    : RepositoryInventoryInvalidationReason.WatcherTopologyChanged);
+            MarkDirtyState(state, decision.DirtyKind, decision.Reason!.Value);
         }
-    }
-
-    private static RepositoryInventoryDirtyKind ClassifyChange(
-        RepositoryInventoryRootState state,
-        RepositoryWatcherChange change)
-    {
-        var paths = new[] { change.Path, change.OldPath }
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path => NormalizePath(path!))
-            .ToArray();
-
-        foreach (var path in paths)
-        {
-            if (PathsEqual(path, LibraryConfigStore.GetDefaultConfigPath(state.LibraryRoot)))
-            {
-                return RepositoryInventoryDirtyKind.Topology;
-            }
-
-            foreach (var repository in state.Snapshot?.Repositories ?? [])
-            {
-                var repoPath = NormalizePath(repository.Path);
-                if (PathsEqual(path, repoPath))
-                {
-                    return RepositoryInventoryDirtyKind.Topology;
-                }
-
-                if (!IsBelow(path, repoPath))
-                {
-                    continue;
-                }
-
-                var gitAdminPath = Path.Combine(repoPath, ".git");
-                if (PathsEqual(path, gitAdminPath))
-                {
-                    // The .git entry can be either an admin directory or a gitdir
-                    // pointer file for linked worktrees. Its replacement/removal
-                    // changes repository topology in either representation.
-                    return RepositoryInventoryDirtyKind.Topology;
-                }
-
-                if (PathsEqual(path, Path.Combine(gitAdminPath, "config")))
-                {
-                    return RepositoryInventoryDirtyKind.Metadata;
-                }
-
-                if (PathsEqual(path, Path.Combine(gitAdminPath, "commondir"))
-                    || IsGitAdministrativeTopologyPath(gitAdminPath, path))
-                {
-                    return RepositoryInventoryDirtyKind.Topology;
-                }
-
-                // Ordinary Git data churn below a known repository does not change inventory.
-                goto NextPath;
-            }
-
-            if (Path.GetFileName(path).Equals(".git", StringComparison.OrdinalIgnoreCase)
-                || change.IsDirectory
-                || change.Kind is RepositoryWatcherChangeKind.Deleted or RepositoryWatcherChangeKind.Renamed)
-            {
-                return RepositoryInventoryDirtyKind.Topology;
-            }
-
-        NextPath:
-            ;
-        }
-
-        return RepositoryInventoryDirtyKind.None;
-    }
-
-    private static bool IsGitAdministrativeTopologyPath(string gitAdminPath, string path)
-    {
-        var worktreesPath = Path.Combine(gitAdminPath, "worktrees");
-        var modulesPath = Path.Combine(gitAdminPath, "modules");
-        return PathsEqual(path, worktreesPath)
-            || IsBelow(path, worktreesPath)
-            || PathsEqual(path, modulesPath)
-            || IsBelow(path, modulesPath);
     }
 
     private void MarkDirtyUnderLock(
@@ -687,13 +614,6 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         state.LastInvalidationReason = reason;
     }
 
-    private static string CreatePolicyFingerprint(LibraryConfig config)
-    {
-        return string.Join(
-            "\n",
-            GitRepositoryScanPolicy.FromConfig(config).ExcludedRelativePaths);
-    }
-
     private static LibraryConfig CloneConfig(LibraryConfig config)
     {
         var root = NormalizePath(config.LibraryRoot);
@@ -714,14 +634,6 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             state.LibraryRoot,
             state.RootGeneration,
             state.PublishedGeneration);
-    }
-
-    private static bool IsBelow(string path, string parent)
-    {
-        return path.StartsWith(
-            parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar,
-            StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool PathsEqual(string? left, string? right)
