@@ -76,7 +76,7 @@ Fixture IDs:
 - U8: two-level recursive submodules.
 - F0: permanently missing local-file remote.
 - F1: deterministic remote-helper timeout with a blocking child process.
-- F2: fresh and stale lock policy.
+- F2: stale locks are removed during preflight; a fresh orphan is removed only after Git reports a lock conflict and owner/lease checks prove it safe.
 
 ## Isolation and reproducibility
 

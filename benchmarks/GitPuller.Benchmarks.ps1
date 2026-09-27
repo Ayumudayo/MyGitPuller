@@ -99,6 +99,20 @@ function Assert-BenchmarkCondition {
     }
 }
 
+function Set-ProcessEnvironmentVariable {
+    param([Parameter(Mandatory = $true)][string]$Name, [AllowNull()][object]$Value)
+
+    if ($null -eq $Value) {
+        # On Windows, Environment.SetEnvironmentVariable(name, null, Process) can leave
+        # an empty entry. Git treats that as a configured path for variables such as
+        # GIT_DIR, so remove the Env provider entry instead.
+        Set-Item -LiteralPath "Env:\$Name" -Value $null
+        return
+    }
+
+    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
+}
+
 function ConvertTo-Sha256 {
     param([Parameter(Mandatory = $true)][string]$Text)
 
@@ -208,7 +222,7 @@ function Invoke-NativeChecked {
     foreach ($key in $Environment.Keys) {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
         $value = $Environment[$key]
-        [Environment]::SetEnvironmentVariable($key, $(if ($null -eq $value) { $null } else { [string]$value }), 'Process')
+        Set-ProcessEnvironmentVariable $key $(if ($null -eq $value) { $null } else { [string]$value })
     }
 
     Push-Location -LiteralPath $WorkingDirectory
@@ -222,7 +236,7 @@ function Invoke-NativeChecked {
     finally {
         Pop-Location
         foreach ($key in $Environment.Keys) {
-            [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
+            Set-ProcessEnvironmentVariable $key $saved[$key]
         }
     }
 
@@ -323,7 +337,7 @@ function Test-HostileInheritedGitEnvironmentIsolation {
     }
     finally {
         foreach ($key in $hostile.Keys) {
-            [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
+            Set-ProcessEnvironmentVariable $key $saved[$key]
         }
         if (Test-Path -LiteralPath $selfTestRoot) { Remove-SafeBenchmarkChild $selfTestRoot }
     }
@@ -767,7 +781,7 @@ function New-FailureFixture {
             Write-Utf8NoBom (Join-Path $fresh.Repository '.git\index.lock') 'fresh lock'
             Write-Utf8NoBom (Join-Path $stale.Repository '.git\index.lock') 'stale lock'
             (Get-Item -LiteralPath (Join-Path $stale.Repository '.git\index.lock')).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
-            $Fixture.ExpectedExit = 1
+            $Fixture.ExpectedExit = 0
         }
     }
     $Fixture.ExpectedInventoryCount = $Fixture.RepoPaths.Count
@@ -1055,13 +1069,13 @@ function Get-DiagnosticContract {
         elseif ($Body -match '(?i)(submodule .*failed|failed to clone.*submodule|submodule update failed|submodule fetch failed)') { $category = 'SubmoduleFailure' }
         elseif ($Body -match '(?i)(repository .*not found|does not appear to be a git repository|could not read from remote repository|remote repository .*not found|access (?:is )?denied)') { $category = 'RemoteNotFoundOrNoAccess' }
         elseif ($Body -match '(?i)(destination path .*already exists|clone destination|path conflict)') { $category = 'ClonePathConflict' }
-        elseif ($Body -match '(?i)(stale .*lock.*removed|removed stale .*lock)') {
+        elseif ($Body -match '(?i)(stale .*lock.*removed|removed (?:stale )?git lock file|removed stale .*lock)') {
             $category = 'StaleLockRemoved'
             $severity = 'Warning'
         }
         else { $category = 'UnknownGitFailure' }
     }
-    elseif ($Body -match '(?i)(stale .*lock.*removed|removed stale .*lock)') {
+    elseif ($Body -match '(?i)(stale .*lock.*removed|removed (?:stale )?git lock file|removed stale .*lock)') {
         $category = 'StaleLockRemoved'
         $severity = 'Warning'
     }
@@ -1710,7 +1724,7 @@ function Invoke-ScenarioOracle {
 
     $reportContract = $PostState.ReportContract
     if ($expectsReport) {
-        $expectedFailed = switch ($Cell.Scenario) { 'F0' { 1 } 'F1' { 1 } 'F2' { 1 } default { 0 } }
+        $expectedFailed = switch ($Cell.Scenario) { 'F0' { 1 } 'F1' { 1 } default { 0 } }
         $expectedSuccessful = $Fixture.ExpectedInventoryCount - $expectedFailed
         $expectedNewCommits = Get-ExpectedScenarioNewCommitCount $Fixture $Cell
         $checks.Add([ordered]@{ Name = 'report-total-repositories'; Passed = [int]$reportContract.TotalRepositories -eq $Fixture.ExpectedInventoryCount; Expected = $Fixture.ExpectedInventoryCount; Actual = $reportContract.TotalRepositories })
@@ -1738,8 +1752,8 @@ function Invoke-ScenarioOracle {
         }
         elseif ($Cell.Scenario -eq 'F2') {
             $categories = @($reportContract.RepositoryResults | ForEach-Object { $_.DiagnosticCategory })
-            $checks.Add([ordered]@{ Name = 'report-diagnostic:F2-active-lock'; Passed = $categories -contains 'LockExistsRecent'; Expected = 'contains LockExistsRecent'; Actual = $categories })
             $checks.Add([ordered]@{ Name = 'report-diagnostic:F2-stale-lock'; Passed = $categories -contains 'StaleLockRemoved'; Expected = 'contains StaleLockRemoved'; Actual = $categories })
+            $checks.Add([ordered]@{ Name = 'report-diagnostic:F2-no-unresolved-recent-lock'; Passed = $categories -notcontains 'LockExistsRecent'; Expected = 'no LockExistsRecent'; Actual = $categories })
         }
     }
 
@@ -1818,7 +1832,7 @@ function Invoke-ScenarioOracle {
         'F2' {
             $fresh = $Fixture.RepoPaths | Where-Object { [IO.Path]::GetFileName($_) -eq 'fresh-lock' } | Select-Object -First 1
             $stale = $Fixture.RepoPaths | Where-Object { [IO.Path]::GetFileName($_) -eq 'stale-lock' } | Select-Object -First 1
-            $checks.Add([ordered]@{ Name = 'fresh-lock-preserved'; Passed = Test-Path -LiteralPath (Join-Path $fresh '.git\index.lock'); Expected = 'present'; Actual = Test-Path -LiteralPath (Join-Path $fresh '.git\index.lock') })
+            $checks.Add([ordered]@{ Name = 'fresh-orphan-lock-removed-after-conflict'; Passed = -not (Test-Path -LiteralPath (Join-Path $fresh '.git\index.lock')); Expected = 'absent'; Actual = Test-Path -LiteralPath (Join-Path $fresh '.git\index.lock') })
             $checks.Add([ordered]@{ Name = 'stale-lock-removed'; Passed = -not (Test-Path -LiteralPath (Join-Path $stale '.git\index.lock')); Expected = 'absent'; Actual = Test-Path -LiteralPath (Join-Path $stale '.git\index.lock') })
         }
     }
@@ -2582,7 +2596,14 @@ try {
     Assert-NoSentinelArtifact $script:OutputRoot
 
     $trackedStateAfter = Get-ToolOutput 'git' @('-C', $script:RepoRoot, 'status', '--porcelain=v1', '--untracked-files=no')
-    Assert-BenchmarkCondition ($trackedStateAfter -eq $script:TrackedStateBefore) 'Tracked workspace state changed while the benchmark was running.'
+    if ($trackedStateAfter -ne $script:TrackedStateBefore) {
+        $beforeEntries = @($script:TrackedStateBefore -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $afterEntries = @($trackedStateAfter -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $changedEntries = @(Compare-Object -ReferenceObject $beforeEntries -DifferenceObject $afterEntries | ForEach-Object {
+            '{0}: {1}' -f $(if ($_.SideIndicator -eq '<=') { 'before' } else { 'after' }), $_.InputObject
+        })
+        throw "Tracked workspace state changed while the benchmark was running. Differences: $($changedEntries -join ' | ')"
+    }
     $runSucceeded = $true
     Write-Host "Benchmark complete: $($script:OutputRoot)"
 }
