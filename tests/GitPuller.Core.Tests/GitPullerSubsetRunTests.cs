@@ -96,6 +96,183 @@ public sealed class GitPullerSubsetRunTests : IDisposable
         var result = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(repositories.Count, result.TotalRepositories);
         Assert.Equal(expectedPeak, peak);
+        Assert.All(result.RepositoryResults, repositoryResult =>
+            Assert.InRange(repositoryResult.WorkerSlot, 1, expectedPeak));
+        Assert.Equal(expectedPeak, result.RepositoryResults.Select(repositoryResult => repositoryResult.WorkerSlot).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task RunAllAsync_AssignsStableBoundedSlotsAndExecutesEachRepositoryOnce()
+    {
+        const int configuredWorkers = 5;
+        var repositories = CreateRepositories(Enumerable.Range(1, 16).Select(index => $"RunAll{index}").ToArray());
+        using var initialWorkersEntered = new CountdownEvent(configuredWorkers);
+        using var releaseInitialWorkers = new ManualResetEventSlim();
+        var executionCounts = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var activeExecutions = 0;
+        var peakExecutions = 0;
+        var initialExecutionCount = 0;
+        var runner = CreateRunner((repository, _, _) =>
+        {
+            executionCounts.AddOrUpdate(repository.Path, 1, (_, count) => count + 1);
+            var active = Interlocked.Increment(ref activeExecutions);
+            UpdateMaximum(ref peakExecutions, active);
+            if (Interlocked.Increment(ref initialExecutionCount) <= configuredWorkers)
+            {
+                initialWorkersEntered.Signal();
+                releaseInitialWorkers.Wait(TimeSpan.FromSeconds(10));
+            }
+
+            Interlocked.Decrement(ref activeExecutions);
+            return Success(repository);
+        });
+
+        var runTask = runner.RunAllAsync(
+            CreateRequest(repositories, configuredWorkers),
+            progress: null,
+            CancellationToken.None);
+
+        try
+        {
+            Assert.True(initialWorkersEntered.Wait(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            releaseInitialWorkers.Set();
+        }
+
+        var result = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(repositories.Count, result.TotalRepositories);
+        Assert.Equal(repositories.Count, executionCounts.Count);
+        Assert.All(executionCounts.Values, count => Assert.Equal(1, count));
+        Assert.Equal(configuredWorkers, peakExecutions);
+        Assert.All(result.RepositoryResults, repositoryResult =>
+            Assert.InRange(repositoryResult.WorkerSlot, 1, configuredWorkers));
+        Assert.Equal(configuredWorkers, result.RepositoryResults.Select(repositoryResult => repositoryResult.WorkerSlot).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task RunAllAsync_UnlimitedParallelismUsesProcessorBoundedWorkerPool()
+    {
+        var repositories = CreateRepositories(Enumerable.Range(1, 8).Select(index => $"Unlimited{index}").ToArray());
+        var expectedWorkers = Math.Max(1, Math.Min(repositories.Count, Environment.ProcessorCount));
+        using var initialWorkersEntered = new CountdownEvent(expectedWorkers);
+        using var releaseInitialWorkers = new ManualResetEventSlim();
+        var activeExecutions = 0;
+        var peakExecutions = 0;
+        var initialExecutionCount = 0;
+        var runner = CreateRunner((repository, _, _) =>
+        {
+            var active = Interlocked.Increment(ref activeExecutions);
+            UpdateMaximum(ref peakExecutions, active);
+            if (Interlocked.Increment(ref initialExecutionCount) <= expectedWorkers)
+            {
+                initialWorkersEntered.Signal();
+                releaseInitialWorkers.Wait(TimeSpan.FromSeconds(10));
+            }
+
+            Interlocked.Decrement(ref activeExecutions);
+            return Success(repository);
+        });
+
+        var runTask = runner.RunAllAsync(
+            CreateRequest(repositories, workers: -1),
+            progress: null,
+            CancellationToken.None);
+
+        try
+        {
+            Assert.True(initialWorkersEntered.Wait(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            releaseInitialWorkers.Set();
+        }
+
+        var result = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(repositories.Count, result.TotalRepositories);
+        Assert.Equal(expectedWorkers, peakExecutions);
+        Assert.Equal(expectedWorkers, result.RepositoryResults.Select(repositoryResult => repositoryResult.WorkerSlot).Distinct().Count());
+        Assert.All(result.RepositoryResults, repositoryResult =>
+            Assert.InRange(repositoryResult.WorkerSlot, 1, expectedWorkers));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-2)]
+    public async Task RunAllAsync_RejectsInvalidConfiguredParallelism(int configuredWorkers)
+    {
+        var repository = CreateRepositories("InvalidParallelism")[0];
+        var executionCount = 0;
+        var progress = new RecordingProgress();
+        var runner = CreateRunner((target, _, _) =>
+        {
+            Interlocked.Increment(ref executionCount);
+            return Success(target);
+        });
+
+        var runTask = runner.RunAllAsync(
+            CreateRequest([repository], workers: configuredWorkers),
+            progress,
+            CancellationToken.None);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            await runTask.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(0, executionCount);
+        Assert.Empty(progress.Events);
+    }
+
+    [Fact]
+    public async Task RunAllAsync_DeduplicatesCanonicalRepositoryTargetsBeforeScheduling()
+    {
+        var repository = CreateRepositories("DuplicateTarget")[0];
+        var duplicateDescriptor = repository with { Path = repository.Path + Path.DirectorySeparatorChar };
+        var repositories = new[] { repository, duplicateDescriptor };
+        var invocationCount = 0;
+        var runner = CreateRunner((target, _, _) =>
+        {
+            Interlocked.Increment(ref invocationCount);
+            return Success(target);
+        });
+
+        var result = await runner.RunAllAsync(
+            CreateRequest(repositories, workers: 2),
+            progress: null,
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, invocationCount);
+        Assert.Single(result.RepositoryResults);
+        Assert.Equal(repository.Path, Assert.Single(result.RepositoryResults).Path);
+        Assert.Equal(1, Assert.Single(result.RepositoryResults).WorkerSlot);
+    }
+
+    [Fact]
+    public async Task RunAllAsync_CancellationRetainsParallelForEachThrowingBehavior()
+    {
+        var repositories = CreateRepositories("CancelFirst", "CancelSecond");
+        using var cancellation = new CancellationTokenSource();
+        var executions = new ConcurrentBag<string>();
+        var progress = new RecordingProgress();
+        var runner = CreateRunner((repository, _, _) =>
+        {
+            executions.Add(repository.Name);
+            cancellation.Cancel();
+            return Success(repository);
+        });
+
+        var runTask = runner.RunAllAsync(
+            CreateRequest(repositories, workers: 1),
+            progress,
+            cancellation.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await runTask.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(["CancelFirst"], executions);
+        Assert.Equal(1, progress.Events.Count(x => x.Kind == GitPullerProgressEventKind.RunStarted));
+        Assert.Equal(1, progress.Events.Count(x => x.Kind == GitPullerProgressEventKind.RepositoryCompleted));
+        Assert.DoesNotContain(progress.Events, x => x.Kind == GitPullerProgressEventKind.RunCompleted);
     }
 
     [Fact]

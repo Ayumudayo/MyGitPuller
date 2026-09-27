@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,7 +9,6 @@ public sealed class GitPullerRunner
     internal const int MaxFetchAppInvocations = GitFetchRetryWorkflow.MaxFetchAppInvocations;
     internal const int MaxRetryRepositoryParallelism = RepositoryBatchWorkflow.MaxParallelRepositories;
 
-    private readonly ConcurrentDictionary<int, int> workerSlotsByThreadId = new();
     private readonly GitCommandGateway gitCommandGateway;
     private readonly GitFetchRetryWorkflow gitFetchRetryWorkflow;
     private readonly LocalBranchSynchronizationWorkflow localBranchSynchronizationWorkflow;
@@ -20,7 +18,6 @@ public sealed class GitPullerRunner
     private readonly CommitDeltaReportingWorkflow commitDeltaReportingWorkflow;
     private readonly RemoteRefsSnapshotReader remoteRefsSnapshotReader;
     private readonly GitLockRecoveryService lockRecoveryService;
-    private int nextWorkerSlot;
 
     public GitPullerRunner()
         : this(new GitCommandExecutor(), remoteRefsSnapshotReader: null, fetchRetryBackoff: null)
@@ -82,7 +79,31 @@ public sealed class GitPullerRunner
     public Task<GitPullerRunResult> RunAllAsync(GitPullerRunRequest request, IProgress<GitPullerProgressEvent>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return Task.Run(() => RunAll(request, progress, cancellationToken), cancellationToken);
+        return Task.Run(
+            () =>
+            {
+                // Preserve Parallel.ForEach's accepted values and validation: -1 means the
+                // runtime's default parallelism, while 0 and values below -1 are rejected.
+                var parallelOptions = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = request.Options.MaxDegreeOfParallelism
+                };
+                var configuredWorkers = parallelOptions.MaxDegreeOfParallelism == -1
+                    ? Math.Max(1, Environment.ProcessorCount)
+                    : parallelOptions.MaxDegreeOfParallelism;
+
+                return repositoryBatchWorkflow.RunAsync(
+                    request.Inventory.Repositories,
+                    request.Options,
+                    progress,
+                    cancellationToken,
+                    request.ScanMetrics,
+                    maxParallelRepositories: configuredWorkers,
+                    workerCountOverride: configuredWorkers,
+                    throwWhenCanceled: true,
+                    containRepositoryExceptions: false);
+            },
+            cancellationToken);
     }
 
     public Task<RepoResult> RunRepositoryAsync(GitPullerRunRequest request, string repoPath, IProgress<GitPullerProgressEvent>? progress, CancellationToken cancellationToken)
@@ -173,52 +194,6 @@ public sealed class GitPullerRunner
         return repositories;
     }
 
-    private GitPullerRunResult RunAll(GitPullerRunRequest request, IProgress<GitPullerProgressEvent>? progress, CancellationToken cancellationToken)
-    {
-        var startedAt = DateTimeOffset.Now;
-        var stopwatch = Stopwatch.StartNew();
-        var repositories = request.Inventory.Repositories;
-        progress?.Report(GitPullerProgressEvent.RunStarted(repositories.Count));
-
-        var results = new ConcurrentBag<RepoResult>();
-        var completedRepositories = 0;
-        var options = new ParallelOptions
-        {
-            MaxDegreeOfParallelism = request.Options.MaxDegreeOfParallelism,
-            CancellationToken = cancellationToken
-        };
-
-        Parallel.ForEach(repositories, options, repository =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            progress?.Report(GitPullerProgressEvent.RepositoryStarted(repository, repositories.Count, Volatile.Read(ref completedRepositories)));
-
-            var result = RunRepository(repository, request.Options, cancellationToken);
-            results.Add(result);
-            var completed = Interlocked.Increment(ref completedRepositories);
-            progress?.Report(GitPullerProgressEvent.RepositoryCompleted(repository, result, repositories.Count, completed));
-        });
-
-        stopwatch.Stop();
-        var runResult = new GitPullerRunResult
-        {
-            StartedAt = startedAt,
-            CompletedAt = DateTimeOffset.Now,
-            Elapsed = stopwatch.Elapsed,
-            RepositoryResults = results.ToList(),
-            ScanMetrics = request.ScanMetrics
-        };
-
-        progress?.Report(GitPullerProgressEvent.RunCompleted(runResult));
-        return runResult;
-    }
-
-    private int GetWorkerSlot()
-    {
-        var threadId = Environment.CurrentManagedThreadId;
-        return workerSlotsByThreadId.GetOrAdd(threadId, _ => Interlocked.Increment(ref nextWorkerSlot));
-    }
-
     private RepoResult RunRepository(
         RepositoryDescriptor repository,
         GitPullerOptions options,
@@ -279,7 +254,9 @@ public sealed class GitPullerRunner
         var result = createResult();
         repositoryStopwatch.Stop();
 
-        result.WorkerSlot = GetWorkerSlot();
+        // Single-repository and rejected-repository calls execute outside a batch scheduler.
+        // A batch scheduler overwrites this with the logical slot that actually ran the item.
+        result.WorkerSlot = 1;
         result.StartedAt = repositoryStartedAt;
         result.CompletedAt = DateTimeOffset.Now;
         result.Elapsed = repositoryStopwatch.Elapsed;

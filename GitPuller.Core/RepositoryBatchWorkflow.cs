@@ -26,8 +26,13 @@ internal sealed class RepositoryBatchWorkflow
         GitPullerOptions options,
         IProgress<GitPullerProgressEvent>? progress,
         CancellationToken cancellationToken,
-        RepositoryScanMetrics? scanMetrics = null)
+        RepositoryScanMetrics? scanMetrics = null,
+        int maxParallelRepositories = MaxParallelRepositories,
+        int? workerCountOverride = null,
+        bool throwWhenCanceled = false,
+        bool containRepositoryExceptions = true)
     {
+        var scheduledRepositories = DeduplicateRepositoryTargets(repositories);
         var startedAt = DateTimeOffset.Now;
         var stopwatch = Stopwatch.StartNew();
         var resultsByIndex = new ConcurrentDictionary<int, RepoResult>();
@@ -35,19 +40,19 @@ internal sealed class RepositoryBatchWorkflow
         var completedRepositories = 0;
         var nextRepositoryIndex = -1;
 
-        progress?.Report(GitPullerProgressEvent.RunStarted(repositories.Count));
+        progress?.Report(GitPullerProgressEvent.RunStarted(scheduledRepositories.Count));
 
-        void RunWorker()
+        void RunWorker(int workerSlot)
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 var repositoryIndex = Interlocked.Increment(ref nextRepositoryIndex);
-                if (repositoryIndex >= repositories.Count || cancellationToken.IsCancellationRequested)
+                if (repositoryIndex >= scheduledRepositories.Count || cancellationToken.IsCancellationRequested)
                 {
                     return;
                 }
 
-                var repository = repositories[repositoryIndex];
+                var repository = scheduledRepositories[repositoryIndex];
                 var gateIdentity = GetRepositoryBatchIdentity(repository.Path);
                 var repositoryGate = repositoryGates.GetOrAdd(gateIdentity, _ => new SemaphoreSlim(1, 1));
                 var gateAcquired = false;
@@ -63,21 +68,23 @@ internal sealed class RepositoryBatchWorkflow
 
                     progress?.Report(GitPullerProgressEvent.RepositoryStarted(
                         repository,
-                        repositories.Count,
+                        scheduledRepositories.Count,
                         Volatile.Read(ref completedRepositories)));
 
                     RepoResult result;
                     try
                     {
                         result = executeRepository(repository, options, cancellationToken);
+                        result.WorkerSlot = workerSlot;
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         return;
                     }
-                    catch (Exception exception)
+                    catch (Exception exception) when (containRepositoryExceptions)
                     {
                         result = CreateBatchFailureResult(repository, exception);
+                        result.WorkerSlot = workerSlot;
                     }
 
                     resultsByIndex[repositoryIndex] = result;
@@ -85,7 +92,7 @@ internal sealed class RepositoryBatchWorkflow
                     progress?.Report(GitPullerProgressEvent.RepositoryCompleted(
                         repository,
                         result,
-                        repositories.Count,
+                        scheduledRepositories.Count,
                         completed));
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -102,14 +109,20 @@ internal sealed class RepositoryBatchWorkflow
             }
         }
 
-        var configuredWorkers = Math.Max(1, options.MaxDegreeOfParallelism);
-        var workerCount = Math.Min(repositories.Count, Math.Min(configuredWorkers, MaxParallelRepositories));
+        var configuredWorkers = workerCountOverride ?? Math.Max(1, options.MaxDegreeOfParallelism);
+        var concurrencyLimit = Math.Max(1, maxParallelRepositories);
+        var workerCount = Math.Min(scheduledRepositories.Count, Math.Min(configuredWorkers, concurrencyLimit));
         try
         {
             var workers = Enumerable.Range(0, workerCount)
-                .Select(_ => Task.Run(RunWorker, CancellationToken.None))
+                .Select(index => Task.Run(() => RunWorker(index + 1), CancellationToken.None))
                 .ToArray();
             await Task.WhenAll(workers).ConfigureAwait(false);
+
+            if (throwWhenCanceled)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
         finally
         {
@@ -148,6 +161,23 @@ internal sealed class RepositoryBatchWorkflow
         {
             return GitRepositorySupport.NormalizeRepoPath(repositoryPath);
         }
+    }
+
+    private static IReadOnlyList<RepositoryDescriptor> DeduplicateRepositoryTargets(
+        IReadOnlyList<RepositoryDescriptor> repositories)
+    {
+        var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var uniqueRepositories = new List<RepositoryDescriptor>(repositories.Count);
+        foreach (var repository in repositories)
+        {
+            var targetIdentity = GitRepositorySupport.NormalizeRepoPath(repository.Path);
+            if (seenTargets.Add(targetIdentity))
+            {
+                uniqueRepositories.Add(repository);
+            }
+        }
+
+        return uniqueRepositories;
     }
 
     private RepoResult CreateBatchFailureResult(RepositoryDescriptor repository, Exception exception)

@@ -76,7 +76,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
         Assert.NotEqual(default, result.CompletedAt);
         Assert.True(result.CompletedAt >= result.StartedAt);
         Assert.True(result.Elapsed >= TimeSpan.Zero);
-        Assert.True(result.WorkerSlot > 0);
+        Assert.Equal(1, result.WorkerSlot);
         Assert.Contains(result.Logs, log => log.IsError && log.Text.Contains("not part of the selected repository inventory", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -103,7 +103,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
         Assert.True(result.CompletedAt <= invocationCompletedAt.AddSeconds(1));
         Assert.True(result.CompletedAt >= result.StartedAt);
         Assert.True(result.Elapsed >= TimeSpan.Zero);
-        Assert.True(result.WorkerSlot > 0);
+        Assert.Equal(1, result.WorkerSlot);
     }
 
     [Fact]
