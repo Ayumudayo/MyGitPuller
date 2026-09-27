@@ -144,6 +144,12 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
         Assert.False(result.Failed);
         Assert.Equal(0, result.NewCommitsCount);
         Assert.Equal(2, snapshotCallCount);
+        Assert.True(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.RemoteRefSnapshots, out var remoteSnapshotMetric));
+        Assert.Equal(2, remoteSnapshotMetric.InvocationCount);
+        Assert.True(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.FetchRetryWorkflow, out var fetchMetric));
+        Assert.Equal(1, fetchMetric.InvocationCount);
+        Assert.False(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.CommitDeltaWorkflow, out _));
+        Assert.False(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.WorktreeSynchronization, out _));
         Assert.Contains(
             result.Logs,
             log => log.IsWarning

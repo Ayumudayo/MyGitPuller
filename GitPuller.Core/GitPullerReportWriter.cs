@@ -11,6 +11,17 @@ public static class GitPullerReportWriter
 {
     public const string LatestReportFileName = "git_update_report.md";
 
+    private static readonly (RepositoryWorkflowPhase Phase, string Name)[] RepositoryWorkflowPhaseOrder =
+    [
+        (RepositoryWorkflowPhase.RemoteRefSnapshots, "Remote ref snapshots"),
+        (RepositoryWorkflowPhase.FetchRetryWorkflow, "Fetch/retry workflow"),
+        (RepositoryWorkflowPhase.CommitDeltaWorkflow, "Commit-delta workflow"),
+        (RepositoryWorkflowPhase.LocalRefSnapshot, "Local-ref snapshot"),
+        (RepositoryWorkflowPhase.BranchSynchronization, "Branch synchronization"),
+        (RepositoryWorkflowPhase.WorktreeSynchronization, "Worktree synchronization"),
+        (RepositoryWorkflowPhase.SubmoduleWorkflow, "Submodule workflow")
+    ];
+
     public static GitPullerReportWriteResult WriteReports(
         string libraryRoot,
         GitPullerRunResult runResult,
@@ -63,6 +74,7 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine();
 
         AppendRepositoryInventoryMetrics(reportBuilder, runResult.ScanMetrics);
+        AppendRepositoryWorkflowPhaseMetrics(reportBuilder, orderedResults);
 
         if (options.VerboseReport)
         {
@@ -216,6 +228,41 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine($"- Configuration Files Read: {metrics.ConfigurationFilesRead} ({metrics.ConfigurationBytesRead} bytes)");
         reportBuilder.AppendLine($"- Git Fallback Attempts: {metrics.GitFallbackAttempts} (timeouts={metrics.GitFallbackTimeouts})");
         reportBuilder.AppendLine();
+    }
+
+    private static void AppendRepositoryWorkflowPhaseMetrics(
+        StringBuilder reportBuilder,
+        IReadOnlyList<RepoResult> orderedResults)
+    {
+        var repositoriesWithMetrics = orderedResults
+            .Where(result => result.WorkflowPhaseMetrics.HasAny)
+            .ToList();
+        if (repositoriesWithMetrics.Count == 0)
+        {
+            return;
+        }
+
+        reportBuilder.AppendLine("## Repository Workflow Phases");
+        reportBuilder.AppendLine("Phase durations include nested Git command time and can overlap Git lock-recovery scan time when retry cleanup runs inside fetch or submodule workflows; do not add them to Git command or lock scan durations. Repository total elapsed time also includes mutex and preflight overhead that these phases do not cover.");
+        reportBuilder.AppendLine();
+
+        foreach (var result in repositoriesWithMetrics)
+        {
+            reportBuilder.AppendLine($"### {result.Name} (`{EscapeTableCell(result.Path)}`)");
+            reportBuilder.AppendLine("| Phase | Invocations | Elapsed |");
+            reportBuilder.AppendLine("| --- | ---: | ---: |");
+            foreach (var (phase, name) in RepositoryWorkflowPhaseOrder)
+            {
+                if (!result.WorkflowPhaseMetrics.TryGet(phase, out var metric))
+                {
+                    continue;
+                }
+
+                reportBuilder.AppendLine($"| {name} | {metric.InvocationCount} | {metric.Elapsed.TotalSeconds:F3}s |");
+            }
+
+            reportBuilder.AppendLine();
+        }
     }
 
     private static string GetPathFreeInventorySource(string source)

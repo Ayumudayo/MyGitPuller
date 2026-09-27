@@ -128,6 +128,9 @@ public sealed class GitPullerLocalBranchCommandTests : IDisposable
         var result = await runner.RunRepositoryAsync(runRequest, repositoryPath, progress: null, CancellationToken.None);
 
         Assert.False(result.Failed);
+        Assert.True(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.LocalRefSnapshot, out var localSnapshotMetric));
+        Assert.Equal(1, localSnapshotMetric.InvocationCount);
+        Assert.False(result.WorkflowPhaseMetrics.TryGet(RepositoryWorkflowPhase.BranchSynchronization, out _));
         Assert.Contains(
             result.Logs,
             log => log.IsWarning

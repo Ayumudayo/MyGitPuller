@@ -157,6 +157,37 @@ public sealed class GitPullerReportWriterTests : IDisposable
         Assert.DoesNotContain(runResult.RepositoryResults[0].Path, summary, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void BuildReport_RendersWorkflowPhaseMetricsInFixedOrderAndOmitsUninvokedPhases()
+    {
+        var runResult = CreateRunResult();
+        var metrics = runResult.RepositoryResults[0].WorkflowPhaseMetrics;
+        metrics.Record(RepositoryWorkflowPhase.SubmoduleWorkflow, TimeSpan.FromSeconds(0.75));
+        metrics.Record(RepositoryWorkflowPhase.FetchRetryWorkflow, TimeSpan.FromMilliseconds(250));
+        metrics.Record(RepositoryWorkflowPhase.RemoteRefSnapshots, TimeSpan.FromMilliseconds(375));
+        metrics.Record(RepositoryWorkflowPhase.RemoteRefSnapshots, TimeSpan.FromMilliseconds(125));
+        metrics.Record(RepositoryWorkflowPhase.BranchSynchronization, TimeSpan.FromMilliseconds(500));
+
+        var report = GitPullerReportWriter.BuildReport(runResult, new GitPullerOptions { VerboseReport = false });
+
+        var start = report.IndexOf("## Repository Workflow Phases", StringComparison.Ordinal);
+        var end = report.IndexOf("## Repository Result Notes", start, StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        Assert.True(end > start);
+        var section = report[start..end];
+        var remoteRefIndex = section.IndexOf("| Remote ref snapshots | 2 | 0.500s |", StringComparison.Ordinal);
+        var fetchIndex = section.IndexOf("| Fetch/retry workflow | 1 | 0.250s |", StringComparison.Ordinal);
+        var branchIndex = section.IndexOf("| Branch synchronization | 1 | 0.500s |", StringComparison.Ordinal);
+        var submoduleIndex = section.IndexOf("| Submodule workflow | 1 | 0.750s |", StringComparison.Ordinal);
+        Assert.True(remoteRefIndex >= 0 && fetchIndex > remoteRefIndex);
+        Assert.True(branchIndex > fetchIndex && submoduleIndex > branchIndex);
+        Assert.DoesNotContain("Commit-delta workflow", section, StringComparison.Ordinal);
+        Assert.DoesNotContain("Local-ref snapshot", section, StringComparison.Ordinal);
+        Assert.Contains("Phase durations include nested Git command time", section, StringComparison.Ordinal);
+        Assert.Contains("can overlap Git lock-recovery scan time when retry cleanup runs inside fetch or submodule workflows", section, StringComparison.Ordinal);
+        Assert.Contains("Repository total elapsed time also includes mutex and preflight overhead", section, StringComparison.Ordinal);
+    }
+
     public void Dispose()
     {
         try

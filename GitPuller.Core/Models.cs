@@ -15,6 +15,7 @@ public sealed class RepoResult
     public List<RepoOperation> Operations { get; } = new();
     public List<LogItem> Logs { get; } = new();
     public GitLockRecoveryMetrics LockRecoveryMetrics { get; } = new();
+    internal RepositoryWorkflowPhaseMetrics WorkflowPhaseMetrics { get; } = new();
     public FailureDiagnostic? Diagnostic { get; set; }
 }
 

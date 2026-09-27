@@ -17,6 +17,47 @@ internal sealed class LocalBranchSynchronizationWorkflow
         Dictionary<string, string> remoteRefs,
         GitPullerOptions options,
         RepoResult result,
+        CancellationToken cancellationToken,
+        RepositoryWorkflowPhaseMetrics? phaseMetrics = null)
+    {
+        LocalRefsSnapshot localRefs;
+        if (phaseMetrics is null)
+        {
+            localRefs = ReadLocalRefsSnapshot(repositoryPath, options, result, cancellationToken);
+        }
+        else
+        {
+            localRefs = phaseMetrics.Measure(
+                RepositoryWorkflowPhase.LocalRefSnapshot,
+                () => ReadLocalRefsSnapshot(repositoryPath, options, result, cancellationToken));
+        }
+
+        if (!localRefs.Succeeded)
+        {
+            result.Logs.Add(new LogItem
+            {
+                Text = $"Could not snapshot local branches; local branch sync will be skipped.\n{localRefs.Output}",
+                IsWarning = true
+            });
+            return;
+        }
+
+        if (phaseMetrics is null)
+        {
+            SynchronizeBranches(repositoryPath, remoteRefs, options, result, cancellationToken, localRefs);
+        }
+        else
+        {
+            phaseMetrics.Measure(
+                RepositoryWorkflowPhase.BranchSynchronization,
+                () => SynchronizeBranches(repositoryPath, remoteRefs, options, result, cancellationToken, localRefs));
+        }
+    }
+
+    private LocalRefsSnapshot ReadLocalRefsSnapshot(
+        string repositoryPath,
+        GitPullerOptions options,
+        RepoResult result,
         CancellationToken cancellationToken)
     {
         var (snapshotExitCode, snapshotOutput) = commandGateway.RunGit(
@@ -30,26 +71,19 @@ internal sealed class LocalBranchSynchronizationWorkflow
             options,
             result,
             cancellationToken);
-        LocalRefsSnapshot localRefs;
-        if (snapshotExitCode == 0 && LocalRefsSnapshot.TryParse(snapshotOutput, out var parsedSnapshot))
-        {
-            localRefs = parsedSnapshot;
-        }
-        else
-        {
-            localRefs = LocalRefsSnapshot.Failed(snapshotOutput);
-        }
+        return snapshotExitCode == 0 && LocalRefsSnapshot.TryParse(snapshotOutput, out var parsedSnapshot)
+            ? parsedSnapshot
+            : LocalRefsSnapshot.Failed(snapshotOutput);
+    }
 
-        if (!localRefs.Succeeded)
-        {
-            result.Logs.Add(new LogItem
-            {
-                Text = $"Could not snapshot local branches; local branch sync will be skipped.\n{localRefs.Output}",
-                IsWarning = true
-            });
-            return;
-        }
-
+    private void SynchronizeBranches(
+        string repositoryPath,
+        Dictionary<string, string> remoteRefs,
+        GitPullerOptions options,
+        RepoResult result,
+        CancellationToken cancellationToken,
+        LocalRefsSnapshot localRefs)
+    {
         var remoteLocalBranchNames = new HashSet<string>(StringComparer.Ordinal);
         var refCommands = new List<string>();
         var newlyCreatedBranches = new List<RemoteBranchRef>();

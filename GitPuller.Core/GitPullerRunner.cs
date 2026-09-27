@@ -292,7 +292,10 @@ public sealed class GitPullerRunner
 
         lockRecoveryService.Cleanup(repository.Path, options, result);
 
-        var beforeRefs = remoteRefsSnapshotReader(repository.Path, options, result, cancellationToken);
+        var phaseMetrics = result.WorkflowPhaseMetrics;
+        var beforeRefs = phaseMetrics.Measure(
+            RepositoryWorkflowPhase.RemoteRefSnapshots,
+            () => remoteRefsSnapshotReader(repository.Path, options, result, cancellationToken));
         if (!beforeRefs.Succeeded)
         {
             result.Logs.Add(new LogItem
@@ -301,13 +304,15 @@ public sealed class GitPullerRunner
                 IsWarning = true
             });
         }
-        var (rc, outputText) = gitFetchRetryWorkflow.RunFetchWithRetryPolicy(
-            repository.Path,
-            "fetch --all --prune --prune-tags --tags --force --recurse-submodules=no",
-            GitCommandCategory.Fetch,
-            options,
-            result,
-            cancellationToken);
+        var (rc, outputText) = phaseMetrics.Measure(
+            RepositoryWorkflowPhase.FetchRetryWorkflow,
+            () => gitFetchRetryWorkflow.RunFetchWithRetryPolicy(
+                repository.Path,
+                "fetch --all --prune --prune-tags --tags --force --recurse-submodules=no",
+                GitCommandCategory.Fetch,
+                options,
+                result,
+                cancellationToken));
 
         if (rc != 0)
         {
@@ -316,7 +321,9 @@ public sealed class GitPullerRunner
             return result;
         }
 
-        var afterRefs = remoteRefsSnapshotReader(repository.Path, options, result, cancellationToken);
+        var afterRefs = phaseMetrics.Measure(
+            RepositoryWorkflowPhase.RemoteRefSnapshots,
+            () => remoteRefsSnapshotReader(repository.Path, options, result, cancellationToken));
         if (!afterRefs.Succeeded)
         {
             result.Logs.Add(new LogItem
@@ -328,20 +335,22 @@ public sealed class GitPullerRunner
 
         if (beforeRefs.Succeeded && afterRefs.Succeeded)
         {
-            commitDeltaReportingWorkflow.Process(
-                repository.Path,
-                beforeRefs.Refs,
-                afterRefs.Refs,
-                options,
-                result,
-                cancellationToken);
+            phaseMetrics.Measure(
+                RepositoryWorkflowPhase.CommitDeltaWorkflow,
+                () => commitDeltaReportingWorkflow.Process(
+                    repository.Path,
+                    beforeRefs.Refs,
+                    afterRefs.Refs,
+                    options,
+                    result,
+                    cancellationToken));
         }
 
         if (options.PullFfOnly)
         {
             if (options.ForceSync)
             {
-                repositoryWorktreeSynchronizationWorkflow.Synchronize(repository.Path, options, result, cancellationToken);
+                SynchronizeWorktree(repository.Path, options, result, cancellationToken);
                 if (options.SyncAllBranches)
                 {
                     TrySyncLocalBranchesIfRefsAvailable(repository.Path, afterRefs, options, result, cancellationToken);
@@ -354,13 +363,30 @@ public sealed class GitPullerRunner
                     TrySyncLocalBranchesIfRefsAvailable(repository.Path, afterRefs, options, result, cancellationToken);
                 }
 
-                repositoryWorktreeSynchronizationWorkflow.Synchronize(repository.Path, options, result, cancellationToken);
+                SynchronizeWorktree(repository.Path, options, result, cancellationToken);
             }
         }
 
-        submoduleSynchronizationWorkflow.ProcessIfConfigured(repository.Path, options, result, cancellationToken);
+        phaseMetrics.Measure(
+            RepositoryWorkflowPhase.SubmoduleWorkflow,
+            () => submoduleSynchronizationWorkflow.ProcessIfConfigured(repository.Path, options, result, cancellationToken));
 
         return result;
+    }
+
+    private void SynchronizeWorktree(
+        string repositoryPath,
+        GitPullerOptions options,
+        RepoResult result,
+        CancellationToken cancellationToken)
+    {
+        result.WorkflowPhaseMetrics.Measure(
+            RepositoryWorkflowPhase.WorktreeSynchronization,
+            () => repositoryWorktreeSynchronizationWorkflow.Synchronize(
+                repositoryPath,
+                options,
+                result,
+                cancellationToken));
     }
 
     private static RepoMutexLease? TryAcquireRepoMutex(string repoPath, GitPullerOptions options, RepoResult result)
@@ -435,7 +461,8 @@ public sealed class GitPullerRunner
             remoteRefs.Refs,
             options,
             result,
-            cancellationToken);
+            cancellationToken,
+            result.WorkflowPhaseMetrics);
     }
 
     private RemoteRefsSnapshot ReadRemoteRefsSnapshot(
