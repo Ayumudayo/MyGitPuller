@@ -41,6 +41,10 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
         Assert.Single(request.Inventory.Repositories);
         Assert.Equal(repositoryPath, request.Inventory.Repositories[0].Path);
         Assert.StartsWith(request.Inventory.LibraryRoot, request.Inventory.Repositories[0].Path, StringComparison.OrdinalIgnoreCase);
+
+        var (deconstructedOptions, deconstructedInventory) = request;
+        Assert.Same(request.Options, deconstructedOptions);
+        Assert.Same(request.Inventory, deconstructedInventory);
     }
 
     [Fact]

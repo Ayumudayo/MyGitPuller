@@ -89,31 +89,42 @@ public sealed class GitPullerFetchRetryTests : IDisposable
     public async Task FetchLockFailures_UseFetchBudgetAndCleanupWithoutNestedRetryMultiplication()
     {
         var fixture = CreateFixture();
-        var lockPath = Path.Combine(fixture.Repository.Path, ".git", "index.lock");
-        var backoffs = new List<int>();
-        var fetchAttempt = 0;
-        var executor = new ScriptedExecutor(request =>
+        var runRequest = fixture.Request with
         {
-            if (request.Category != GitCommandCategory.Fetch)
+            Options = fixture.Request.Options with { StaleGitLockAge = TimeSpan.FromMinutes(10) }
+        };
+        var lockPath = Path.Combine(fixture.Repository.Path, ".git", "index.lock");
+        File.WriteAllText(lockPath, string.Empty);
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow.AddSeconds(-2));
+        var backoffs = new List<int>();
+        var executor = new ScriptedExecutor(gitRequest =>
+        {
+            if (gitRequest.Category != GitCommandCategory.Fetch)
             {
-                return DefaultResult(request);
+                return DefaultResult(gitRequest);
             }
 
-            if (++fetchAttempt == 1)
-            {
-                File.WriteAllText(lockPath, string.Empty);
-                File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow.AddHours(-1));
-            }
-
-            return Result(request, 1, "fatal: Unable to create '.git/index.lock': File exists");
+            return Result(gitRequest, 1, "fatal: Unable to create '.git/index.lock': File exists");
         });
-        var runner = CreateRunner(executor, backoffs);
+        var ownerProbe = new TestOwnerProbe(() => executor.Requests.Count);
+        var lockRecoveryService = new GitLockRecoveryService(
+            ownerProbe,
+            () => DateTimeOffset.UtcNow,
+            supportsRecentObservedFailureCleanup: true);
+        var runner = CreateRunner(executor, backoffs, lockRecoveryService);
 
-        var result = await runner.RunRepositoryAsync(fixture.Request, fixture.Repository.Path, progress: null, CancellationToken.None);
+        var result = await runner.RunRepositoryAsync(runRequest, fixture.Repository.Path, progress: null, CancellationToken.None);
 
         Assert.True(result.Failed);
         Assert.Equal(GitPullerRunner.MaxFetchAppInvocations, FetchRequests(executor, GitCommandCategory.Fetch).Count);
         Assert.Equal(2, backoffs.Count);
+        Assert.Equal(1, result.LockRecoveryMetrics.AgeGatedSkips); // The proactive scan retained the fresh lock.
+        Assert.Single(ownerProbe.Paths); // Owner proof began only after the first Git lock failure.
+        Assert.Equal(1, Assert.Single(ownerProbe.RequestCounts));
+        Assert.Equal(1, ownerProbe.RequestCounts[0]);
+        Assert.Equal(1, result.LockRecoveryMetrics.DeletionLeasesAcquired);
+        Assert.Equal(1, result.LockRecoveryMetrics.DeleteSuccesses);
+        Assert.Contains(result.Logs, log => log.IsWarning && log.Text.Contains("Retained recent Git lock file", StringComparison.Ordinal));
         Assert.False(File.Exists(lockPath));
     }
 
@@ -277,7 +288,10 @@ public sealed class GitPullerFetchRetryTests : IDisposable
         return new Fixture(request, repository);
     }
 
-    private static GitPullerRunner CreateRunner(ScriptedExecutor executor, List<int> backoffs)
+    private static GitPullerRunner CreateRunner(
+        ScriptedExecutor executor,
+        List<int> backoffs,
+        GitLockRecoveryService? lockRecoveryService = null)
     {
         return new GitPullerRunner(
             executor,
@@ -286,7 +300,8 @@ public sealed class GitPullerFetchRetryTests : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 backoffs.Add(delayMilliseconds);
-            });
+            },
+            lockRecoveryService: lockRecoveryService);
     }
 
     private static GitPullerRunner.RemoteRefsSnapshot CreateSnapshot(
@@ -361,6 +376,67 @@ public sealed class GitPullerFetchRetryTests : IDisposable
         {
             Requests.Add(request);
             return execute(request);
+        }
+    }
+
+    private sealed class TestOwnerProbe(Func<int>? requestCount = null) : IGitLockOwnerProbe
+    {
+        public List<string> Paths { get; } = [];
+        public List<int> RequestCounts { get; } = [];
+
+        public GitLockOwnerAssessment AcquireDeletionLease(string repoPath, string lockPath)
+        {
+            Paths.Add(lockPath);
+            if (requestCount != null)
+            {
+                RequestCounts.Add(requestCount());
+            }
+
+            return new GitLockOwnerAssessment(
+                GitLockOwnerState.ExclusiveDeletionLeaseAcquired,
+                new TestDeletionLease(lockPath),
+                "The deterministic test lease allows deletion.");
+        }
+    }
+
+    private sealed class TestDeletionLease(string path) : IGitLockDeletionLease
+    {
+        public bool TryGetSnapshot(out GitLockFileSnapshot? snapshot, out string? failureReason)
+        {
+            var info = new FileInfo(path);
+            info.Refresh();
+            if (!info.Exists)
+            {
+                snapshot = null;
+                failureReason = "File was missing.";
+                return false;
+            }
+
+            snapshot = new GitLockFileSnapshot(
+                info.CreationTimeUtc,
+                info.LastWriteTimeUtc,
+                info.Length,
+                VolumeSerialNumber: 0,
+                FileIndex: 0);
+            failureReason = null;
+            return true;
+        }
+
+        public bool TryDelete(string lockPath, out string? failureReason)
+        {
+            if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(lockPath), StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = "Unexpected lock path.";
+                return false;
+            }
+
+            File.Delete(lockPath);
+            failureReason = null;
+            return true;
+        }
+
+        public void Dispose()
+        {
         }
     }
 }

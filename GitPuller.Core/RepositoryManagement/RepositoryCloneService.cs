@@ -6,6 +6,18 @@ namespace GitPuller;
 
 public sealed class RepositoryCloneService
 {
+    private readonly IGitProcessLauncher processLauncher;
+
+    public RepositoryCloneService()
+        : this(GitProcessLaunchers.CreateDefault())
+    {
+    }
+
+    internal RepositoryCloneService(IGitProcessLauncher processLauncher)
+    {
+        this.processLauncher = processLauncher ?? throw new ArgumentNullException(nameof(processLauncher));
+    }
+
     private static readonly HashSet<string> ReservedTargetNames = new(StringComparer.OrdinalIgnoreCase)
     {
         ".git",
@@ -153,7 +165,7 @@ public sealed class RepositoryCloneService
         return new RepositoryAddResult(preview, preview.Repository, Diagnostic: null, gitResult);
     }
 
-    private static RepoResult RunClone(RepositoryAddPreview preview, GitPullerOptions options, CancellationToken cancellationToken)
+    private RepoResult RunClone(RepositoryAddPreview preview, GitPullerOptions options, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.UtcNow;
         var result = new RepoResult
@@ -195,49 +207,50 @@ public sealed class RepositoryCloneService
         processStartInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
         processStartInfo.Environment["GCM_INTERACTIVE"] = "never";
 
+        IGitProcessSession? process = null;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var process = Process.Start(processStartInfo);
-            if (process == null)
-            {
-                result.Failed = true;
-                result.Logs.Add(new LogItem
-                {
-                    Text = $"Failed to start git process. Command: {operation.Command}",
-                    IsError = true
-                });
-                result.Diagnostic = CreateUnknownGitFailure(result, "Git clone process could not be started.", operation.Command);
-                return FinalizeResult(result, operation, exitCode: -1);
-            }
-
-            var standardOutput = process.StandardOutput.ReadToEndAsync();
-            var standardError = process.StandardError.ReadToEndAsync();
+            process = processLauncher.Start(processStartInfo);
+            var standardOutput = process.StandardOutput;
+            var standardError = process.StandardError;
             var timeoutMilliseconds = Math.Max(1, options.GitTimeoutMilliseconds);
             var timeoutStopwatch = Stopwatch.StartNew();
-            using var cancellationRegistration = cancellationToken.Register(static state =>
+
+            try
             {
-                if (state is Process processToCancel)
+                while (!process.WaitForExit(Math.Min(100, timeoutMilliseconds)))
                 {
-                    TryKillProcess(processToCancel);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (timeoutStopwatch.ElapsedMilliseconds >= timeoutMilliseconds)
+                    {
+                        break;
+                    }
                 }
-            }, process);
-
-            while (!process.WaitForExit(Math.Min(100, timeoutMilliseconds)))
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (timeoutStopwatch.ElapsedMilliseconds < timeoutMilliseconds)
-                {
-                    continue;
-                }
+                ApplyTermination(operation, process.TerminateAndConfirm(TimeSpan.FromSeconds(5)));
+                throw;
+            }
 
-                TryKillProcess(process);
-
-                Task.WaitAll(standardOutput, standardError);
+            if (!process.WaitForExit(0))
+            {
+                var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
+                ApplyTermination(operation, termination);
+                var outputCompleted = Task.WaitAll([standardOutput, standardError], 2000);
                 result.Failed = true;
                 result.Logs.Add(new LogItem
                 {
-                    Text = $"Timeout ({timeoutMilliseconds} ms){Environment.NewLine}Command: {operation.Command}",
+                    Text = string.Join(Environment.NewLine,
+                        $"Timeout ({timeoutMilliseconds} ms)",
+                        $"Command: {operation.Command}",
+                        $"Termination requested: {termination.TerminationRequested}",
+                        $"Root process exit confirmed: {termination.RootProcessExitConfirmed}",
+                        $"Full process tree exit confirmed: {termination.ProcessTreeExitConfirmed}",
+                        $"Reason: {termination.ConfirmationFailureReason ?? "No failure reason reported."}",
+                        outputCompleted ? standardOutput.Result : "Standard output was incomplete when the process wait ended.",
+                        outputCompleted ? standardError.Result : "Standard error was incomplete when the process wait ended."),
                     IsError = true
                 });
                 var timedOutResult = FinalizeResult(result, operation, exitCode: -1, timedOut: true);
@@ -245,8 +258,68 @@ public sealed class RepositoryCloneService
                 return timedOutResult;
             }
 
+            var processTreeConfirmed = process.WaitForTreeExit(TimeSpan.FromSeconds(5), out var treeExitFailure);
+            if (!processTreeConfirmed && process.SupportsProcessTreeConfirmation)
+            {
+                var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
+                ApplyTermination(operation, termination);
+                result.Failed = true;
+                result.Logs.Add(new LogItem
+                {
+                    Text = string.Join(Environment.NewLine,
+                        "The root Git clone process exited without confirming that its full process tree exited.",
+                        $"Tree wait: {treeExitFailure ?? "No reason reported."}",
+                        $"Termination requested: {termination.TerminationRequested}",
+                        $"Root process exit confirmed: {termination.RootProcessExitConfirmed}",
+                        $"Full process tree exit confirmed: {termination.ProcessTreeExitConfirmed}",
+                        $"Reason: {termination.ConfirmationFailureReason ?? "No failure reason reported."}"),
+                    IsError = true
+                });
+                var failedTreeResult = FinalizeResult(result, operation, exitCode: -1);
+                failedTreeResult.Diagnostic = GitFailureClassifier.Classify(failedTreeResult);
+                return failedTreeResult;
+            }
+
+            ApplyTermination(operation, new ProcessTerminationResult(
+                TerminationRequested: false,
+                RootProcessExitConfirmed: true,
+                ProcessTreeExitConfirmed: processTreeConfirmed,
+                ConfirmationFailureReason: treeExitFailure)
+            {
+                ConfirmationAttempted = process.SupportsProcessTreeConfirmation
+            });
+
             cancellationToken.ThrowIfCancellationRequested();
-            Task.WaitAll(standardOutput, standardError);
+            if (!GitProcessOutputDrain.WaitForCompletion(standardOutput, standardError))
+            {
+                var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
+                var reason = "Standard output or standard error remained open after the Git clone root process exited; treating process-tree exit as unconfirmed.";
+                termination = termination with
+                {
+                    RootProcessExitConfirmed = true,
+                    ProcessTreeExitConfirmed = false,
+                    ConfirmationFailureReason = string.IsNullOrWhiteSpace(termination.ConfirmationFailureReason)
+                        ? reason
+                        : $"{termination.ConfirmationFailureReason} {reason}",
+                    ConfirmationAttempted = true
+                };
+                ApplyTermination(operation, termination);
+                result.Failed = true;
+                result.Logs.Add(new LogItem
+                {
+                    Text = string.Join(Environment.NewLine,
+                        "Git clone exited, but redirected output did not reach EOF within the post-exit drain period.",
+                        $"Output drain limit: {GitProcessOutputDrain.PostExitGracePeriod.TotalSeconds:0} seconds.",
+                        $"Standard output complete: {standardOutput.IsCompleted}.",
+                        $"Standard error complete: {standardError.IsCompleted}.",
+                        "The process tree is treated as unconfirmed; the partial clone target was retained."),
+                    IsError = true
+                });
+                var failedOutputDrainResult = FinalizeResult(result, operation, exitCode: -1);
+                failedOutputDrainResult.Diagnostic = GitFailureClassifier.Classify(failedOutputDrainResult);
+                return failedOutputDrainResult;
+            }
+
             var stdout = standardOutput.Result.Trim();
             var stderr = standardError.Result.Trim();
 
@@ -278,6 +351,11 @@ public sealed class RepositoryCloneService
         }
         catch (Exception ex)
         {
+            if (process != null)
+            {
+                ApplyTermination(operation, process.TerminateAndConfirm(TimeSpan.FromSeconds(5)));
+            }
+
             result.Failed = true;
             result.Logs.Add(new LogItem
             {
@@ -285,19 +363,45 @@ public sealed class RepositoryCloneService
                 IsError = true
             });
             result.Diagnostic = CreateUnknownGitFailure(result, ex.Message, operation.Command);
-            return FinalizeResult(result, operation, exitCode: -1);
+            return FinalizeResult(
+                result,
+                operation,
+                exitCode: -1,
+                outcome: process is null ? RepoOperationOutcome.StartFailure : RepoOperationOutcome.Failure);
+        }
+        finally
+        {
+            process?.Dispose();
         }
     }
 
-    private static RepoResult FinalizeResult(RepoResult result, RepoOperation operation, int exitCode, bool timedOut = false)
+    private static RepoResult FinalizeResult(
+        RepoResult result,
+        RepoOperation operation,
+        int exitCode,
+        bool timedOut = false,
+        RepoOperationOutcome? outcome = null)
     {
         var completedAt = DateTimeOffset.UtcNow;
         result.CompletedAt = completedAt;
         result.Elapsed = completedAt - result.StartedAt;
         operation.ExitCode = exitCode;
         operation.TimedOut = timedOut;
+        operation.Outcome = outcome
+            ?? (timedOut
+                ? RepoOperationOutcome.Timeout
+                : exitCode == 0 ? RepoOperationOutcome.Success : RepoOperationOutcome.Failure);
         operation.Elapsed = completedAt - operation.StartedAt;
         return result;
+    }
+
+    private static void ApplyTermination(RepoOperation operation, ProcessTerminationResult termination)
+    {
+        operation.TerminationRequested = termination.TerminationRequested;
+        operation.ProcessTreeConfirmationAttempted = termination.ConfirmationAttempted;
+        operation.RootProcessExitConfirmed = termination.RootProcessExitConfirmed;
+        operation.ProcessTreeExitConfirmed = termination.ProcessTreeExitConfirmed;
+        operation.ProcessTreeConfirmationFailureReason = termination.ConfirmationFailureReason;
     }
 
     private static FailureDiagnostic? DetectClonePathConflict(string targetPath)
@@ -734,20 +838,6 @@ public sealed class RepositoryCloneService
     private static string QuoteArgument(string value)
     {
         return $"\"{value.Replace("\"", "\\\"", StringComparison.Ordinal)}\"";
-    }
-
-    private static void TryKillProcess(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-        }
     }
 
     private static bool IsReservedDeviceName(string value)

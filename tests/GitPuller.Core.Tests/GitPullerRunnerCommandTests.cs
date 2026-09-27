@@ -34,7 +34,7 @@ public sealed class GitPullerRunnerCommandTests : IDisposable
 
         var result = executor.Execute(request);
 
-        Assert.Equal(0, result.ExitCode);
+        Assert.True(result.ExitCode == 0, result.Output);
         Assert.False(string.IsNullOrWhiteSpace(result.Output));
         Assert.False(string.IsNullOrWhiteSpace(result.StandardOutput));
         Assert.True(string.IsNullOrWhiteSpace(result.StandardError));

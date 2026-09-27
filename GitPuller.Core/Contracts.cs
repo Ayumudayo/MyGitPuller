@@ -14,7 +14,12 @@ public sealed record GitPullerOptions
     public TimeSpan StaleGitLockAge { get; init; } = TimeSpan.FromMinutes(10);
 }
 
-public sealed record GitPullerRunRequest(GitPullerOptions Options, RepositoryInventory Inventory);
+public sealed record GitPullerRunRequest(
+    GitPullerOptions Options,
+    RepositoryInventory Inventory)
+{
+    public RepositoryScanMetrics? ScanMetrics { get; init; }
+}
 
 public sealed class GitPullerRunResult
 {
@@ -27,6 +32,7 @@ public sealed class GitPullerRunResult
     public string? WarningMessage { get; init; }
     public string? LatestReportPath { get; init; }
     public string? RunReportPath { get; init; }
+    public RepositoryScanMetrics? ScanMetrics { get; init; }
 
     public int TotalRepositories => RepositoryResults.Count;
     public int SuccessCount => RepositoryResults.Count(x => !x.Failed);

@@ -254,6 +254,7 @@ internal sealed record GitCommandExecutionResult
     public bool ProcessStarted { get; init; }
     public int ActiveCommandCount { get; init; }
     public GitCommandOutcome Outcome { get; init; }
+    public ProcessTerminationResult ProcessTermination { get; init; } = ProcessTerminationResult.NotAttempted;
 }
 
 internal sealed record GitCommandAttemptStarted(
@@ -283,6 +284,7 @@ internal sealed record GitCommandAttemptCompleted(
     int ExitCode,
     bool TimedOut,
     bool Canceled,
+    ProcessTerminationResult ProcessTermination,
     GitCommandOutcome Outcome,
     int ActiveCommandCount,
     string CommandLabel);
@@ -318,11 +320,13 @@ internal static class GitCommandIds
 internal sealed class GitCommandExecutor : IGitCommandExecutor
 {
     private readonly IGitCommandObserver? observer;
+    private readonly IGitProcessLauncher processLauncher;
     private int activeCommandCount;
 
-    public GitCommandExecutor(IGitCommandObserver? observer = null)
+    public GitCommandExecutor(IGitCommandObserver? observer = null, IGitProcessLauncher? processLauncher = null)
     {
         this.observer = observer;
+        this.processLauncher = processLauncher ?? GitProcessLaunchers.CreateDefault();
     }
 
     public GitCommandExecutionResult Execute(GitCommandRequest request)
@@ -338,7 +342,7 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
         var activeAtStart = 0;
         var activeCountIncremented = false;
         var processStarted = false;
-        Process? process = null;
+        IGitProcessSession? process = null;
 
         NotifyStarted(new GitCommandAttemptStarted(
             request.WorkingDirectory,
@@ -357,45 +361,29 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
         try
         {
             // This is the app-invocation counter boundary. Cancellation observed above it is not an attempt.
-            process = Process.Start(processStartInfo);
-            if (process == null)
-            {
-                return Complete(
-                    request,
-                    startedAt,
-                    stopwatch,
-                    activeAtStart,
-                    processStarted: false,
-                    exitCode: -1,
-                    output: $"Failed to start git process. Command: {request.CommandLabel}\nRepository: {request.WorkingDirectory}",
-                    timedOut: false,
-                    canceled: false,
-                    GitCommandOutcome.StartFailure);
-            }
-
+            process = processLauncher.Start(processStartInfo);
             processStarted = true;
             activeAtStart = Interlocked.Increment(ref activeCommandCount);
             activeCountIncremented = true;
-            using (process)
-            {
-                var stdout = process.StandardOutput.ReadToEndAsync();
-                var stderr = process.StandardError.ReadToEndAsync();
+                var stdout = process.StandardOutput;
+                var stderr = process.StandardError;
 
                 if (request.StandardInput != null)
                 {
-                    process.StandardInput.Write(request.StandardInput);
-                    process.StandardInput.Close();
+                    process.WriteStandardInput(request.StandardInput);
+                    process.CloseStandardInput();
                 }
 
                 if (!WaitForExit(process, request.TimeoutMilliseconds, request.CancellationToken))
                 {
+                    var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
                     var timeoutDetails = BuildTimeoutDetails(
-                        process,
                         stdout,
                         stderr,
                         request.TimeoutMilliseconds,
                         request.CommandLabel,
-                        request.WorkingDirectory);
+                        request.WorkingDirectory,
+                        termination);
                     return Complete(
                         request,
                         startedAt,
@@ -406,30 +394,97 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
                         timeoutDetails,
                         timedOut: true,
                         canceled: false,
-                        GitCommandOutcome.Timeout);
+                        GitCommandOutcome.Timeout,
+                        processTermination: termination);
                 }
 
-                Task.WaitAll(stdout, stderr);
+                var processTreeConfirmed = process.WaitForTreeExit(TimeSpan.FromSeconds(5), out var treeFailureReason);
+                if (!processTreeConfirmed && process.SupportsProcessTreeConfirmation)
+                {
+                    var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
+                    var treeFailureOutput = string.Join(Environment.NewLine,
+                        "The root Git process exited without confirming that its full process tree exited.",
+                        "Root process exit confirmed: true.",
+                        $"Full process tree exit confirmed: {termination.ProcessTreeExitConfirmed}.",
+                        $"Tree wait: {treeFailureReason ?? "no reason provided"}",
+                        $"Termination: {termination.ConfirmationFailureReason ?? "no reason provided"}");
+                    return Complete(
+                        request,
+                        startedAt,
+                        stopwatch,
+                        activeAtStart,
+                        processStarted: true,
+                        exitCode: -1,
+                        output: treeFailureOutput,
+                        timedOut: false,
+                        canceled: false,
+                        GitCommandOutcome.Failure,
+                        processTermination: termination with { RootProcessExitConfirmed = true });
+                }
+
+                if (!GitProcessOutputDrain.WaitForCompletion(stdout, stderr))
+                {
+                    var termination = process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
+                    var reason = "Standard output or standard error remained open after the Git root process exited; treating process-tree exit as unconfirmed.";
+                    var outputTermination = termination with
+                    {
+                        RootProcessExitConfirmed = true,
+                        ProcessTreeExitConfirmed = false,
+                        ConfirmationFailureReason = string.IsNullOrWhiteSpace(termination.ConfirmationFailureReason)
+                            ? reason
+                            : $"{termination.ConfirmationFailureReason} {reason}",
+                        ConfirmationAttempted = true
+                    };
+                    var outputDrainFailure = string.Join(Environment.NewLine,
+                        "Git exited, but redirected output did not reach EOF within the post-exit drain period.",
+                        $"Output drain limit: {GitProcessOutputDrain.PostExitGracePeriod.TotalSeconds:0} seconds.",
+                        $"Standard output complete: {stdout.IsCompleted}.",
+                        $"Standard error complete: {stderr.IsCompleted}.",
+                        "The process tree is treated as unconfirmed; no repository follow-up should run.");
+                    return Complete(
+                        request,
+                        startedAt,
+                        stopwatch,
+                        activeAtStart,
+                        processStarted: true,
+                        exitCode: -1,
+                        output: outputDrainFailure,
+                        timedOut: false,
+                        canceled: false,
+                        GitCommandOutcome.Failure,
+                        processTermination: outputTermination);
+                }
+
                 var output = (stdout.Result + "\n" + stderr.Result).Trim();
-                var outcome = process.ExitCode == 0 ? GitCommandOutcome.Success : GitCommandOutcome.Failure;
+                var exitCode = process.ExitCode;
+                var outcome = exitCode == 0 ? GitCommandOutcome.Success : GitCommandOutcome.Failure;
                 return Complete(
                     request,
                     startedAt,
                     stopwatch,
                     activeAtStart,
                     processStarted: true,
-                    process.ExitCode,
+                    exitCode,
                     output,
                     timedOut: false,
                     canceled: false,
                     outcome,
                     stdout.Result,
-                    stderr.Result);
-            }
+                    stderr.Result,
+                    new ProcessTerminationResult(
+                        TerminationRequested: false,
+                        RootProcessExitConfirmed: true,
+                        ProcessTreeExitConfirmed: processTreeConfirmed,
+                        ConfirmationFailureReason: treeFailureReason)
+                    {
+                        ConfirmationAttempted = process.SupportsProcessTreeConfirmation
+                    });
         }
         catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
         {
-            TryTerminateProcess(process);
+            var termination = process == null
+                ? ProcessTerminationResult.NotAttempted
+                : process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
             var result = Complete(
                 request,
                 startedAt,
@@ -440,12 +495,15 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
                 output: string.Empty,
                 timedOut: false,
                 canceled: true,
-                GitCommandOutcome.Canceled);
+                GitCommandOutcome.Canceled,
+                processTermination: termination);
             throw new GitCommandExecutionCanceledException(result, request.CancellationToken);
         }
         catch (Exception ex)
         {
-            TryTerminateProcess(process);
+            var termination = process == null
+                ? ProcessTerminationResult.NotAttempted
+                : process.TerminateAndConfirm(TimeSpan.FromSeconds(5));
             return Complete(
                 request,
                 startedAt,
@@ -456,10 +514,12 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
                 output: $"{ex.Message}\nCommand: {request.CommandLabel}\nRepository: {request.WorkingDirectory}",
                 timedOut: false,
                 canceled: false,
-                processStarted ? GitCommandOutcome.Failure : GitCommandOutcome.StartFailure);
+                processStarted ? GitCommandOutcome.Failure : GitCommandOutcome.StartFailure,
+                processTermination: termination);
         }
         finally
         {
+            process?.Dispose();
             if (activeCountIncremented)
             {
                 Interlocked.Decrement(ref activeCommandCount);
@@ -511,7 +571,8 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
         bool canceled,
         GitCommandOutcome outcome,
         string standardOutput = "",
-        string standardError = "")
+        string standardError = "",
+        ProcessTerminationResult? processTermination = null)
     {
         stopwatch.Stop();
         var result = new GitCommandExecutionResult
@@ -527,7 +588,8 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
             Canceled = canceled,
             ProcessStarted = processStarted,
             ActiveCommandCount = activeCommandCount,
-            Outcome = outcome
+            Outcome = outcome,
+            ProcessTermination = processTermination ?? ProcessTerminationResult.NotAttempted
         };
 
         NotifyCompleted(new GitCommandAttemptCompleted(
@@ -543,6 +605,7 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
             result.ExitCode,
             result.TimedOut,
             result.Canceled,
+            result.ProcessTermination,
             result.Outcome,
             result.ActiveCommandCount,
             request.CommandLabel));
@@ -574,7 +637,7 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
         }
     }
 
-    private static bool WaitForExit(Process process, int timeoutMilliseconds, CancellationToken cancellationToken)
+    private static bool WaitForExit(IGitProcessSession process, int timeoutMilliseconds, CancellationToken cancellationToken)
     {
         var waitedMilliseconds = 0;
         const int pollMilliseconds = 200;
@@ -590,40 +653,30 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
             waitedMilliseconds += pollMilliseconds;
             if (waitedMilliseconds >= timeoutMilliseconds)
             {
-                TryTerminateProcess(process);
                 return false;
             }
         }
     }
 
     private static string BuildTimeoutDetails(
-        Process process,
         Task<string> stdout,
         Task<string> stderr,
         int timeoutMilliseconds,
         string commandLabel,
-        string workingDirectory)
+        string workingDirectory,
+        ProcessTerminationResult termination)
     {
         var timeoutDetails = new StringBuilder();
         timeoutDetails.AppendLine($"Timeout ({timeoutMilliseconds / 1000}s)");
         timeoutDetails.AppendLine($"Command: {commandLabel}");
         timeoutDetails.AppendLine($"Repository: {workingDirectory}");
 
-        try
+        timeoutDetails.AppendLine($"Termination requested: {termination.TerminationRequested}.");
+        timeoutDetails.AppendLine($"Root process exit confirmed: {termination.RootProcessExitConfirmed}.");
+        timeoutDetails.AppendLine($"Full process tree exit confirmed: {termination.ProcessTreeExitConfirmed}.");
+        if (!string.IsNullOrWhiteSpace(termination.ConfirmationFailureReason))
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-
-            if (!process.WaitForExit(5000))
-            {
-                timeoutDetails.AppendLine("Warning: Process did not exit within 5s after kill request.");
-            }
-        }
-        catch (Exception killException)
-        {
-            timeoutDetails.AppendLine($"Warning: Failed to terminate process tree: {killException.Message}");
+            timeoutDetails.AppendLine($"Termination confirmation: {termination.ConfirmationFailureReason}");
         }
 
         try
@@ -647,204 +700,4 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
         return timeoutDetails.ToString().Trim();
     }
 
-    private static void TryTerminateProcess(Process? process)
-    {
-        if (process == null)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
-            }
-        }
-        catch
-        {
-        }
-    }
-}
-
-internal sealed class GitCommandRunObserver : IGitCommandObserver, IDisposable
-{
-    internal const string SummaryPathEnvironmentVariable = "MYGITPULLER_COMMAND_SUMMARY_PATH";
-    internal const string TracePathEnvironmentVariable = "MYGITPULLER_COMMAND_TRACE_PATH";
-
-    private readonly string? summaryPath;
-    private readonly string? tracePath;
-    private readonly string metricScope;
-    private readonly DateTimeOffset startedAt = DateTimeOffset.UtcNow;
-    private readonly ConcurrentDictionary<string, int> categories = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int> outcomes = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> logicalOperations = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<GitCommandAttemptCompleted>? trace;
-    private int appGitInvocationCount;
-    private int processStartedCount;
-    private int peakActiveCommandCount;
-    private int disposed;
-
-    public GitCommandRunObserver(string? summaryPath, string? tracePath, string metricScope)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(metricScope);
-        this.summaryPath = NormalizeOptionalPath(summaryPath);
-        this.tracePath = NormalizeOptionalPath(tracePath);
-        this.metricScope = metricScope;
-        trace = this.tracePath == null ? null : new ConcurrentQueue<GitCommandAttemptCompleted>();
-    }
-
-    public static GitCommandRunObserver? CreateFromEnvironment(string metricScope = "runner")
-    {
-        var summaryPath = Environment.GetEnvironmentVariable(SummaryPathEnvironmentVariable);
-        var tracePath = Environment.GetEnvironmentVariable(TracePathEnvironmentVariable);
-        return string.IsNullOrWhiteSpace(summaryPath) && string.IsNullOrWhiteSpace(tracePath)
-            ? null
-            : new GitCommandRunObserver(summaryPath, tracePath, metricScope);
-    }
-
-    public void OnAttemptStarted(GitCommandAttemptStarted attempt)
-    {
-        Interlocked.Increment(ref appGitInvocationCount);
-        categories.AddOrUpdate(attempt.Category.ToMetricName(), 1, static (_, count) => count + 1);
-        logicalOperations.TryAdd(attempt.LogicalOperationId, 0);
-    }
-
-    public void OnAttemptCompleted(GitCommandAttemptCompleted attempt)
-    {
-        if (attempt.ProcessStarted)
-        {
-            Interlocked.Increment(ref processStartedCount);
-            ObservePeakActiveCommandCount(attempt.ActiveCommandCount);
-        }
-
-        outcomes.AddOrUpdate(attempt.Outcome.ToMetricName(), 1, static (_, count) => count + 1);
-        trace?.Enqueue(attempt);
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref disposed, 1) != 0)
-        {
-            return;
-        }
-
-        var completedAt = DateTimeOffset.UtcNow;
-        if (summaryPath != null)
-        {
-            var summary = new
-            {
-                SchemaVersion = 1,
-                MetricScope = metricScope,
-                StartedAt = startedAt,
-                CompletedAt = completedAt,
-                AppGitInvocationCount = Volatile.Read(ref appGitInvocationCount),
-                LogicalOperationCount = logicalOperations.Count,
-                ProcessStartedCount = Volatile.Read(ref processStartedCount),
-                PeakActiveCommandCount = Volatile.Read(ref peakActiveCommandCount),
-                Outcomes = Snapshot(outcomes),
-                Categories = Snapshot(categories)
-            };
-            TryWriteAtomic(summaryPath, JsonSerializer.Serialize(summary, JsonOptions));
-        }
-
-        if (tracePath != null && trace != null)
-        {
-            var lines = trace.Select(attempt => JsonSerializer.Serialize(new
-            {
-                SchemaVersion = 1,
-                MetricScope = metricScope,
-                Category = attempt.Category.ToMetricName(),
-                attempt.LogicalOperationId,
-                attempt.CommandAttemptId,
-                attempt.AttemptNumber,
-                attempt.ProcessStarted,
-                attempt.StartedAt,
-                attempt.CompletedAt,
-                ElapsedMilliseconds = attempt.Elapsed.TotalMilliseconds,
-                attempt.ExitCode,
-                attempt.TimedOut,
-                attempt.Canceled,
-                Outcome = attempt.Outcome.ToMetricName(),
-                attempt.ActiveCommandCount,
-                Command = Sanitize(attempt.CommandLabel),
-                WorkingDirectory = Sanitize(attempt.WorkingDirectory)
-            }, TraceJsonOptions));
-            TryWriteAtomic(tracePath, string.Join(Environment.NewLine, lines) + (trace.IsEmpty ? string.Empty : Environment.NewLine));
-        }
-    }
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true
-    };
-
-    private static readonly JsonSerializerOptions TraceJsonOptions = new()
-    {
-        WriteIndented = false
-    };
-
-    private static SortedDictionary<string, int> Snapshot(ConcurrentDictionary<string, int> values)
-    {
-        return new SortedDictionary<string, int>(values, StringComparer.Ordinal);
-    }
-
-    private void ObservePeakActiveCommandCount(int activeCommandCount)
-    {
-        var observedPeak = Volatile.Read(ref peakActiveCommandCount);
-        while (activeCommandCount > observedPeak)
-        {
-            var original = Interlocked.CompareExchange(
-                ref peakActiveCommandCount,
-                activeCommandCount,
-                observedPeak);
-            if (original == observedPeak)
-            {
-                return;
-            }
-
-            observedPeak = original;
-        }
-    }
-
-    private static string? NormalizeOptionalPath(string? path)
-    {
-        return string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
-    }
-
-    private static void TryWriteAtomic(string path, string content)
-    {
-        try
-        {
-            var directory = Path.GetDirectoryName(path);
-            if (!string.IsNullOrWhiteSpace(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            var temporaryPath = path + ".tmp";
-            File.WriteAllText(temporaryPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        catch
-        {
-            // Metrics are opt-in diagnostics and must never change the refresh result.
-        }
-    }
-
-    private static string Sanitize(string value)
-    {
-        var sanitized = Regex.Replace(
-            value,
-            @"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@",
-            "$1***@");
-        sanitized = Regex.Replace(
-            sanitized,
-            @"(?i)((?:^|[\s?&])(?:access[_-]?token|oauth[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|password|client[_-]?secret|secret|credential|signature|x-amz-signature)=)[^\s&""']+",
-            "$1***");
-        sanitized = Regex.Replace(sanitized, @"(?i)(authorization\s*[:=]\s*)[^\r\n""']+", "$1***");
-        sanitized = Regex.Replace(sanitized, @"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{12,})\b", "***");
-        return sanitized;
-    }
 }

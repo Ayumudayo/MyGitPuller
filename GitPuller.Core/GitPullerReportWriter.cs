@@ -62,6 +62,8 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine($"- Wall-clock Elapsed: {runResult.Elapsed.TotalSeconds:F2}s");
         reportBuilder.AppendLine();
 
+        AppendRepositoryInventoryMetrics(reportBuilder, runResult.ScanMetrics);
+
         if (options.VerboseReport)
         {
             reportBuilder.AppendLine("## Worker Execution Details");
@@ -101,6 +103,8 @@ public static class GitPullerReportWriter
                 reportBuilder.AppendLine($"- New Commits: {result.NewCommitsCount}");
             }
 
+            AppendLockRecoveryMetrics(reportBuilder, result.LockRecoveryMetrics);
+
             reportBuilder.AppendLine("### Git Commands");
             if (result.Operations.Count == 0)
             {
@@ -112,9 +116,12 @@ public static class GitPullerReportWriter
                 reportBuilder.AppendLine("| --- | --- | --- | --- | ---: | --- | --- |");
                 foreach (var operation in result.Operations.OrderBy(operation => operation.StartedAt))
                 {
-                    var status = operation.TimedOut
-                        ? "timeout"
-                        : operation.ExitCode == 0 ? "success" : $"exit {operation.ExitCode}";
+                    var status = GetOperationStatus(operation);
+                    if (operation.RootProcessExitConfirmed && !operation.ProcessTreeExitConfirmed)
+                    {
+                        var confirmationState = operation.ProcessTreeConfirmationAttempted ? "failed" : "unavailable";
+                        status += $"; tree-confirmation-{confirmationState}={EscapeTableCell(operation.ProcessTreeConfirmationFailureReason ?? "no reason provided")}";
+                    }
                     var purpose = EscapeTableCell(operation.Purpose);
                     var command = EscapeTableCell(operation.Command);
                     var category = EscapeTableCell(operation.Category);
@@ -138,6 +145,90 @@ public static class GitPullerReportWriter
         }
 
         return reportBuilder.ToString();
+    }
+
+    private static string GetOperationStatus(RepoOperation operation)
+    {
+        var outcome = operation.Outcome;
+        if (outcome == RepoOperationOutcome.Unknown)
+        {
+            // Preserve report output for callers that construct RepoOperation without the newer outcome field.
+            outcome = operation.TimedOut
+                ? RepoOperationOutcome.Timeout
+                : operation.ExitCode == 0
+                    ? RepoOperationOutcome.Success
+                    : RepoOperationOutcome.Failure;
+        }
+
+        return outcome switch
+        {
+            RepoOperationOutcome.Success => "success",
+            RepoOperationOutcome.Failure => operation.ExitCode >= 0
+                ? $"failure; exit {operation.ExitCode}"
+                : "failure; exit code unavailable",
+            RepoOperationOutcome.Timeout => $"timeout; kill-requested={operation.TerminationRequested}; root-exited={operation.RootProcessExitConfirmed}; tree-confirmed={operation.ProcessTreeExitConfirmed}",
+            RepoOperationOutcome.Canceled => $"canceled; kill-requested={operation.TerminationRequested}; root-exited={operation.RootProcessExitConfirmed}; tree-confirmed={operation.ProcessTreeExitConfirmed}",
+            RepoOperationOutcome.StartFailure => "start failure; process-started=false",
+            _ => operation.ExitCode == 0 ? "success" : $"exit {operation.ExitCode}"
+        };
+    }
+
+    private static void AppendLockRecoveryMetrics(StringBuilder reportBuilder, GitLockRecoveryMetrics metrics)
+    {
+        if (metrics.ScanPasses == 0)
+        {
+            return;
+        }
+
+        reportBuilder.AppendLine("### Git Lock Recovery Metrics");
+        reportBuilder.AppendLine($"- Scan Passes: {metrics.ScanPasses}");
+        reportBuilder.AppendLine($"- Cumulative Scan Time: {metrics.ScanElapsed.TotalSeconds:F3}s");
+        reportBuilder.AppendLine($"- Git Admin Directories Visited: {metrics.GitAdminDirectoriesVisited}");
+        reportBuilder.AppendLine($"- Nested Directories Visited: {metrics.NestedDirectoriesVisited}");
+        reportBuilder.AppendLine($"- Lock Candidates: {metrics.LockCandidates}");
+        reportBuilder.AppendLine($"- Age-Gated Skips: {metrics.AgeGatedSkips}");
+        reportBuilder.AppendLine($"- Owner Probes: active={metrics.ActiveOwnerProbes}; unknown={metrics.UnknownOwnerProbes}; deletion-lease={metrics.DeletionLeasesAcquired}");
+        reportBuilder.AppendLine($"- Delete Successes: {metrics.DeleteSuccesses}");
+        reportBuilder.AppendLine($"- Retained Files: {metrics.RetainedFiles}");
+        reportBuilder.AppendLine($"- Incomplete Scan Diagnostics: {metrics.IncompleteScanDiagnostics}");
+        reportBuilder.AppendLine();
+    }
+
+    private static void AppendRepositoryInventoryMetrics(
+        StringBuilder reportBuilder,
+        RepositoryScanMetrics? metrics)
+    {
+        if (metrics is null)
+        {
+            return;
+        }
+
+        reportBuilder.AppendLine("## Repository Inventory Scan");
+        reportBuilder.AppendLine($"- Source: {GetPathFreeInventorySource(metrics.InventorySource)}");
+        reportBuilder.AppendLine($"- Directory Discovery: {metrics.DirectoryDiscoveryElapsed.TotalSeconds:F3}s");
+        reportBuilder.AppendLine($"- Metadata Read: {metrics.MetadataReadElapsed.TotalSeconds:F3}s");
+        reportBuilder.AppendLine($"- Total Scan: {metrics.TotalElapsed.TotalSeconds:F3}s");
+        reportBuilder.AppendLine($"- Directories Visited: {metrics.DirectoriesVisited}");
+        reportBuilder.AppendLine($"- Entries Visited: {metrics.EntriesVisited}");
+        reportBuilder.AppendLine($"- Directories Skipped: built-in={metrics.DirectoriesSkippedByBuiltInPolicy}; configured={metrics.DirectoriesSkippedByExplicitPolicy}");
+        reportBuilder.AppendLine($"- Directory Errors: {metrics.DirectoryErrorCount}");
+        reportBuilder.AppendLine($"- Repositories Found: {metrics.RepositoriesFound}");
+        reportBuilder.AppendLine($"- Configuration Files Read: {metrics.ConfigurationFilesRead} ({metrics.ConfigurationBytesRead} bytes)");
+        reportBuilder.AppendLine($"- Git Fallback Attempts: {metrics.GitFallbackAttempts} (timeouts={metrics.GitFallbackTimeouts})");
+        reportBuilder.AppendLine();
+    }
+
+    private static string GetPathFreeInventorySource(string source)
+    {
+        return source switch
+        {
+            "strict-full-scan" => source,
+            "winui-full-scan" => source,
+            "winui-memory-cache" => source,
+            "winui-management-delta" => source,
+            "winui-config-fallback" => source,
+            _ => "other"
+        };
     }
 
     private static string GetRunId(string? runId)

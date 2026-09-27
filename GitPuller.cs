@@ -103,7 +103,10 @@ namespace GitPuller
                 DrawProgress();
 
                 var options = CreateOptions();
-                var request = new GitPullerRunRequest(options, inventory);
+                var request = new GitPullerRunRequest(options, inventory)
+                {
+                    ScanMetrics = scanResult.Metrics
+                };
                 var runner = new GitPullerRunner(commandExecutor);
                 var progress = new InlineProgress<GitPullerProgressEvent>(HandleProgressEvent);
                 var runResult = runner.RunAllAsync(request, progress, CancellationToken.None).GetAwaiter().GetResult();

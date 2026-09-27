@@ -14,6 +14,7 @@ public sealed class RepoResult
     public TimeSpan Elapsed { get; set; }
     public List<RepoOperation> Operations { get; } = new();
     public List<LogItem> Logs { get; } = new();
+    public GitLockRecoveryMetrics LockRecoveryMetrics { get; } = new();
     public FailureDiagnostic? Diagnostic { get; set; }
 }
 
@@ -25,8 +26,38 @@ public sealed class RepoOperation
     public string WorkingDirectory { get; set; } = string.Empty;
     public DateTimeOffset StartedAt { get; set; }
     public TimeSpan Elapsed { get; set; }
+    public RepoOperationOutcome Outcome { get; set; }
     public int ExitCode { get; set; }
     public bool TimedOut { get; set; }
+    public bool TerminationRequested { get; set; }
+    public bool ProcessTreeConfirmationAttempted { get; set; }
+    public bool RootProcessExitConfirmed { get; set; }
+    public bool ProcessTreeExitConfirmed { get; set; }
+    public string? ProcessTreeConfirmationFailureReason { get; set; }
+}
+
+/// <summary>
+/// Describes how a recorded Git command attempt ended independently of its process exit code.
+/// </summary>
+public enum RepoOperationOutcome
+{
+    /// <summary>The operation was created without an explicit outcome, such as by older callers.</summary>
+    Unknown,
+
+    /// <summary>The command completed successfully.</summary>
+    Success,
+
+    /// <summary>The command started and completed with a nonzero exit code or another execution failure.</summary>
+    Failure,
+
+    /// <summary>The command exceeded its configured timeout.</summary>
+    Timeout,
+
+    /// <summary>The command was canceled.</summary>
+    Canceled,
+
+    /// <summary>The command process could not be started.</summary>
+    StartFailure
 }
 
 internal sealed class RemoteBranchRef

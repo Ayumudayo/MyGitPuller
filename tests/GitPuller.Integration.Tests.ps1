@@ -417,15 +417,11 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $staleIndexLock)) 'Stale .git/index.lock was not removed.'
     $freshLock = Join-Path $repoPath '.git\index.lock'
     Set-Content -LiteralPath $freshLock -Value 'fresh lock' -Encoding UTF8
-    $failed = $false
-    try {
-        Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120', '--stale-lock-minutes', '999') $scanRoot | Out-Null
-    }
-    catch {
-        $failed = $true
-    }
-    Assert-True $failed 'Fresh lock should not be removed when stale-lock threshold is high.'
-    Remove-Item -LiteralPath $freshLock -Force
+    Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120', '--stale-lock-minutes', '999') $scanRoot | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath $freshLock)) 'A recent lock with no active owner was not removed after Git reported a lock conflict.'
+    $observedLockReport = Get-Content -Raw -LiteralPath (Join-Path $scanRoot 'git_update_report.md')
+    Assert-True ($observedLockReport -match 'Age-Gated Skips: 1') 'The preflight scan did not retain the recent lock under its configured age threshold.'
+    Assert-True ($observedLockReport -match 'Removed Git lock file .*race-free deletion lease was held') 'The observed lock-conflict cleanup did not report its verified deletion.'
 
     Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120') $scanRoot | Out-Null
     Start-Sleep -Milliseconds 1100
@@ -434,10 +430,12 @@ try {
     Assert-True ($reports.Count -ge 2) 'Reports were overwritten instead of using per-run report paths.'
 
     $report = Get-Content -Raw -LiteralPath (Join-Path $scanRoot 'git_update_report.md')
-    Assert-True ($report -notmatch 'Operations:') 'Default report should not include verbose operation details.'
+    Assert-True ($report -notmatch '## Worker Execution Details') 'Default report should not include verbose worker summaries.'
+    Assert-True ($report -match '### Git Commands') 'Default report did not include command purpose and elapsed details.'
     Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120', '--verbose-report') $scanRoot | Out-Null
     $verboseReport = Get-Content -Raw -LiteralPath (Join-Path $scanRoot 'git_update_report.md')
-    Assert-True ($verboseReport -match 'Operations:') 'Verbose report did not include operation details.'
+    Assert-True ($verboseReport -match '## Worker Execution Details') 'Verbose report did not include worker execution summaries.'
+    Assert-True ($verboseReport -match '\| Started \| Working Directory \| Category \| Purpose \| Duration \| Result \| Command \|') 'Verbose report did not include operation details.'
     $inventoryCaseRoot = Join-Path $testRoot 'strict-inventory'
     $inventoryRemotePath = Join-Path $inventoryCaseRoot 'remote.git'
     $inventorySeedPath = Join-Path $inventoryCaseRoot 'seed'

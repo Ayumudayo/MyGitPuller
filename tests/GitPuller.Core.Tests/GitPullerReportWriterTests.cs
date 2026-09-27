@@ -46,6 +46,117 @@ public sealed class GitPullerReportWriterTests : IDisposable
         Assert.Contains("UpdatedRepo", report);
     }
 
+    [Fact]
+    public void BuildReport_RendersCanceledCommandWithoutTreatingItAsExitCode()
+    {
+        var runResult = CreateRunResult();
+        runResult.RepositoryResults[0].Operations[0] = new RepoOperation
+        {
+            Command = "git fetch --all",
+            Category = "fetch",
+            Purpose = "Fetch remote branches.",
+            WorkingDirectory = runResult.RepositoryResults[0].Path,
+            StartedAt = runResult.RepositoryResults[0].StartedAt,
+            Elapsed = TimeSpan.FromMilliseconds(125),
+            Outcome = RepoOperationOutcome.Canceled,
+            ExitCode = -1,
+            TerminationRequested = true,
+            ProcessTreeConfirmationAttempted = true,
+            RootProcessExitConfirmed = true,
+            ProcessTreeExitConfirmed = false,
+            ProcessTreeConfirmationFailureReason = "child process remained active"
+        };
+
+        var report = GitPullerReportWriter.BuildReport(runResult, new GitPullerOptions());
+
+        Assert.Contains("canceled; kill-requested=True; root-exited=True; tree-confirmed=False", report, StringComparison.Ordinal);
+        Assert.Contains("tree-confirmation-failed=child process remained active", report, StringComparison.Ordinal);
+        Assert.DoesNotContain("exit -1", report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildReport_RendersStartFailureWithoutTreatingItAsExitCode()
+    {
+        var runResult = CreateRunResult();
+        runResult.RepositoryResults[0].Operations[0] = new RepoOperation
+        {
+            Command = "git fetch --all",
+            Category = "fetch",
+            Purpose = "Fetch remote branches.",
+            WorkingDirectory = runResult.RepositoryResults[0].Path,
+            StartedAt = runResult.RepositoryResults[0].StartedAt,
+            Elapsed = TimeSpan.FromMilliseconds(5),
+            Outcome = RepoOperationOutcome.StartFailure,
+            ExitCode = -1
+        };
+
+        var report = GitPullerReportWriter.BuildReport(runResult, new GitPullerOptions());
+
+        Assert.Contains("start failure; process-started=false", report, StringComparison.Ordinal);
+        Assert.DoesNotContain("exit -1", report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildReport_PreservesTimeoutTerminationConfirmationDetail()
+    {
+        var runResult = CreateRunResult();
+        runResult.RepositoryResults[0].Operations[0] = new RepoOperation
+        {
+            Command = "git fetch --all",
+            Category = "fetch",
+            Purpose = "Fetch remote branches.",
+            WorkingDirectory = runResult.RepositoryResults[0].Path,
+            StartedAt = runResult.RepositoryResults[0].StartedAt,
+            Elapsed = TimeSpan.FromMilliseconds(125),
+            Outcome = RepoOperationOutcome.Timeout,
+            ExitCode = -1,
+            TimedOut = true,
+            TerminationRequested = true,
+            ProcessTreeConfirmationAttempted = true,
+            RootProcessExitConfirmed = true,
+            ProcessTreeExitConfirmed = false,
+            ProcessTreeConfirmationFailureReason = "child process remained active"
+        };
+
+        var report = GitPullerReportWriter.BuildReport(runResult, new GitPullerOptions());
+
+        Assert.Contains("timeout; kill-requested=True; root-exited=True; tree-confirmed=False", report, StringComparison.Ordinal);
+        Assert.Contains("tree-confirmation-failed=child process remained active", report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildReport_IncludesPathFreeLockRecoveryMetrics()
+    {
+        var runResult = CreateRunResult();
+        var metrics = runResult.RepositoryResults[0].LockRecoveryMetrics;
+        metrics.AddScan(TimeSpan.FromMilliseconds(234), adminDirectories: 7, nestedDirectories: 11, candidates: 4, incompleteDiagnostics: 2);
+        metrics.RecordAgeGatedSkip();
+        metrics.RecordOwnerProbe(GitLockOwnerState.Active);
+        metrics.RecordOwnerProbe(GitLockOwnerState.Unknown);
+        metrics.RecordOwnerProbe(GitLockOwnerState.ExclusiveDeletionLeaseAcquired);
+        metrics.RecordDeleteSuccess();
+        metrics.RecordRetainedFile();
+
+        var report = GitPullerReportWriter.BuildReport(runResult, new GitPullerOptions { VerboseReport = false });
+
+        var start = report.IndexOf("### Git Lock Recovery Metrics", StringComparison.Ordinal);
+        var end = report.IndexOf("### Git Commands", start, StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        Assert.True(end > start);
+        var summary = report[start..end];
+        Assert.Contains("- Scan Passes: 1", summary, StringComparison.Ordinal);
+        Assert.Contains("- Cumulative Scan Time: 0.234s", summary, StringComparison.Ordinal);
+        Assert.Contains("- Git Admin Directories Visited: 7", summary, StringComparison.Ordinal);
+        Assert.Contains("- Nested Directories Visited: 11", summary, StringComparison.Ordinal);
+        Assert.Contains("- Lock Candidates: 4", summary, StringComparison.Ordinal);
+        Assert.Contains("- Age-Gated Skips: 1", summary, StringComparison.Ordinal);
+        Assert.Contains("active=1; unknown=1; deletion-lease=1", summary, StringComparison.Ordinal);
+        Assert.Contains("- Delete Successes: 1", summary, StringComparison.Ordinal);
+        Assert.Contains("- Retained Files: 1", summary, StringComparison.Ordinal);
+        Assert.Contains("- Incomplete Scan Diagnostics: 2", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain(runResult.RepositoryResults[0].Path, summary, StringComparison.OrdinalIgnoreCase);
+    }
+
     public void Dispose()
     {
         try

@@ -1074,6 +1074,7 @@ public sealed class RepositoryManagementTests : IDisposable
         Assert.True(result.Succeeded);
         Assert.True(result.GitCommandExecuted);
         Assert.Null(result.Diagnostic);
+        Assert.Equal(RepoOperationOutcome.Success, Assert.Single(result.GitResult!.Operations).Outcome);
         Assert.NotNull(result.Repository);
         Assert.Equal(Path.Combine(Path.GetFullPath(libraryRoot), "Plugins", "Dalamud"), result.Repository.Path);
         Assert.Equal("Dalamud", result.Repository.Name);
@@ -1099,6 +1100,20 @@ public sealed class RepositoryManagementTests : IDisposable
         Assert.Equal(FailureCategory.InvalidCloneRequest, result.Diagnostic.Category);
         Assert.Null(result.Repository);
         Assert.False(Directory.Exists(Path.Combine(libraryRoot, "Plugins", "definitely not a clone source")));
+    }
+
+    [Fact]
+    public void Clone_StartFailure_ReportsExplicitOutcome()
+    {
+        var service = new RepositoryCloneService(
+            new StartFailureGitProcessLauncher());
+        var result = service.Clone(new RepositoryAddRequest(
+            Path.Combine(tempRoot, "CloneStartFailure"),
+            "Plugins",
+            "https://example.com/owner/repo.git"));
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(RepoOperationOutcome.StartFailure, Assert.Single(result.GitResult!.Operations).Outcome);
     }
 
     [Fact]
@@ -1184,6 +1199,12 @@ public sealed class RepositoryManagementTests : IDisposable
         catch
         {
         }
+    }
+
+    private sealed class StartFailureGitProcessLauncher : IGitProcessLauncher
+    {
+        public IGitProcessSession Start(ProcessStartInfo startInfo) =>
+            throw new InvalidOperationException("Simulated process start failure.");
     }
 
     private static LibraryConfig CreateConfig(string libraryRoot, RepositoryDescriptor repository)
