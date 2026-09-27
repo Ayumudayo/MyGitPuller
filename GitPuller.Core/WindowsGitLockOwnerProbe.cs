@@ -28,6 +28,20 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
     private const uint FileAttributeReparsePoint = 0x00000400;
     private const int FileDispositionInfo = 4;
 
+    private readonly Func<GitProcessScan> processSnapshot;
+
+    public WindowsGitLockOwnerProbe()
+        : this(EnumerateUntrackedGitProcesses)
+    {
+    }
+
+    // Internal so tests can isolate a real Git process from unrelated processes on the
+    // desktop while still exercising the production ownership and deletion-lease path.
+    internal WindowsGitLockOwnerProbe(Func<GitProcessScan> processSnapshot)
+    {
+        this.processSnapshot = processSnapshot ?? throw new ArgumentNullException(nameof(processSnapshot));
+    }
+
     public GitLockOwnerAssessment AcquireDeletionLease(string repoPath, string lockPath)
     {
         if (!OperatingSystem.IsWindows())
@@ -187,7 +201,21 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             ((ulong)information.FileIndexHigh << 32) | information.FileIndexLow);
     }
 
-    private static ProcessScan FindUntrackedGitProcesses()
+    private GitProcessScan FindUntrackedGitProcesses()
+    {
+        try
+        {
+            return processSnapshot();
+        }
+        catch (Exception ex)
+        {
+            return new GitProcessScan(false, [], $"Could not inspect active Git processes: {ex.Message}");
+        }
+    }
+
+    // This is the production Toolhelp32 global process enumeration, including the same
+    // app-managed PID exclusion used by the owner check. Keep incomplete snapshots fail-closed.
+    internal static GitProcessScan EnumerateUntrackedGitProcesses()
     {
         SafeFileHandle snapshot;
         try
@@ -196,14 +224,14 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         }
         catch (Exception ex)
         {
-            return new ProcessScan(false, [], $"Could not create a process snapshot: {ex.Message}");
+            return new GitProcessScan(false, [], $"Could not create a process snapshot: {ex.Message}");
         }
 
         using (snapshot)
         {
             if (snapshot.IsInvalid)
             {
-                return new ProcessScan(false, [], new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                return new GitProcessScan(false, [], new Win32Exception(Marshal.GetLastWin32Error()).Message);
             }
 
             var knownAppProcessIds = ActiveGitProcessRegistry.Snapshot()
@@ -214,7 +242,7 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 
             if (!Process32FirstW(snapshot, ref entry))
             {
-                return new ProcessScan(false, [], new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                return new GitProcessScan(false, [], new Win32Exception(Marshal.GetLastWin32Error()).Message);
             }
 
             do
@@ -231,10 +259,10 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             var finalError = Marshal.GetLastWin32Error();
             if (finalError != ErrorNoMoreFiles)
             {
-                return new ProcessScan(false, [], new Win32Exception(finalError).Message);
+                return new GitProcessScan(false, [], new Win32Exception(finalError).Message);
             }
 
-            return new ProcessScan(true, found, null);
+            return new GitProcessScan(true, found, null);
         }
     }
 
@@ -310,9 +338,6 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         }
     }
 
-    private sealed record ProcessScan(bool Succeeded, IReadOnlyList<GitProcessIdentity> Processes, string? FailureReason);
-    private sealed record GitProcessIdentity(uint ProcessId, string Name);
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct ProcessEntry32
     {
@@ -386,3 +411,6 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass,
         ref FileDispositionInformation information, uint bufferSize);
 }
+
+internal sealed record GitProcessScan(bool Succeeded, IReadOnlyList<GitProcessIdentity> Processes, string? FailureReason);
+internal sealed record GitProcessIdentity(uint ProcessId, string Name);
