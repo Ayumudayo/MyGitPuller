@@ -19,6 +19,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
     private readonly IAppSettingsService? appSettingsService;
     private readonly RunWorkflow runWorkflow;
     private readonly RepositoryManagementWorkflow repositoryManagementWorkflow;
+    private readonly LibraryRootActivationWorkflow libraryRootActivationWorkflow;
     private readonly RepositoryResultsState repositoryResultsState;
     private readonly RepositoryNavigationState repositoryNavigationState;
     private readonly IRemoteLinkBuilder remoteLinkBuilder;
@@ -133,12 +134,17 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
             repositoryManagementService,
             new RepositoryManagementWorkflowHost(this),
             viewModelDispatcher);
+        libraryRootActivationWorkflow = new LibraryRootActivationWorkflow(
+            syncService is null ? null : new GitPullerLibraryRootActivationService(syncService),
+            appSettingsService,
+            new LibraryRootActivationWorkflowHost(this));
         repositoryNavigationState.StateChanged += OnRepositoryNavigationStateChanged;
         Categories = repositoryNavigationState.Categories;
         RepositoryTreeNodes = repositoryNavigationState.RepositoryTreeNodes;
         RepositoryResults = repositoryResultsState.RepositoryResults;
         RemovedRepositories = new ObservableCollection<RemovedRepositoryViewModel>(removedRepositories);
-        RecentLibraryRoots = new ObservableCollection<string>(CreateRecentLibraryRootList(this.libraryRoot));
+        RecentLibraryRoots = new ObservableCollection<string>(
+            LibraryRootActivationWorkflow.CreateRecentLibraryRootList(this.libraryRoot));
         repositoryResultsState.SelectedResult = VisibleResults.FirstOrDefault();
         repositoryResultsState.UpdateSelectedResultPath(repositoryResultsState.SelectedResult, isRunning: false);
 
@@ -858,115 +864,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
 
     public async Task ChangeLibraryRootAsync(string newRoot, CancellationToken cancellationToken = default)
     {
-        if (!CanChangeLibraryRoot || syncService is null)
-        {
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(newRoot))
-        {
-            SetRunError("Library root is required.");
-            return;
-        }
-
-        string normalizedRoot;
-        try
-        {
-            normalizedRoot = Path.GetFullPath(newRoot.Trim());
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            SetRunError(ex.Message);
-            return;
-        }
-
-        IsRunning = true;
-        ClearRunError();
-        SetRunProgress(0, 0, "Scanning library...");
-
-        var previousRecentRoots = RecentLibraryRoots.ToArray();
-        var previousSettings = JsonAppSettingsService.Normalize(new AppSettings(
-            LibraryRoot,
-            previousRecentRoots));
-        AppSettings? candidateSettings = null;
-        GitPullerLibraryLoadResult? candidate = null;
-        PreparedRunState? persistedRunState = null;
-        var activated = false;
-        var candidateSettingsPersisted = false;
-        try
-        {
-            candidate = await LoadLibraryForRootAsync(normalizedRoot, cancellationToken);
-            candidateSettings = JsonAppSettingsService.Normalize(new AppSettings(
-                candidate.LibraryRoot,
-                CreateRecentLibraryRootList(candidate.LibraryRoot, previousRecentRoots)));
-            persistedRunState = await runWorkflow.LoadPersistedRunStateAsync(candidate.LibraryRoot, cancellationToken);
-            await runWorkflow.PersistInterruptedRunStateAsync(persistedRunState, cancellationToken);
-            if (appSettingsService is not null)
-            {
-                await appSettingsService.SaveAsync(candidateSettings, cancellationToken);
-                candidateSettingsPersisted = true;
-            }
-
-            if (!syncService.TryActivateLibrary(candidate))
-            {
-                syncService.DiscardLibraryCandidate(candidate);
-                candidate = await syncService.LoadLibraryAsync(
-                    normalizedRoot,
-                    RepositoryInventoryFreshness.ForceRescan,
-                    cancellationToken);
-                if (!syncService.TryActivateLibrary(candidate))
-                {
-                    throw new InvalidOperationException("The selected library changed while it was being activated. Try again.");
-                }
-            }
-
-            activated = true;
-            ReplaceRecentLibraryRoots(candidateSettings.RecentLibraryRoots);
-            ClearLoadedRunState();
-            ClearAddRepositoryMessages();
-            ApplyLibraryLoadResult(
-                candidate,
-                resetResults: true,
-                refreshNavigation: persistedRunState is null);
-            if (!ApplyPersistedRunState(candidate, persistedRunState))
-            {
-                SetRunProgress(
-                    0,
-                    candidate.Inventory.Repositories.Count,
-                    candidate.Inventory.Repositories.Count == 0
-                        ? "No repositories found in the selected library root."
-                        : $"Ready to run {candidate.Inventory.Repositories.Count} repositories.");
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            if (candidateSettingsPersisted && !activated)
-            {
-                await RestoreAppSettingsAfterFailedActivationAsync(previousSettings);
-                ReplaceRecentLibraryRoots(previousRecentRoots);
-            }
-
-            SetRunError("Library root change was canceled.");
-        }
-        catch (Exception ex)
-        {
-            if (candidateSettingsPersisted && !activated)
-            {
-                await RestoreAppSettingsAfterFailedActivationAsync(previousSettings);
-                ReplaceRecentLibraryRoots(previousRecentRoots);
-            }
-
-            SetRunError(ex.Message);
-        }
-        finally
-        {
-            if (!activated && candidate is not null)
-            {
-                syncService.DiscardLibraryCandidate(candidate);
-            }
-
-            IsRunning = false;
-        }
+        await libraryRootActivationWorkflow.ChangeLibraryRootAsync(newRoot, cancellationToken);
     }
 
     public async Task RunSyncAsync(CancellationToken cancellationToken = default)
@@ -1295,7 +1193,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
     {
         if (appSettingsService is null)
         {
-            ReplaceRecentLibraryRoots(CreateRecentLibraryRootList(LibraryRoot));
+            ReplaceRecentLibraryRoots(LibraryRootActivationWorkflow.CreateRecentLibraryRootList(LibraryRoot));
             return;
         }
 
@@ -1306,80 +1204,20 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
             : normalized.SelectedLibraryRoot;
 
         LibraryRoot = selectedRoot;
-        ReplaceRecentLibraryRoots(CreateRecentLibraryRootList(selectedRoot, normalized.RecentLibraryRoots));
-    }
-
-    private async Task RestoreAppSettingsAfterFailedActivationAsync(AppSettings previousSettings)
-    {
-        if (appSettingsService is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await appSettingsService
-                .SaveAsync(previousSettings, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        catch
-        {
-            // Preserve the original activation failure; compensation is best effort.
-        }
+        ReplaceRecentLibraryRoots(LibraryRootActivationWorkflow.CreateRecentLibraryRootList(
+            selectedRoot,
+            normalized.RecentLibraryRoots));
     }
 
     private void ReplaceRecentLibraryRoots(IEnumerable<string> roots)
     {
         RecentLibraryRoots.Clear();
-        foreach (var root in CreateRecentLibraryRootList(roots.ToArray()))
+        foreach (var root in LibraryRootActivationWorkflow.CreateRecentLibraryRootList(roots.ToArray()))
         {
             RecentLibraryRoots.Add(root);
         }
 
         OnPropertyChanged(nameof(RecentLibraryRoots));
-    }
-
-    private static IReadOnlyList<string> CreateRecentLibraryRootList(params string?[] roots)
-    {
-        return CreateRecentLibraryRootList(roots.AsEnumerable());
-    }
-
-    private static IReadOnlyList<string> CreateRecentLibraryRootList(
-        string? selectedRoot,
-        IEnumerable<string> roots)
-    {
-        return CreateRecentLibraryRootList([selectedRoot, .. roots]);
-    }
-
-    private static IReadOnlyList<string> CreateRecentLibraryRootList(IEnumerable<string?> roots)
-    {
-        var recentRoots = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var root in roots)
-        {
-            if (string.IsNullOrWhiteSpace(root))
-            {
-                continue;
-            }
-
-            string normalizedRoot;
-            try
-            {
-                normalizedRoot = Path.GetFullPath(root.Trim());
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-            {
-                continue;
-            }
-
-            if (seen.Add(normalizedRoot))
-            {
-                recentRoots.Add(normalizedRoot);
-            }
-        }
-
-        return recentRoots;
     }
 
     private void SetAddRepositoryPreview(
@@ -2381,6 +2219,60 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
         OnPropertyChanged(nameof(SelectedResultRetryToolTipText));
         OnPropertyChanged(nameof(CanRetrySelectedIssues));
         OnPropertyChanged(nameof(RetrySelectedIssuesToolTipText));
+    }
+
+    private sealed class LibraryRootActivationWorkflowHost(MainShellViewModel owner)
+        : ILibraryRootActivationWorkflowHost
+    {
+        public bool CanChangeLibraryRoot => owner.CanChangeLibraryRoot;
+        public string LibraryRoot => owner.LibraryRoot;
+        public IReadOnlyList<string> RecentLibraryRoots => owner.RecentLibraryRoots;
+
+        public void BeginLibraryRootChange()
+        {
+            owner.IsRunning = true;
+            owner.ClearRunError();
+            owner.SetRunProgress(0, 0, "Scanning library...");
+        }
+
+        public Task<PreparedRunState?> LoadPersistedRunStateAsync(
+            string libraryRoot,
+            CancellationToken cancellationToken) =>
+            owner.runWorkflow.LoadPersistedRunStateAsync(libraryRoot, cancellationToken);
+
+        public Task PersistInterruptedRunStateAsync(
+            PreparedRunState? preparedRunState,
+            CancellationToken cancellationToken) =>
+            owner.runWorkflow.PersistInterruptedRunStateAsync(preparedRunState, cancellationToken);
+
+        public void ApplyActivatedLibrary(
+            GitPullerLibraryLoadResult loadResult,
+            AppSettings settings,
+            PreparedRunState? persistedRunState)
+        {
+            owner.ReplaceRecentLibraryRoots(settings.RecentLibraryRoots);
+            owner.ClearLoadedRunState();
+            owner.ClearAddRepositoryMessages();
+            owner.ApplyLibraryLoadResult(
+                loadResult,
+                resetResults: true,
+                refreshNavigation: persistedRunState is null);
+            if (!owner.ApplyPersistedRunState(loadResult, persistedRunState))
+            {
+                owner.SetRunProgress(
+                    0,
+                    loadResult.Inventory.Repositories.Count,
+                    loadResult.Inventory.Repositories.Count == 0
+                        ? "No repositories found in the selected library root."
+                        : $"Ready to run {loadResult.Inventory.Repositories.Count} repositories.");
+            }
+        }
+
+        public void ReplaceRecentLibraryRoots(IEnumerable<string> roots) => owner.ReplaceRecentLibraryRoots(roots);
+
+        public void SetLibraryRootChangeError(string message) => owner.SetRunError(message);
+
+        public void EndLibraryRootChange() => owner.IsRunning = false;
     }
 
     private sealed class RepositoryManagementWorkflowHost(MainShellViewModel owner)
