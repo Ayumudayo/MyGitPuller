@@ -10,6 +10,7 @@ public sealed record GitPullerReportWriteResult(
 public static class GitPullerReportWriter
 {
     public const string LatestReportFileName = "git_update_report.md";
+    private static readonly object ReportWriteGate = new();
 
     private static readonly (RepositoryWorkflowPhase Phase, string Name)[] RepositoryWorkflowPhaseOrder =
     [
@@ -35,17 +36,107 @@ public static class GitPullerReportWriter
         var normalizedRoot = Path.GetFullPath(libraryRoot);
         Directory.CreateDirectory(normalizedRoot);
 
-        var reportText = BuildReport(runResult, options);
-        var reportPath = Path.Combine(normalizedRoot, $"git_update_report-{GetRunId(runId)}.md");
+        var resolvedRunId = GetRunId(runId);
+        var reportPath = Path.Combine(normalizedRoot, $"git_update_report-{resolvedRunId}.md");
         var latestReportPath = Path.Combine(normalizedRoot, LatestReportFileName);
+        var reportText = BuildReport(
+            runResult,
+            options,
+            reportId: Path.GetFileNameWithoutExtension(reportPath));
 
-        File.WriteAllText(reportPath, reportText, Encoding.UTF8);
-        File.WriteAllText(latestReportPath, reportText, Encoding.UTF8);
+        lock (ReportWriteGate)
+        {
+            File.WriteAllText(reportPath, reportText, Encoding.UTF8);
+            File.WriteAllText(latestReportPath, reportText, Encoding.UTF8);
+        }
 
         return new GitPullerReportWriteResult(reportPath, latestReportPath, reportText);
     }
 
-    public static string BuildReport(GitPullerRunResult runResult, GitPullerOptions options)
+    public static bool FinalizeReports(
+        GitPullerRunResult runResult,
+        GitPullerProgressMetrics progressMetrics)
+    {
+        ArgumentNullException.ThrowIfNull(runResult);
+        ArgumentNullException.ThrowIfNull(progressMetrics);
+
+        var runReportPath = runResult.RunReportPath;
+        var latestReportPath = runResult.LatestReportPath;
+        if (string.IsNullOrWhiteSpace(runReportPath)
+            || string.IsNullOrWhiteSpace(latestReportPath)
+            || !Path.GetFileName(runReportPath).StartsWith("git_update_report-", StringComparison.Ordinal)
+            || !string.Equals(
+                Path.GetFileName(latestReportPath),
+                LatestReportFileName,
+                StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(
+                Path.GetDirectoryName(Path.GetFullPath(runReportPath)),
+                Path.GetDirectoryName(Path.GetFullPath(latestReportPath)),
+                StringComparison.OrdinalIgnoreCase)
+            || !File.Exists(runReportPath))
+        {
+            return false;
+        }
+
+        var reportId = Path.GetFileNameWithoutExtension(runReportPath);
+        var progressSection = BuildProgressMetricsSection(progressMetrics);
+
+        lock (ReportWriteGate)
+        {
+            if (!File.Exists(runReportPath))
+            {
+                return false;
+            }
+
+            var previousRunReport = File.ReadAllText(runReportPath, Encoding.UTF8);
+            if (!ContainsReportId(previousRunReport, reportId)
+                || previousRunReport.Contains("## UI Progress Pipeline", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var finalizedReport = string.Concat(
+                previousRunReport.TrimEnd(),
+                Environment.NewLine,
+                Environment.NewLine,
+                progressSection);
+            var latestReport = File.Exists(latestReportPath)
+                ? File.ReadAllText(latestReportPath, Encoding.UTF8)
+                : null;
+            var updateLatest = latestReport is not null
+                && ContainsReportId(latestReport, reportId)
+                && string.Equals(
+                    latestReport,
+                    previousRunReport,
+                    StringComparison.Ordinal);
+
+            WriteReportAtomically(runReportPath, finalizedReport);
+            if (updateLatest)
+            {
+                // Re-check immediately before replacement so a newer run that published
+                // while this report was being finalized is preserved.
+                var currentLatestReport = File.Exists(latestReportPath)
+                    ? File.ReadAllText(latestReportPath, Encoding.UTF8)
+                    : null;
+                if (currentLatestReport is not null
+                    && ContainsReportId(currentLatestReport, reportId)
+                    && string.Equals(
+                        currentLatestReport,
+                        previousRunReport,
+                        StringComparison.Ordinal))
+                {
+                    WriteReportAtomically(latestReportPath, finalizedReport);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static string BuildReport(
+        GitPullerRunResult runResult,
+        GitPullerOptions options,
+        string? reportId = null)
     {
         ArgumentNullException.ThrowIfNull(runResult);
         ArgumentNullException.ThrowIfNull(options);
@@ -62,6 +153,11 @@ public static class GitPullerReportWriter
 
         var reportBuilder = new StringBuilder();
         reportBuilder.AppendLine("# Git Update Report");
+        if (!string.IsNullOrWhiteSpace(reportId))
+        {
+            reportBuilder.AppendLine($"<!-- report-id: {reportId} -->");
+        }
+
         reportBuilder.AppendLine($"Generated: {DateTime.Now}");
         reportBuilder.AppendLine();
         reportBuilder.AppendLine("## Run Summary");
@@ -161,6 +257,43 @@ public static class GitPullerReportWriter
         }
 
         return reportBuilder.ToString();
+    }
+
+    private static void WriteReportAtomically(string reportPath, string reportText)
+    {
+        var temporaryPath = $"{reportPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporaryPath, reportText, Encoding.UTF8);
+            File.Move(temporaryPath, reportPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+    }
+
+    private static string BuildProgressMetricsSection(GitPullerProgressMetrics metrics)
+    {
+        var sectionBuilder = new StringBuilder();
+        sectionBuilder.AppendLine("## UI Progress Pipeline");
+        sectionBuilder.AppendLine("These counters were captured after the UI dispatcher completion barrier.");
+        sectionBuilder.AppendLine($"- Report Calls: {metrics.ReportCalls}");
+        sectionBuilder.AppendLine($"- Accepted Events: {metrics.AcceptedEvents}");
+        sectionBuilder.AppendLine($"- Applied Batches: {metrics.AppliedBatches}");
+        sectionBuilder.AppendLine($"- Coalesced Events: {metrics.CoalescedEvents}");
+        sectionBuilder.AppendLine($"- Dropped Events: {metrics.DroppedEvents}");
+        sectionBuilder.AppendLine($"- Dispatcher Rejections: {metrics.DispatcherRejections}");
+        sectionBuilder.AppendLine($"- Dispatcher Drains: {metrics.Drains}");
+        return sectionBuilder.ToString();
+    }
+
+    private static bool ContainsReportId(string reportText, string reportId)
+    {
+        return reportText.Contains($"<!-- report-id: {reportId} -->", StringComparison.Ordinal);
     }
 
     private static string GetOperationStatus(RepoOperation operation)

@@ -34,6 +34,68 @@ public sealed class RunWorkflowDiagnosticsTests
     }
 
     [Fact]
+    public async Task RunSyncAsync_FinalizesReportOnlyAfterDispatcherCompletionBarrier()
+    {
+        var host = new FakeRunWorkflowHost();
+        var dispatcher = new QueuedDispatcher();
+        GitPullerProgressMetrics? finalizedMetrics = null;
+        var syncService = new FakeSyncService
+        {
+            RunAllAsyncHandler = (_, progress, _) =>
+            {
+                progress?.Report(GitPullerProgressEvent.RunStarted(0));
+                return Task.FromResult(new GitPullerRunResult());
+            },
+            FinalizeRunReportHandler = (_, metrics) =>
+            {
+                Assert.Equal(1, host.RunCompletedCallCount);
+                finalizedMetrics = metrics;
+            }
+        };
+        await using var workflow = new RunWorkflow(host, syncService, dispatcher, runStateStore: null);
+
+        var runTask = workflow.RunSyncAsync(
+            _ => Task.FromResult(CreateRequest()),
+            CancellationToken.None);
+        await dispatcher.ActionQueued.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(0, syncService.FinalizeRunReportCallCount);
+        Assert.Equal(0, host.RunCompletedCallCount);
+        dispatcher.DrainAll();
+        await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(1, syncService.FinalizeRunReportCallCount);
+        Assert.Equal(
+            new GitPullerProgressMetrics(1, 2, 1, 1, 0, 0, 1),
+            finalizedMetrics);
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_WhenReportFinalizationThrows_KeepsRunCompleted()
+    {
+        var host = new FakeRunWorkflowHost();
+        var store = new InMemoryRunStateStore();
+        var syncService = new FakeSyncService
+        {
+            FinalizeRunReportHandler = (_, _) =>
+                throw new IOException("report file is locked")
+        };
+        await using var workflow = new RunWorkflow(
+            host,
+            syncService,
+            ImmediateViewModelDispatcher.Instance,
+            store);
+
+        await workflow.RunSyncAsync(
+            _ => Task.FromResult(CreateRequest()),
+            CancellationToken.None);
+
+        Assert.Empty(host.FailureMessages);
+        Assert.Equal("report file is locked", workflow.LastReportFinalizationError);
+        Assert.Equal(PersistedRunStatus.Completed, store.SavedStates[^1].Status);
+    }
+
+    [Fact]
     public async Task RunSyncAsync_WhenDispatcherRejectsProgressEnqueue_FailsAndPersistsFinalState()
     {
         var host = new FakeRunWorkflowHost();
@@ -176,6 +238,8 @@ public sealed class RunWorkflowDiagnosticsTests
             Task<GitPullerRunResult>>? RunAllAsyncHandler { get; set; }
         public Func<GitPullerRunRequest, string, IProgress<GitPullerProgressEvent>?, CancellationToken, Task<RepoResult>>?
             RetryRepositoryAsyncHandler { get; set; }
+        public Action<GitPullerRunResult, GitPullerProgressMetrics>? FinalizeRunReportHandler { get; set; }
+        public int FinalizeRunReportCallCount { get; private set; }
 
         public string GetDefaultLibraryRoot() => "test-library";
 
@@ -193,6 +257,14 @@ public sealed class RunWorkflowDiagnosticsTests
         {
             return RunAllAsyncHandler?.Invoke(request, progress, cancellationToken)
                 ?? Task.FromResult(new GitPullerRunResult());
+        }
+
+        public void FinalizeRunReport(
+            GitPullerRunResult runResult,
+            GitPullerProgressMetrics progressMetrics)
+        {
+            FinalizeRunReportCallCount++;
+            FinalizeRunReportHandler?.Invoke(runResult, progressMetrics);
         }
 
         public Task<RepoResult> RetryRepositoryAsync(
@@ -225,6 +297,7 @@ public sealed class RunWorkflowDiagnosticsTests
         public List<bool> FailureWasCanceled { get; } = [];
         public int FinishRunCallCount { get; private set; }
         public int RetryCompletedCallCount { get; private set; }
+        public int RunCompletedCallCount { get; private set; }
 
         public string CurrentProgressMessage => "Ready";
 
@@ -252,7 +325,7 @@ public sealed class RunWorkflowDiagnosticsTests
         public void SetRunProgress(int completedRepositories, int totalRepositories, string message) { }
         public void ApplyRepositoryProgressResult(RepoResult result, RepositoryDescriptor? repository) { }
         public void ApplyRepositoryCompletionBatch(IReadOnlyList<GitPullerProgressEvent> completionEvents) { }
-        public void ApplyRunCompleted(GitPullerRunResult runResult) { }
+        public void ApplyRunCompleted(GitPullerRunResult runResult) => RunCompletedCallCount++;
         public void ApplyRetryCompleted(RepoResult retryResult) => RetryCompletedCallCount++;
         public void ApplyRetryIssuesCompleted(int requestedCount, IReadOnlyList<RepoResult> completedResults) { }
         public void ApplyRetryIssuesCanceled(int requestedCount, IReadOnlyList<RepoResult> completedResults) { }
@@ -298,6 +371,36 @@ public sealed class RunWorkflowDiagnosticsTests
         public Task EnqueueAsync(Action action)
         {
             return Task.FromException(new InvalidOperationException("The test dispatcher rejected an action."));
+        }
+    }
+
+    private sealed class QueuedDispatcher : IViewModelDispatcher
+    {
+        private readonly Queue<Action> pending = new();
+        private readonly TaskCompletionSource actionQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task ActionQueued => actionQueued.Task;
+
+        public bool TryEnqueue(Action action)
+        {
+            pending.Enqueue(action);
+            actionQueued.TrySetResult();
+            return true;
+        }
+
+        public Task EnqueueAsync(Action action)
+        {
+            return TryEnqueue(action)
+                ? Task.CompletedTask
+                : Task.FromException(new InvalidOperationException("The test dispatcher rejected an action."));
+        }
+
+        public void DrainAll()
+        {
+            while (pending.TryDequeue(out var action))
+            {
+                action();
+            }
         }
     }
 

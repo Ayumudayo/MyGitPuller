@@ -43,6 +43,15 @@ public sealed class GitPullerRunResult
     public bool HasFailures => !string.IsNullOrWhiteSpace(ErrorMessage) || FailCount > 0;
 }
 
+public sealed record GitPullerProgressMetrics(
+    long ReportCalls,
+    long AcceptedEvents,
+    long AppliedBatches,
+    long CoalescedEvents,
+    long DroppedEvents,
+    long DispatcherRejections,
+    long Drains);
+
 public enum GitPullerProgressEventKind
 {
     RunStarted,

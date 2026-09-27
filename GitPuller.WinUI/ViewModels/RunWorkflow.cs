@@ -37,6 +37,8 @@ internal sealed class RunWorkflow : IAsyncDisposable
 
     internal CoalescingProgressSnapshot? LastProgressMetrics { get; private set; }
 
+    internal string? LastReportFinalizationError { get; private set; }
+
     public void NotifyLibraryRootChanged() => Interlocked.Increment(ref rootGeneration);
 
     public async Task<PreparedRunState?> LoadPersistedRunStateAsync(
@@ -86,6 +88,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         }
 
         LastProgressMetrics = null;
+        LastReportFinalizationError = null;
         host.PrepareSync();
         RunStateVersion? runStateVersion = null;
         CoalescingProgress? progress = null;
@@ -105,6 +108,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
                 progress,
                 cancellationToken);
             await progress.CompleteAsync(runResult);
+            FinalizeRunReportBestEffort(runResult, progress.MetricsSnapshot);
             await WriteFinalRunStateAsync(
                 runStateVersion,
                 string.IsNullOrWhiteSpace(runResult.ErrorMessage)
@@ -312,6 +316,29 @@ internal sealed class RunWorkflow : IAsyncDisposable
         return new CoalescingProgress(
             dispatcher,
             progressEvents => ApplyProgressBatch(progressEvents, runStateVersion, applyRunCompletion));
+    }
+
+    private void FinalizeRunReportBestEffort(
+        GitPullerRunResult runResult,
+        CoalescingProgressSnapshot metrics)
+    {
+        try
+        {
+            syncService?.FinalizeRunReport(
+                runResult,
+                new GitPullerProgressMetrics(
+                    metrics.ReportCalls,
+                    metrics.AcceptedEvents,
+                    metrics.AppliedBatches,
+                    metrics.CoalescedEvents,
+                    metrics.DroppedEvents,
+                    metrics.DispatcherRejections,
+                    metrics.Drains));
+        }
+        catch (Exception ex)
+        {
+            LastReportFinalizationError = ex.Message;
+        }
     }
 
     private void ApplyProgressBatch(

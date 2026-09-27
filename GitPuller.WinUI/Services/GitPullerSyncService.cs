@@ -32,6 +32,12 @@ public interface IGitPullerSyncService
         IProgress<GitPullerProgressEvent>? progress,
         CancellationToken cancellationToken);
 
+    void FinalizeRunReport(
+        GitPullerRunResult runResult,
+        GitPullerProgressMetrics progressMetrics)
+    {
+    }
+
     Task<RepoResult> RetryRepositoryAsync(
         GitPullerRunRequest previousRunRequest,
         string repoPath,
@@ -76,6 +82,13 @@ public interface IGitPullerReportService
         GitPullerRunResult runResult,
         GitPullerOptions options,
         CancellationToken cancellationToken);
+
+    bool FinalizeReports(
+        GitPullerRunResult runResult,
+        GitPullerProgressMetrics progressMetrics)
+    {
+        return false;
+    }
 }
 
 public sealed class GitPullerReportService : IGitPullerReportService
@@ -88,6 +101,13 @@ public sealed class GitPullerReportService : IGitPullerReportService
     {
         cancellationToken.ThrowIfCancellationRequested();
         return GitPullerReportWriter.WriteReports(libraryRoot, runResult, options);
+    }
+
+    public bool FinalizeReports(
+        GitPullerRunResult runResult,
+        GitPullerProgressMetrics progressMetrics)
+    {
+        return GitPullerReportWriter.FinalizeReports(runResult, progressMetrics);
     }
 }
 
@@ -360,6 +380,15 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
 
         progress?.Report(GitPullerProgressEvent.RunCompleted(completedResult));
         return completedResult;
+    }
+
+    public void FinalizeRunReport(
+        GitPullerRunResult runResult,
+        GitPullerProgressMetrics progressMetrics)
+    {
+        ArgumentNullException.ThrowIfNull(runResult);
+        ArgumentNullException.ThrowIfNull(progressMetrics);
+        reportService.FinalizeReports(runResult, progressMetrics);
     }
 
     private static string? CombineWarningMessages(params string?[] warnings)

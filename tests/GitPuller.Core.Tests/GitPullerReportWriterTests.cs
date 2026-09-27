@@ -34,6 +34,56 @@ public sealed class GitPullerReportWriterTests : IDisposable
     }
 
     [Fact]
+    public void FinalizeReports_UpdatesExistingRunReportAndLatestWithoutCreatingAnotherTimestampedFile()
+    {
+        var runResult = CreateRunResult();
+        var written = GitPullerReportWriter.WriteReports(
+            tempRoot,
+            runResult,
+            new GitPullerOptions { VerboseReport = false },
+            runId: "progress-run");
+        var reportResult = WithReportPaths(runResult, written);
+        var metrics = new GitPullerProgressMetrics(12, 10, 3, 7, 1, 0, 3);
+
+        var finalized = GitPullerReportWriter.FinalizeReports(
+            reportResult,
+            metrics);
+
+        Assert.True(finalized);
+        Assert.Contains("## UI Progress Pipeline", File.ReadAllText(written.RunReportPath));
+        Assert.Contains("- Report Calls: 12", File.ReadAllText(written.RunReportPath));
+        Assert.Contains("- Coalesced Events: 7", File.ReadAllText(written.LatestReportPath));
+        Assert.Single(Directory.GetFiles(tempRoot, "git_update_report-*.md"));
+    }
+
+    [Fact]
+    public void FinalizeReports_DoesNotReplaceLatestWhenANewerRunHasPublished()
+    {
+        var firstRun = CreateRunResult();
+        var firstWritten = GitPullerReportWriter.WriteReports(
+            tempRoot,
+            firstRun,
+            new GitPullerOptions { VerboseReport = false },
+            runId: "first-run");
+        var firstReportResult = WithReportPaths(firstRun, firstWritten);
+
+        var newerRun = CreateRunResult();
+        var newerWritten = GitPullerReportWriter.WriteReports(
+            tempRoot,
+            newerRun,
+            new GitPullerOptions { VerboseReport = false },
+            runId: "newer-run");
+        var newerLatestContent = File.ReadAllText(newerWritten.LatestReportPath);
+
+        Assert.True(GitPullerReportWriter.FinalizeReports(
+            firstReportResult,
+            new GitPullerProgressMetrics(2, 2, 1, 1, 0, 0, 1)));
+
+        Assert.Equal(newerLatestContent, File.ReadAllText(newerWritten.LatestReportPath));
+        Assert.Contains("## UI Progress Pipeline", File.ReadAllText(firstWritten.RunReportPath));
+    }
+
+    [Fact]
     public void BuildReport_IncludesCommandPurposeAndDuration_WhenVerboseReportIsDisabled()
     {
         var report = GitPullerReportWriter.BuildReport(
@@ -236,6 +286,22 @@ public sealed class GitPullerReportWriterTests : IDisposable
             StartedAt = result.StartedAt,
             CompletedAt = result.CompletedAt,
             Elapsed = TimeSpan.FromSeconds(2)
+        };
+    }
+
+    private static GitPullerRunResult WithReportPaths(
+        GitPullerRunResult runResult,
+        GitPullerReportWriteResult written)
+    {
+        return new GitPullerRunResult
+        {
+            RepositoryResults = runResult.RepositoryResults,
+            StartedAt = runResult.StartedAt,
+            CompletedAt = runResult.CompletedAt,
+            Elapsed = runResult.Elapsed,
+            ErrorMessage = runResult.ErrorMessage,
+            RunReportPath = written.RunReportPath,
+            LatestReportPath = written.LatestReportPath
         };
     }
 }
