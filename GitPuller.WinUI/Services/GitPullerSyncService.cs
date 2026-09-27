@@ -56,7 +56,10 @@ public sealed record GitPullerLibraryLoadResult(
 {
     public GitPullerRunRequest CreateRunRequest()
     {
-        return new GitPullerRunRequest(Options, Inventory);
+        return new GitPullerRunRequest(Options, Inventory)
+        {
+            ScanMetrics = ScanMetrics
+        };
     }
 }
 
@@ -263,6 +266,11 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
             ? null
             : new RunCompletedDeferringProgress(progress);
         var runResult = await runner.RunAllAsync(request, progressProxy, cancellationToken).ConfigureAwait(false);
+        if (runResult.ScanMetrics is null && request.ScanMetrics is not null)
+        {
+            runResult = CopyWithScanMetrics(runResult, request.ScanMetrics);
+        }
+
         GitPullerReportWriteResult? reportResult = null;
         string? warningMessage = null;
         try
@@ -287,7 +295,8 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
             ErrorMessage = runResult.ErrorMessage,
             WarningMessage = CombineWarningMessages(runResult.WarningMessage, warningMessage),
             LatestReportPath = reportResult?.LatestReportPath ?? runResult.LatestReportPath,
-            RunReportPath = reportResult?.RunReportPath ?? runResult.RunReportPath
+            RunReportPath = reportResult?.RunReportPath ?? runResult.RunReportPath,
+            ScanMetrics = runResult.ScanMetrics
         };
 
         progress?.Report(GitPullerProgressEvent.RunCompleted(completedResult));
@@ -303,6 +312,25 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService
         return activeWarnings.Length == 0
             ? null
             : string.Join(" ", activeWarnings);
+    }
+
+    private static GitPullerRunResult CopyWithScanMetrics(
+        GitPullerRunResult runResult,
+        RepositoryScanMetrics scanMetrics)
+    {
+        return new GitPullerRunResult
+        {
+            RepositoryResults = runResult.RepositoryResults,
+            StartedAt = runResult.StartedAt,
+            CompletedAt = runResult.CompletedAt,
+            Elapsed = runResult.Elapsed,
+            WasCanceled = runResult.WasCanceled,
+            ErrorMessage = runResult.ErrorMessage,
+            WarningMessage = runResult.WarningMessage,
+            LatestReportPath = runResult.LatestReportPath,
+            RunReportPath = runResult.RunReportPath,
+            ScanMetrics = scanMetrics
+        };
     }
 
     public Task<RepoResult> RetryRepositoryAsync(

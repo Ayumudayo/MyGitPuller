@@ -628,7 +628,7 @@
                         VerticalAlignment="Center">
                         <Button
                             Click="SelectAllRetryableIssuesButton_Click"
-                            Content="Select retryable"
+                            Content="Select all retryable"
                             Style="{StaticResource GitPullerChromeButtonStyle}" />
                         <Button
                             Click="ClearSelectedRetryableIssuesButton_Click"
@@ -736,6 +736,7 @@
                                         x:Name="RetryIssueSelectorHost"
                                         Width="22"
                                         Height="22"
+                                        Margin="6,0,0,0"
                                         VerticalAlignment="Center"
                                         Visibility="Collapsed">
                                         <CheckBox

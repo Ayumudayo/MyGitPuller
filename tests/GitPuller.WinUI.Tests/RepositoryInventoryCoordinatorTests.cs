@@ -357,6 +357,29 @@ public sealed class RepositoryInventoryCoordinatorTests
     }
 
     [Fact]
+    public async Task RecreatedRoot_AdvancesGenerationAndRejectsDiscardedCandidate()
+    {
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot));
+        using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
+        var config = Config(TestRoot("recreated-generation"));
+
+        var discarded = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        coordinator.DiscardCandidate(discarded);
+
+        var current = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+
+        Assert.NotEqual(discarded.Stamp.RootGeneration, current.Stamp.RootGeneration);
+        Assert.False(coordinator.TryActivate(discarded));
+        Assert.True(coordinator.TryActivate(current));
+    }
+
+    [Fact]
     public async Task InFlightOldRootScan_CompletingAfterNewRootActivation_RemainsRetired()
     {
         var watcherFactory = new FakeWatcherFactory();
@@ -493,7 +516,176 @@ public sealed class RepositoryInventoryCoordinatorTests
         watcher.Raise(new RepositoryWatcherChange(RepositoryWatcherChangeKind.Error, Path: null));
         await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
         await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
-        Assert.Equal(5, scanner.CallCount);
+        Assert.Equal(4, scanner.CallCount);
+    }
+
+    [Theory]
+    [InlineData(nameof(RepositoryWatcherChangeKind.Created))]
+    [InlineData(nameof(RepositoryWatcherChangeKind.Deleted))]
+    [InlineData(nameof(RepositoryWatcherChangeKind.Renamed))]
+    public async Task Watcher_InvalidatesKnownRepositoryGitPointerChanges(string kindName)
+    {
+        var kind = Enum.Parse<RepositoryWatcherChangeKind>(kindName);
+        var watcherFactory = new FakeWatcherFactory();
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot));
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = TestRoot($"git-pointer-{kind}");
+        var config = Config(root);
+        var candidate = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        var repoPath = Assert.Single(candidate.Inventory.Repositories).Path;
+        var gitPath = Path.Combine(repoPath, ".git");
+        var watcher = watcherFactory.WatcherFor(root);
+        var change = kind == RepositoryWatcherChangeKind.Renamed
+            ? new RepositoryWatcherChange(kind, gitPath + ".replacement", gitPath, IsDirectory: false)
+            : new RepositoryWatcherChange(kind, gitPath, IsDirectory: false);
+
+        watcher.Raise(change);
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+
+        Assert.Equal(2, scanner.CallCount);
+    }
+
+    [Theory]
+    [InlineData("worktrees", nameof(RepositoryWatcherChangeKind.Created))]
+    [InlineData("worktrees", nameof(RepositoryWatcherChangeKind.Deleted))]
+    [InlineData("worktrees", nameof(RepositoryWatcherChangeKind.Renamed))]
+    [InlineData("modules", nameof(RepositoryWatcherChangeKind.Created))]
+    [InlineData("modules", nameof(RepositoryWatcherChangeKind.Deleted))]
+    [InlineData("modules", nameof(RepositoryWatcherChangeKind.Renamed))]
+    public async Task Watcher_InvalidatesKnownRepositoryAdministrativeTopologyChanges(
+        string administrativeDirectory,
+        string kindName)
+    {
+        var kind = Enum.Parse<RepositoryWatcherChangeKind>(kindName);
+        var watcherFactory = new FakeWatcherFactory();
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot));
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = TestRoot($"git-admin-{administrativeDirectory}-{kind}");
+        var config = Config(root);
+        var candidate = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        var repoPath = Assert.Single(candidate.Inventory.Repositories).Path;
+        var adminEntry = Path.Combine(repoPath, ".git", administrativeDirectory, "linked-entry");
+        var watcher = watcherFactory.WatcherFor(root);
+        var change = kind == RepositoryWatcherChangeKind.Renamed
+            ? new RepositoryWatcherChange(kind, adminEntry + ".replacement", adminEntry, IsDirectory: true)
+            : new RepositoryWatcherChange(kind, adminEntry, IsDirectory: true);
+
+        watcher.Raise(change);
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+
+        Assert.Equal(2, scanner.CallCount);
+    }
+
+    [Fact]
+    public async Task WatcherError_RearmsAfterTransientRecreationFailure()
+    {
+        var watcherFactory = new FakeWatcherFactory();
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot));
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = TestRoot("watcher-error-recovery");
+        var config = Config(root);
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+        var firstWatcher = watcherFactory.WatcherFor(root);
+
+        firstWatcher.Raise(new RepositoryWatcherChange(RepositoryWatcherChangeKind.Error, Path: null));
+        watcherFactory.FailedCreationsRemaining = 1;
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+        Assert.True(firstWatcher.IsDisposed);
+        Assert.Equal(2, scanner.CallCount);
+        Assert.Equal(2, watcherFactory.CreateAttempts);
+
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+        Assert.Equal(3, scanner.CallCount);
+        Assert.Equal(3, watcherFactory.CreateAttempts);
+
+        await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
+        Assert.Equal(3, scanner.CallCount);
+        Assert.Equal(3, watcherFactory.CreateAttempts);
+    }
+
+    [Fact]
+    public async Task InitialWatcherCreationFailure_RearmsWithFullRescan()
+    {
+        var repositoryAppearedAfterInitialScan = false;
+        var scanner = new FakeInventoryScanner((config, _) => repositoryAppearedAfterInitialScan
+            ? Result(config.LibraryRoot, "appeared-during-watcher-outage")
+            : EmptyResult(config.LibraryRoot));
+        var watcherFactory = new FakeWatcherFactory { FailedCreationsRemaining = 1 };
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = TestRoot("initial-watcher-recovery");
+        var config = Config(root);
+
+        var initial = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.Empty(initial.Inventory.Repositories);
+
+        repositoryAppearedAfterInitialScan = true;
+        var recovered = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+
+        Assert.Equal("appeared-during-watcher-outage", Assert.Single(recovered.Inventory.Repositories).Name);
+        Assert.Equal(2, scanner.CallCount);
+        Assert.Equal(2, watcherFactory.CreateAttempts);
+    }
+
+    [Fact]
+    public async Task FileSystemWatcherAdapter_TranslatesCreatedFileEvent_AndStopsAfterDispose()
+    {
+        var root = UniquePhysicalRoot("filesystem-watcher-adapter");
+        Directory.CreateDirectory(root);
+        var createdPath = Path.Combine(root, "created.txt");
+        var changeReceived = new TaskCompletionSource<RepositoryWatcherChange>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var watcher = FileSystemRepositoryInventoryWatcherFactory.Instance.TryCreate(
+            root,
+            change =>
+            {
+                if (change.Kind == RepositoryWatcherChangeKind.Created
+                    && string.Equals(change.Path, createdPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    changeReceived.TrySetResult(change);
+                }
+            });
+
+        Assert.NotNull(watcher);
+        try
+        {
+            watcher.Start();
+            File.WriteAllText(createdPath, "created");
+
+            var change = await changeReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(RepositoryWatcherChangeKind.Created, change.Kind);
+            Assert.Equal(createdPath, change.Path, ignoreCase: true);
+            Assert.False(change.IsDirectory);
+        }
+        finally
+        {
+            watcher.Dispose();
+            TryDelete(root);
+        }
+
+        Assert.Throws<ObjectDisposedException>(watcher.Start);
+    }
+
+    [Fact]
+    public void FileSystemWatcherFactory_ReturnsNull_WhenRootDoesNotExist()
+    {
+        var root = UniquePhysicalRoot("filesystem-watcher-missing");
+
+        var watcher = FileSystemRepositoryInventoryWatcherFactory.Instance.TryCreate(root, _ => { });
+
+        Assert.Null(watcher);
     }
 
     [Fact]
@@ -779,12 +971,21 @@ public sealed class RepositoryInventoryCoordinatorTests
             this.watcherAvailable = watcherAvailable;
         }
 
+        public int FailedCreationsRemaining { get; set; }
+        public int CreateAttempts { get; private set; }
+
         public IRepositoryInventoryWatcher? TryCreate(
             string libraryRoot,
             Action<RepositoryWatcherChange> onChanged)
         {
-            if (!watcherAvailable)
+            CreateAttempts++;
+            if (!watcherAvailable || FailedCreationsRemaining > 0)
             {
+                if (FailedCreationsRemaining > 0)
+                {
+                    FailedCreationsRemaining--;
+                }
+
                 return null;
             }
 

@@ -11,6 +11,15 @@ public sealed class MainShellViewModelTests
     private static readonly string RepositoryRoot = FindRepositoryRoot();
 
     [Fact]
+    public void CreateDefault_RequiresUiDispatcher()
+    {
+        var exception = Assert.Throws<ArgumentNullException>(
+            () => MainShellViewModel.CreateDefault(dispatcher: null!));
+
+        Assert.Equal("dispatcher", exception.ParamName);
+    }
+
+    [Fact]
     public void VisibleResults_SortsFailedWarningUpdatedClean_WhenCleanRowsShown()
     {
         var viewModel = CreateViewModel(
@@ -88,6 +97,84 @@ public sealed class MainShellViewModelTests
         Assert.Equal(2, viewModel.RetryableCount);
         Assert.Equal("Retryable 2", viewModel.RetryableFilterText);
         Assert.True(viewModel.IsRetryableFilterSelected);
+    }
+
+    [Fact]
+    public void RepositoryResultsState_IncrementalReplacementKeepsIndexCountersAndRetrySelectionConsistent()
+    {
+        var retryable = Result(
+            "Incremental",
+            RepositoryResultStatus.Failed,
+            Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error));
+        var state = new RepositoryResultsState([retryable]);
+        state.RepositoryResults.CollectionChanged += (_, args) => state.OnCollectionChanged(args);
+
+        Assert.Equal(1, state.FailedCount);
+        Assert.Equal(1, state.RetryableCount);
+        Assert.Equal(0, state.IndexOfResult(retryable.Path));
+        Assert.True(state.SetRetryIssueSelected(retryable.Path, selected: true));
+
+        var updated = Result("Incremental", RepositoryResultStatus.Updated);
+        state.RepositoryResults[0] = updated;
+
+        Assert.Same(updated, state.FindRepositoryResult(updated.Path));
+        Assert.Equal(0, state.FailedCount);
+        Assert.Equal(0, state.RetryableCount);
+        Assert.Equal(1, state.UpdatedCount);
+        Assert.Equal(0, state.SelectedRetryIssueCount);
+        Assert.False(state.IsRetryIssueSelected(updated.Path));
+    }
+
+    [Fact]
+    public void RepositoryNavigationState_FolderFilterAndRepositorySelectionUseCurrentTreeNodes()
+    {
+        var plugin = Result("CombatPlugin", RepositoryResultStatus.Clean, category: "Plugins/Combat");
+        var tool = Result("BuildTool", RepositoryResultStatus.Clean, category: "Tools");
+        var results = new RepositoryResultsState([plugin, tool]);
+        var navigation = new RepositoryNavigationState(TestRoot, [], results);
+        RepositoryResultViewModel? selectedResult = null;
+        navigation.StateChanged += (_, args) => selectedResult = args.RepositoryResultToSelect;
+
+        var pluginsFolder = navigation.RepositoryTreeNodes
+            .SelectMany(FlattenTree)
+            .Single(node => node.IsFolder && node.FullCategoryName == "Plugins");
+        navigation.SelectFolderNode(pluginsFolder);
+        Assert.True(navigation.MatchesSelectedFolder(plugin));
+        Assert.False(navigation.MatchesSelectedFolder(tool));
+
+        var pluginLeaf = navigation.RepositoryTreeNodes
+            .SelectMany(FlattenTree)
+            .Single(node => node.IsRepository && node.FullPath == plugin.Path);
+        navigation.SelectTreeNode(pluginLeaf);
+
+        Assert.Same(plugin, selectedResult);
+        Assert.Same(pluginLeaf, navigation.SelectedTreeNode);
+
+        static IEnumerable<RepositoryTreeNodeViewModel> FlattenTree(RepositoryTreeNodeViewModel node)
+        {
+            yield return node;
+            foreach (var child in node.Children)
+            {
+                foreach (var descendant in FlattenTree(child))
+                {
+                    yield return descendant;
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void RepositoryNavigationState_AllRepositoriesCountFallsBackToCurrentRunRequest()
+    {
+        var results = new RepositoryResultsState([]);
+        var navigation = new RepositoryNavigationState(TestRoot, [], results);
+        navigation.SetRunRequest(new GitPullerRunRequest(
+            new GitPullerOptions(),
+            new RepositoryInventory(TestRoot, [Descriptor("Plugins", "FromRequest")])));
+
+        navigation.RefreshAllRepositoriesNavigationItem();
+
+        Assert.Equal(1, navigation.AllRepositoriesNavigationItem.RepositoryCount);
     }
 
     [Fact]
@@ -2689,6 +2776,44 @@ public sealed class MainShellViewModelTests
     }
 
     [Fact]
+    public async Task RunSyncAsync_UsesOneRunStateStoreForRestoreAndCheckpoints()
+    {
+        var repository = Descriptor("Plugins", "SharedStateRepo");
+        var result = RepoResultFor(repository, failed: false, newCommits: 1, diagnostic: null);
+        var store = new FakeRunStateStore
+        {
+            LoadedState = new PersistedRunState
+            {
+                LibraryRoot = TestRoot,
+                Status = PersistedRunStatus.Completed,
+                StartedAt = DateTimeOffset.UtcNow.AddMinutes(-2),
+                CompletedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+                CompletedRepositories = 1,
+                TotalRepositories = 1,
+                Message = "Restored state"
+            }
+        };
+        var service = new FakeGitPullerSyncService(LoadResult(repository));
+        service.RunAllAsyncHandler = (_, _, _) => Task.FromResult(new GitPullerRunResult
+        {
+            StartedAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+            CompletedAt = DateTimeOffset.UtcNow,
+            RepositoryResults = [result]
+        });
+        var viewModel = new MainShellViewModel(TestRoot, service, runStateStore: store);
+
+        await viewModel.InitializeAsync();
+        Assert.Equal("Restored state", viewModel.CurrentProgressMessage);
+
+        await viewModel.RunSyncAsync();
+
+        Assert.Contains(store.SavedStates, state => state.Status == PersistedRunStatus.Running);
+        var finalState = Assert.Single(store.SavedStates, state => state.Status == PersistedRunStatus.Completed);
+        Assert.Equal(TestRoot, finalState.LibraryRoot);
+        Assert.Equal("SharedStateRepo", Assert.Single(finalState.RepositoryResults).Name);
+    }
+
+    [Fact]
     public async Task RunSyncAsync_KeepsRepositoryRowsAndShowsWarning_WhenRunCompletesWithWarning()
     {
         var libraryRoot = Path.Combine(TestRoot, "libraries", Guid.NewGuid().ToString("N"));
@@ -4064,14 +4189,12 @@ public sealed class MainShellViewModelTests
             });
         };
         var store = new FakeRunStateStore();
-        var writer = new RunStateCheckpointWriter(store);
         var dispatcher = new QueuedViewModelDispatcher();
         var viewModel = new MainShellViewModel(
             TestRoot,
             service,
             dispatcher,
-            runStateStore: store,
-            runStateCheckpointWriter: writer);
+            runStateStore: store);
         var changedProperties = new List<string>();
         var collectionActions = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
         viewModel.PropertyChanged += TrackChangedProperty(changedProperties);
@@ -4936,13 +5059,15 @@ public sealed class MainShellViewModelTests
         private int enqueueCallCount;
         public int EnqueueCallCount => Volatile.Read(ref enqueueCallCount);
 
-        public void Enqueue(Action action)
+        public bool TryEnqueue(Action action)
         {
             Interlocked.Increment(ref enqueueCallCount);
             lock (gate)
             {
                 actions.Enqueue(action);
             }
+
+            return true;
         }
 
         public Task EnqueueAsync(Action action)

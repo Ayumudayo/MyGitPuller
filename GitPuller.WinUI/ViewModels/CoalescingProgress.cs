@@ -3,15 +3,37 @@ using GitPuller;
 
 namespace GitPuller_WinUI.ViewModels;
 
+internal interface IViewModelDispatcherWithLifecycle : IViewModelDispatcher
+{
+    event Action? ShutdownStarting;
+}
+
+internal readonly record struct CoalescingProgressSnapshot(
+    long ReportCalls,
+    long AcceptedEvents,
+    long AppliedBatches,
+    long CoalescedEvents,
+    long DroppedEvents,
+    long DispatcherRejections,
+    long Drains);
+
 internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
 {
     private readonly object gate = new();
     private readonly ConcurrentQueue<QueueItem> queue = new();
     private readonly IViewModelDispatcher dispatcher;
+    private readonly IViewModelDispatcherWithLifecycle? lifecycleDispatcher;
     private readonly Action<IReadOnlyList<GitPullerProgressEvent>> applyBatch;
     private int drainScheduled;
-    private int drainCount;
+    private long reportCalls;
+    private long acceptedEvents;
+    private long appliedBatches;
+    private long coalescedEvents;
+    private long droppedEvents;
+    private long dispatcherRejections;
+    private long drainCount;
     private bool terminalQueued;
+    private Exception? dispatcherUnavailable;
 
     public CoalescingProgress(
         IViewModelDispatcher dispatcher,
@@ -19,18 +41,32 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
     {
         this.dispatcher = dispatcher;
         this.applyBatch = applyBatch;
+        lifecycleDispatcher = dispatcher as IViewModelDispatcherWithLifecycle;
+        if (lifecycleDispatcher is not null)
+        {
+            lifecycleDispatcher.ShutdownStarting += OnDispatcherShutdownStarting;
+        }
     }
 
-    internal int DrainCount => Volatile.Read(ref drainCount);
+    internal CoalescingProgressSnapshot MetricsSnapshot => new(
+        Interlocked.Read(ref reportCalls),
+        Interlocked.Read(ref acceptedEvents),
+        Interlocked.Read(ref appliedBatches),
+        Interlocked.Read(ref coalescedEvents),
+        Interlocked.Read(ref droppedEvents),
+        Interlocked.Read(ref dispatcherRejections),
+        Interlocked.Read(ref drainCount));
 
     public void Report(GitPullerProgressEvent value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        Interlocked.Increment(ref reportCalls);
 
         lock (gate)
         {
-            if (terminalQueued)
+            if (terminalQueued || dispatcherUnavailable is not null)
             {
+                Interlocked.Increment(ref droppedEvents);
                 return;
             }
 
@@ -40,6 +76,7 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
             }
 
             queue.Enqueue(new ProgressItem(value));
+            Interlocked.Increment(ref acceptedEvents);
         }
 
         ScheduleDrain();
@@ -52,14 +89,20 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
         TaskCompletionSource completion;
         lock (gate)
         {
+            if (dispatcherUnavailable is not null)
+            {
+                return Task.FromException(dispatcherUnavailable);
+            }
+
             if (!terminalQueued)
             {
                 terminalQueued = true;
                 queue.Enqueue(new ProgressItem(GitPullerProgressEvent.RunCompleted(runResult)));
+                Interlocked.Increment(ref acceptedEvents);
             }
 
             completion = NewCompletionSource();
-            queue.Enqueue(new BarrierItem(completion));
+            queue.Enqueue(new BarrierItem(completion, FailOnDispatcherUnavailable: true));
         }
 
         ScheduleDrain();
@@ -72,8 +115,13 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
         lock (gate)
         {
             terminalQueued = true;
+            if (dispatcherUnavailable is not null)
+            {
+                return Task.CompletedTask;
+            }
+
             completion = NewCompletionSource();
-            queue.Enqueue(new BarrierItem(completion));
+            queue.Enqueue(new BarrierItem(completion, FailOnDispatcherUnavailable: false));
         }
 
         ScheduleDrain();
@@ -82,10 +130,66 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
 
     private void ScheduleDrain()
     {
-        if (Interlocked.CompareExchange(ref drainScheduled, 1, 0) == 0)
+        if (Interlocked.CompareExchange(ref drainScheduled, 1, 0) != 0)
         {
-            dispatcher.Enqueue(Drain);
+            return;
         }
+
+        try
+        {
+            var accepted = dispatcher.TryEnqueue(Drain);
+            if (!accepted)
+            {
+                Interlocked.Increment(ref dispatcherRejections);
+                MarkDispatcherUnavailable(new InvalidOperationException("The UI dispatcher rejected a progress update."));
+            }
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref dispatcherRejections);
+            MarkDispatcherUnavailable(ex);
+        }
+    }
+
+    private void OnDispatcherShutdownStarting()
+    {
+        MarkDispatcherUnavailable(new InvalidOperationException("The UI dispatcher is shutting down."));
+    }
+
+    private void MarkDispatcherUnavailable(Exception reason)
+    {
+        lock (gate)
+        {
+            dispatcherUnavailable ??= reason;
+            terminalQueued = true;
+
+            while (queue.TryDequeue(out var item))
+            {
+                if (item is ProgressItem)
+                {
+                    Interlocked.Increment(ref droppedEvents);
+                    continue;
+                }
+
+                if (item is not BarrierItem barrier)
+                {
+                    continue;
+                }
+
+                if (barrier.FailOnDispatcherUnavailable)
+                {
+                    barrier.Completion.TrySetException(dispatcherUnavailable);
+                }
+                else
+                {
+                    barrier.Completion.TrySetResult();
+                }
+            }
+
+            Volatile.Write(ref drainScheduled, 0);
+        }
+
+        UnsubscribeFromShutdown();
     }
 
     private void Drain()
@@ -107,26 +211,45 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
                 ApplyPendingEvents(events);
                 currentBarrier.Completion.TrySetResult();
                 currentBarrier = null;
+                UnsubscribeFromShutdown();
             }
 
             ApplyPendingEvents(events);
         }
         catch (Exception ex)
         {
+            if (events.Count > 0)
+            {
+                Interlocked.Add(ref droppedEvents, events.Count);
+                events.Clear();
+            }
+
             currentBarrier?.Completion.TrySetException(ex);
             while (queue.TryDequeue(out var item))
             {
+                if (item is ProgressItem)
+                {
+                    Interlocked.Increment(ref droppedEvents);
+                    continue;
+                }
+
                 if (item is BarrierItem barrier)
                 {
                     barrier.Completion.TrySetException(ex);
                 }
             }
-
+            UnsubscribeFromShutdown();
         }
         finally
         {
-            Volatile.Write(ref drainScheduled, 0);
-            if (!queue.IsEmpty)
+            bool hasPendingItems;
+            lock (gate)
+            {
+                Volatile.Write(ref drainScheduled, 0);
+                hasPendingItems = !queue.IsEmpty;
+            }
+
+            if (hasPendingItems)
             {
                 ScheduleDrain();
             }
@@ -140,7 +263,24 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
             return;
         }
 
-        applyBatch(events);
+        var eventCount = events.Count;
+        try
+        {
+            applyBatch(events);
+        }
+        catch
+        {
+            Interlocked.Add(ref droppedEvents, eventCount);
+            events.Clear();
+            throw;
+        }
+
+        Interlocked.Increment(ref appliedBatches);
+        if (eventCount > 1)
+        {
+            Interlocked.Add(ref coalescedEvents, eventCount - 1);
+        }
+
         events.Clear();
     }
 
@@ -149,9 +289,17 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
         return new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
+    private void UnsubscribeFromShutdown()
+    {
+        if (lifecycleDispatcher is not null)
+        {
+            lifecycleDispatcher.ShutdownStarting -= OnDispatcherShutdownStarting;
+        }
+    }
+
     private abstract record QueueItem;
 
     private sealed record ProgressItem(GitPullerProgressEvent Event) : QueueItem;
 
-    private sealed record BarrierItem(TaskCompletionSource Completion) : QueueItem;
+    private sealed record BarrierItem(TaskCompletionSource Completion, bool FailOnDispatcherUnavailable) : QueueItem;
 }

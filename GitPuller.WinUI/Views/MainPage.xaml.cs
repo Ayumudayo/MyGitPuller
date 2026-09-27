@@ -873,24 +873,28 @@ public sealed partial class MainPage : Page
         return null;
     }
 
-    private sealed class DispatcherQueueViewModelDispatcher : IViewModelDispatcher
+    private sealed class DispatcherQueueViewModelDispatcher : IViewModelDispatcherWithLifecycle
     {
         private readonly DispatcherQueue dispatcherQueue;
 
         public DispatcherQueueViewModelDispatcher(DispatcherQueue dispatcherQueue)
         {
             this.dispatcherQueue = dispatcherQueue;
+            dispatcherQueue.ShutdownStarting += OnShutdownStarting;
         }
 
-        public void Enqueue(Action action)
+        public event Action? ShutdownStarting;
+
+        public bool TryEnqueue(Action action)
         {
+            ArgumentNullException.ThrowIfNull(action);
             if (dispatcherQueue.HasThreadAccess)
             {
                 action();
-                return;
+                return true;
             }
 
-            dispatcherQueue.TryEnqueue(() => action());
+            return dispatcherQueue.TryEnqueue(() => action());
         }
 
         public Task EnqueueAsync(Action action)
@@ -914,6 +918,11 @@ public sealed partial class MainPage : Page
             }
 
             return completion.Task;
+        }
+
+        private void OnShutdownStarting(DispatcherQueue sender, DispatcherQueueShutdownStartingEventArgs args)
+        {
+            ShutdownStarting?.Invoke();
         }
     }
 }
