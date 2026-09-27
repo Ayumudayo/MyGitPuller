@@ -72,10 +72,10 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
 
     private readonly object gate = new();
     private readonly IRepositoryInventoryScanner scanner;
-    private readonly IRepositoryInventoryWatcherFactory watcherFactory;
     private readonly TimeProvider timeProvider;
     private readonly TimeSpan sessionMaximumAge;
     private readonly RepositoryInventoryStateStore stateStore = new();
+    private readonly RepositoryInventoryWatcherLifecycle watcherLifecycle;
     private bool disposed;
 
     public RepositoryInventoryCoordinator(
@@ -97,7 +97,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         TimeSpan sessionMaximumAge)
     {
         this.scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
-        this.watcherFactory = watcherFactory ?? throw new ArgumentNullException(nameof(watcherFactory));
+        ArgumentNullException.ThrowIfNull(watcherFactory);
         this.timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         if (sessionMaximumAge <= TimeSpan.Zero)
         {
@@ -105,6 +105,13 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         }
 
         this.sessionMaximumAge = sessionMaximumAge;
+        watcherLifecycle = new RepositoryInventoryWatcherLifecycle(
+            gate,
+            watcherFactory,
+            stateStore,
+            timeProvider,
+            () => disposed,
+            MarkDirtyState);
     }
 
     public RepositoryInventoryStamp? ActiveStamp
@@ -140,7 +147,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             {
                 ThrowIfDisposed();
                 state = GetOrCreateState(normalizedConfig);
-                EnsureWatcherAvailable(state);
+                watcherLifecycle.EnsureAvailable(state);
                 stateLifetimeToken = state.LifetimeCancellation.Token;
                 ApplyScanPolicy(state, normalizedConfig);
                 state.GetMutationTracker(timeProvider).RemoveExpiredLeases();
@@ -410,68 +417,6 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         return state;
     }
 
-    private void EnsureWatcherAvailable(RepositoryInventoryRootState state)
-    {
-        if (state.WatcherAvailable && state.Watcher is not null)
-        {
-            return;
-        }
-
-        state.Watcher?.Dispose();
-        state.Watcher = null;
-        state.WatcherAvailable = false;
-        var watcherGeneration = ++state.WatcherGeneration;
-        IRepositoryInventoryWatcher? watcher = null;
-
-        try
-        {
-            watcher = watcherFactory.TryCreate(
-                state.LibraryRoot,
-                change => HandleWatcherChange(state.LibraryRoot, state.RootGeneration, watcherGeneration, change));
-            if (watcher is null)
-            {
-                state.LastInvalidationReason = RepositoryInventoryInvalidationReason.WatcherUnavailable;
-                state.WatcherRecoveryRescanRequired = true;
-                return;
-            }
-
-            // Publish before Start so synchronous startup errors are associated with
-            // this generation and cannot be overwritten by the successful return path.
-            state.Watcher = watcher;
-            watcher.Start();
-            if (stateStore.IsCurrent(state)
-                && state.WatcherGeneration == watcherGeneration
-                && ReferenceEquals(state.Watcher, watcher))
-            {
-                state.WatcherAvailable = true;
-                if (state.WatcherRecoveryRescanRequired)
-                {
-                    state.WatcherRecoveryRescanRequired = false;
-                    MarkDirtyState(
-                        state,
-                        RepositoryInventoryDirtyKind.Topology,
-                        RepositoryInventoryInvalidationReason.WatcherOverflow);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is IOException
-            or UnauthorizedAccessException
-            or InvalidOperationException
-            or ArgumentException)
-        {
-            watcher?.Dispose();
-            if (state.WatcherGeneration == watcherGeneration)
-            {
-                state.Watcher = null;
-                state.WatcherGeneration++;
-                state.WatcherAvailable = false;
-            }
-
-            state.LastInvalidationReason = RepositoryInventoryInvalidationReason.WatcherUnavailable;
-            state.WatcherRecoveryRescanRequired = true;
-        }
-    }
-
     private void ApplyScanPolicy(RepositoryInventoryRootState state, LibraryConfig config)
     {
         var evaluation = RepositoryInventoryInvalidationPolicy.EvaluateScanPolicy(
@@ -541,57 +486,6 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         RepositoryScanMetrics metrics)
     {
         return new RepositoryInventoryCandidate(inventory, metrics, CreateStamp(state));
-    }
-
-    private void HandleWatcherChange(
-        string libraryRoot,
-        long rootGeneration,
-        long watcherGeneration,
-        RepositoryWatcherChange change)
-    {
-        lock (gate)
-        {
-            if (disposed
-                || !stateStore.TryGet(libraryRoot, out var state)
-                || state.RootGeneration != rootGeneration
-                || state.WatcherGeneration != watcherGeneration)
-            {
-                return;
-            }
-
-            var mutationTracker = state.GetMutationTracker(timeProvider);
-            mutationTracker.RemoveExpiredLeases();
-            if (change.Kind == RepositoryWatcherChangeKind.Error)
-            {
-                state.WatcherAvailable = false;
-                state.WatcherRecoveryRescanRequired = true;
-                // Invalidate callbacks immediately, then let the next coordinator
-                // request dispose/recreate the watcher outside the event callback.
-                state.WatcherGeneration++;
-                var errorDecision = RepositoryInventoryInvalidationPolicy.ClassifyWatcherChange(
-                    state.LibraryRoot,
-                    state.Snapshot,
-                    change);
-                MarkDirtyState(state, errorDecision.DirtyKind, errorDecision.Reason!.Value);
-                return;
-            }
-
-            if (mutationTracker.IsCorrelatedMutationEvent(change))
-            {
-                return;
-            }
-
-            var decision = RepositoryInventoryInvalidationPolicy.ClassifyWatcherChange(
-                state.LibraryRoot,
-                state.Snapshot,
-                change);
-            if (!decision.ShouldInvalidate)
-            {
-                return;
-            }
-
-            MarkDirtyState(state, decision.DirtyKind, decision.Reason!.Value);
-        }
     }
 
     private void MarkDirtyUnderLock(
