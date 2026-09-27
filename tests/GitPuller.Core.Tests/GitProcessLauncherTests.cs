@@ -142,7 +142,7 @@ public sealed class GitProcessLauncherTests : IDisposable
         var backoffs = new List<int>();
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty),
+            (_, _, _, _) => new RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty),
             (delay, _) => backoffs.Add(delay),
             lockRecoveryService: lockRecovery);
 
@@ -219,7 +219,7 @@ public sealed class GitProcessLauncherTests : IDisposable
         var backoffs = new List<int>();
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty),
+            (_, _, _, _) => new RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty),
             (delay, _) => backoffs.Add(delay),
             lockRecoveryService: lockRecovery);
 

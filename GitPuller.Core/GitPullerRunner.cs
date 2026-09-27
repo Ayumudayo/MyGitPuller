@@ -36,10 +36,11 @@ public sealed class GitPullerRunner
         GitLockRecoveryService? lockRecoveryService = null)
     {
         ArgumentNullException.ThrowIfNull(commandExecutor);
-        this.remoteRefsSnapshotReader = remoteRefsSnapshotReader ?? ReadRemoteRefsSnapshot;
         this.lockRecoveryService = lockRecoveryService ?? new GitLockRecoveryService();
         var batchExecutor = repositoryBatchExecutor ?? RunRepository;
         gitCommandGateway = new GitCommandGateway(commandExecutor, this.lockRecoveryService);
+        var snapshotWorkflow = new RemoteRefsSnapshotWorkflow(gitCommandGateway);
+        this.remoteRefsSnapshotReader = remoteRefsSnapshotReader ?? snapshotWorkflow.Read;
         gitFetchRetryWorkflow = new GitFetchRetryWorkflow(
             gitCommandGateway,
             this.lockRecoveryService,
@@ -69,11 +70,6 @@ public sealed class GitPullerRunner
         RepositoryDescriptor repository,
         GitPullerOptions options,
         CancellationToken cancellationToken);
-
-    internal sealed record RemoteRefsSnapshot(
-        bool Succeeded,
-        Dictionary<string, string> Refs,
-        string Output);
 
     public Task<GitPullerRunResult> RunAllAsync(GitPullerRunRequest request, IProgress<GitPullerProgressEvent>? progress, CancellationToken cancellationToken)
     {
@@ -409,34 +405,6 @@ public sealed class GitPullerRunner
             result,
             cancellationToken,
             result.WorkflowPhaseMetrics);
-    }
-
-    private RemoteRefsSnapshot ReadRemoteRefsSnapshot(
-        string repoPath,
-        GitPullerOptions options,
-        RepoResult? result,
-        CancellationToken cancellationToken)
-    {
-        var refs = new Dictionary<string, string>(StringComparer.Ordinal);
-        var (rc, output) = gitCommandGateway.RunGit(repoPath, "for-each-ref --format=\"%(refname) %(objectname)\" refs/remotes", GitCommandCategory.RefSnapshot, options, result, cancellationToken);
-        if (rc != 0)
-        {
-            return new RemoteRefsSnapshot(Succeeded: false, refs, output);
-        }
-
-        using var reader = new StringReader(output);
-        string? line;
-        while ((line = reader.ReadLine()) != null)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var parts = line.Split(' ');
-            if (parts.Length >= 2)
-            {
-                refs[parts[0]] = parts[1];
-            }
-        }
-
-        return new RemoteRefsSnapshot(Succeeded: true, refs, output);
     }
 
 }

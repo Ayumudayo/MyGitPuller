@@ -117,13 +117,13 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
             snapshotCallCount++;
             if (snapshotCallCount == 1)
             {
-                return new GitPullerRunner.RemoteRefsSnapshot(
+                return new RemoteRefsSnapshot(
                     Succeeded: false,
                     new Dictionary<string, string>(StringComparer.Ordinal),
                     "Injected for-each-ref failure.");
             }
 
-            return new GitPullerRunner.RemoteRefsSnapshot(
+            return new RemoteRefsSnapshot(
                 Succeeded: true,
                 new Dictionary<string, string>(StringComparer.Ordinal)
                 {
@@ -169,7 +169,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
             snapshotCallCount++;
             if (snapshotCallCount == 1)
             {
-                return new GitPullerRunner.RemoteRefsSnapshot(
+                return new RemoteRefsSnapshot(
                     Succeeded: true,
                     new Dictionary<string, string>(StringComparer.Ordinal)
                     {
@@ -178,7 +178,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
                     string.Empty);
             }
 
-            return new GitPullerRunner.RemoteRefsSnapshot(
+            return new RemoteRefsSnapshot(
                 Succeeded: false,
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 "Injected post-fetch for-each-ref failure.");
@@ -219,7 +219,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
             snapshotCallCount++;
             if (snapshotCallCount == 1)
             {
-                return new GitPullerRunner.RemoteRefsSnapshot(
+                return new RemoteRefsSnapshot(
                     Succeeded: true,
                     new Dictionary<string, string>(StringComparer.Ordinal)
                     {
@@ -228,7 +228,7 @@ public sealed class GitPullerContractsAndRunnerTests : IDisposable
                     string.Empty);
             }
 
-            return new GitPullerRunner.RemoteRefsSnapshot(
+            return new RemoteRefsSnapshot(
                 Succeeded: false,
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 "Injected post-fetch for-each-ref failure.");

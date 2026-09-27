@@ -281,7 +281,7 @@ public sealed class GitPullerForceSyncCommandFloorTests : IDisposable
             new RepositoryInventory(Path.GetDirectoryName(repositoryPath)!, [repository]));
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(
+            (_, _, _, _) => new RemoteRefsSnapshot(
                 Succeeded: true,
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 string.Empty));

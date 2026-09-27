@@ -257,7 +257,7 @@ public sealed class GitPullerTask4CommandTests : IDisposable
     {
         return new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(
+            (_, _, _, _) => new RemoteRefsSnapshot(
                 Succeeded: true,
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 string.Empty));

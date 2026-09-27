@@ -391,7 +391,7 @@ public sealed class GitPullerCommitDeltaCommandTests : IDisposable
         var snapshotCall = 0;
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(
+            (_, _, _, _) => new RemoteRefsSnapshot(
                 Succeeded: true,
                 new Dictionary<string, string>(
                     Interlocked.Increment(ref snapshotCall) == 1 ? before : after,

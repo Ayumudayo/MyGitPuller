@@ -388,7 +388,7 @@ public sealed class GitPullerLocalBranchCommandTests : IDisposable
             new RepositoryInventory(Path.GetDirectoryName(repositoryPath)!, [repository]));
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(
+            (_, _, _, _) => new RemoteRefsSnapshot(
                 Succeeded: true,
                 new Dictionary<string, string>(remoteRefs, StringComparer.Ordinal),
                 string.Empty));

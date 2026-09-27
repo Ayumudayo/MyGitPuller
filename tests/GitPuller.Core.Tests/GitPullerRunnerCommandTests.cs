@@ -213,7 +213,7 @@ public sealed class GitPullerRunnerCommandTests : IDisposable
             (_, _, _, _) =>
             {
                 snapshotCount++;
-                return new GitPullerRunner.RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty);
+                return new RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty);
             });
 
         var result = await runner.RunRepositoryAsync(request, repositoryPath, progress: null, CancellationToken.None);
@@ -267,7 +267,7 @@ public sealed class GitPullerRunnerCommandTests : IDisposable
         });
         var runner = new GitPullerRunner(
             executor,
-            (_, _, _, _) => new GitPullerRunner.RemoteRefsSnapshot(
+            (_, _, _, _) => new RemoteRefsSnapshot(
                 true,
                 new Dictionary<string, string>(),
                 string.Empty));

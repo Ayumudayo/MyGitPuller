@@ -304,13 +304,13 @@ public sealed class GitPullerFetchRetryTests : IDisposable
             lockRecoveryService: lockRecoveryService);
     }
 
-    private static GitPullerRunner.RemoteRefsSnapshot CreateSnapshot(
+    private static RemoteRefsSnapshot CreateSnapshot(
         string _,
         GitPullerOptions __,
         RepoResult? ___,
         CancellationToken ____)
     {
-        return new GitPullerRunner.RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty);
+        return new RemoteRefsSnapshot(true, new Dictionary<string, string>(), string.Empty);
     }
 
     private static GitCommandExecutionResult DefaultResult(GitCommandRequest request)
