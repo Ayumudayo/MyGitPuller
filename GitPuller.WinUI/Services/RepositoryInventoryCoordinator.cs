@@ -69,7 +69,6 @@ internal sealed class CoreRepositoryInventoryScanner : IRepositoryInventoryScann
 public sealed class RepositoryInventoryCoordinator : IDisposable
 {
     private static readonly TimeSpan DefaultSessionMaximumAge = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan MutationEventGracePeriod = TimeSpan.FromSeconds(5);
 
     private readonly object gate = new();
     private readonly IRepositoryInventoryScanner scanner;
@@ -144,7 +143,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 EnsureWatcherAvailable(state);
                 stateLifetimeToken = state.LifetimeCancellation.Token;
                 ApplyScanPolicy(state, normalizedConfig);
-                RemoveExpiredMutationLeases(state);
+                state.GetMutationTracker(timeProvider).RemoveExpiredLeases();
 
                 if (state.ScanTask is not null)
                 {
@@ -271,16 +270,14 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             var stamp = state is null
                 ? new RepositoryInventoryStamp(root, RootGeneration: 0, SnapshotGeneration: 0)
                 : CreateStamp(state);
-            var mutation = new RepositoryInventoryMutation(
-                Guid.NewGuid(),
-                root,
-                (expectedPaths ?? [])
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .Select(NormalizePath)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray(),
-                stamp);
-            state?.ActiveMutations.Add(mutation.Id, mutation);
+            var tracker = state?.GetMutationTracker(timeProvider)
+                ?? new RepositoryInventoryMutationTracker(root, timeProvider);
+            var mutation = tracker.Begin(stamp, expectedPaths);
+            if (state is not null)
+            {
+                tracker.Track(mutation);
+            }
+
             return mutation;
         }
     }
@@ -298,7 +295,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             candidate = null;
             if (disposed
                 || !stateStore.TryGet(NormalizePath(mutation.LibraryRoot), out var state)
-                || !state.ActiveMutations.Remove(mutation.Id)
+                || !state.GetMutationTracker(timeProvider).TryConsumeActive(mutation.Id)
                 || state.RootGeneration != mutation.Stamp.RootGeneration
                 || state.DirtyGeneration != mutation.Stamp.SnapshotGeneration
                 || state.Snapshot is null
@@ -319,7 +316,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 RepositoriesFound = repositories.Length,
                 InventorySource = "winui-management-delta"
             };
-            AddCompletedMutationLease(state, mutation);
+            state.GetMutationTracker(timeProvider).AddCompletedLease(mutation);
             candidate = CreateCandidate(state, state.Snapshot, state.Metrics);
             return true;
         }
@@ -332,13 +329,13 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         {
             if (disposed
                 || !stateStore.TryGet(NormalizePath(mutation.LibraryRoot), out var state)
-                || !state.ActiveMutations.Remove(mutation.Id)
+                || !state.GetMutationTracker(timeProvider).TryConsumeActive(mutation.Id)
                 || state.RootGeneration != mutation.Stamp.RootGeneration)
             {
                 return null;
             }
 
-            AddCompletedMutationLease(state, mutation);
+            state.GetMutationTracker(timeProvider).AddCompletedLease(mutation);
             return state.Snapshot is null
                 ? null
                 : CreateCandidate(state, state.Snapshot, state.Metrics!);
@@ -355,7 +352,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 return;
             }
 
-            state.ActiveMutations.Remove(mutation.Id);
+            state.GetMutationTracker(timeProvider).Abort(mutation.Id);
             if (markDirty)
             {
                 MarkDirtyState(state, RepositoryInventoryDirtyKind.Topology, RepositoryInventoryInvalidationReason.MutationDeltaFailed);
@@ -557,7 +554,8 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 return;
             }
 
-            RemoveExpiredMutationLeases(state);
+            var mutationTracker = state.GetMutationTracker(timeProvider);
+            mutationTracker.RemoveExpiredLeases();
             if (change.Kind == RepositoryWatcherChangeKind.Error)
             {
                 state.WatcherAvailable = false;
@@ -572,7 +570,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 return;
             }
 
-            if (IsCorrelatedMutationEvent(state, change))
+            if (mutationTracker.IsCorrelatedMutationEvent(change))
             {
                 return;
             }
@@ -667,61 +665,6 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             || IsBelow(path, worktreesPath)
             || PathsEqual(path, modulesPath)
             || IsBelow(path, modulesPath);
-    }
-
-    private bool IsCorrelatedMutationEvent(RepositoryInventoryRootState state, RepositoryWatcherChange change)
-    {
-        foreach (var mutation in state.ActiveMutations.Values.Concat(state.CompletedMutationLeases.Select(lease => lease.Mutation)))
-        {
-            if (IsMutationMatch(state.LibraryRoot, mutation, change.Path)
-                || IsMutationMatch(state.LibraryRoot, mutation, change.OldPath))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsMutationMatch(
-        string libraryRoot,
-        RepositoryInventoryMutation mutation,
-        string? eventPath)
-    {
-        if (string.IsNullOrWhiteSpace(eventPath))
-        {
-            return false;
-        }
-
-        var normalizedEventPath = NormalizePath(eventPath);
-        var configPath = LibraryConfigStore.GetDefaultConfigPath(libraryRoot);
-        var configDirectory = Path.GetDirectoryName(configPath)!;
-        if (PathsEqual(normalizedEventPath, configPath)
-            || PathsEqual(normalizedEventPath, configDirectory)
-            || PathsEqual(Path.GetDirectoryName(normalizedEventPath), configDirectory))
-        {
-            return true;
-        }
-
-        return mutation.ExpectedPaths.Any(expectedPath =>
-            PathsEqual(normalizedEventPath, expectedPath)
-            || IsBelow(normalizedEventPath, expectedPath)
-            || (!PathsEqual(normalizedEventPath, libraryRoot)
-                && IsBelow(expectedPath, normalizedEventPath)
-                && IsBelow(normalizedEventPath, libraryRoot)));
-    }
-
-    private void AddCompletedMutationLease(RepositoryInventoryRootState state, RepositoryInventoryMutation mutation)
-    {
-        state.CompletedMutationLeases.Add(new RepositoryInventoryCompletedMutationLease(
-            mutation,
-            timeProvider.GetUtcNow() + MutationEventGracePeriod));
-    }
-
-    private void RemoveExpiredMutationLeases(RepositoryInventoryRootState state)
-    {
-        var now = timeProvider.GetUtcNow();
-        state.CompletedMutationLeases.RemoveAll(lease => lease.ExpiresAt <= now);
     }
 
     private void MarkDirtyUnderLock(

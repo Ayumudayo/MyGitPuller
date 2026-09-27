@@ -4,6 +4,8 @@ namespace GitPuller_WinUI.Services;
 
 internal sealed class RepositoryInventoryRootState : IDisposable
 {
+    private RepositoryInventoryMutationTracker? mutationTracker;
+
     public RepositoryInventoryRootState(string libraryRoot, long rootGeneration, string scanPolicyFingerprint)
     {
         LibraryRoot = libraryRoot;
@@ -27,8 +29,14 @@ internal sealed class RepositoryInventoryRootState : IDisposable
     public long WatcherGeneration { get; set; }
     public CancellationTokenSource LifetimeCancellation { get; } = new();
     public Task<RepositoryInventoryScanPublishResult>? ScanTask { get; set; }
-    public Dictionary<Guid, RepositoryInventoryMutation> ActiveMutations { get; } = [];
-    public List<RepositoryInventoryCompletedMutationLease> CompletedMutationLeases { get; } = [];
+
+    // Coordinator callers access this while holding the coordinator gate, which
+    // also serializes lazy initialization and all tracker mutations.
+    public RepositoryInventoryMutationTracker GetMutationTracker(TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        return mutationTracker ??= new RepositoryInventoryMutationTracker(LibraryRoot, timeProvider);
+    }
 
     public void Dispose()
     {
@@ -48,10 +56,6 @@ internal sealed class RepositoryInventoryRootState : IDisposable
         }
     }
 }
-
-internal sealed record RepositoryInventoryCompletedMutationLease(
-    RepositoryInventoryMutation Mutation,
-    DateTimeOffset ExpiresAt);
 
 internal enum RepositoryInventoryScanPublishResultKind
 {
