@@ -73,7 +73,11 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine($"- Wall-clock Elapsed: {runResult.Elapsed.TotalSeconds:F2}s");
         reportBuilder.AppendLine();
 
-        AppendRepositoryInventoryMetrics(reportBuilder, runResult.ScanMetrics);
+        AppendRepositoryInventoryResolutionMetrics(reportBuilder, runResult.InventoryResolutionMetrics);
+        var scanMetrics = runResult.InventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
+            ? null
+            : runResult.ScanMetrics;
+        AppendRepositoryInventoryMetrics(reportBuilder, scanMetrics);
         AppendRepositoryWorkflowPhaseMetrics(reportBuilder, orderedResults);
 
         if (options.VerboseReport)
@@ -227,6 +231,23 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine($"- Repositories Found: {metrics.RepositoriesFound}");
         reportBuilder.AppendLine($"- Configuration Files Read: {metrics.ConfigurationFilesRead} ({metrics.ConfigurationBytesRead} bytes)");
         reportBuilder.AppendLine($"- Git Fallback Attempts: {metrics.GitFallbackAttempts} (timeouts={metrics.GitFallbackTimeouts})");
+        reportBuilder.AppendLine();
+    }
+
+    private static void AppendRepositoryInventoryResolutionMetrics(
+        StringBuilder reportBuilder,
+        RepositoryInventoryResolutionMetrics? metrics)
+    {
+        if (metrics is null)
+        {
+            return;
+        }
+
+        reportBuilder.AppendLine("## Repository Inventory Resolution");
+        reportBuilder.AppendLine($"- Outcome: {metrics.OutcomeLabel}");
+        reportBuilder.AppendLine($"- Cache Hits: {metrics.CacheHitCount}");
+        reportBuilder.AppendLine($"- Cache Misses: {metrics.CacheMissCount}");
+        reportBuilder.AppendLine($"- Joined In-Flight Scans: {metrics.JoinedInFlightScanCount}");
         reportBuilder.AppendLine();
     }
 

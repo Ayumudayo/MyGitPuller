@@ -291,6 +291,45 @@ public sealed class RepositoryInventoryCoordinatorTests
         Assert.Equal(1, scanner.CallCount);
         Assert.Equal("winui-full-scan", first.Metrics.InventorySource);
         Assert.Equal("winui-memory-cache", second.Metrics.InventorySource);
+        Assert.NotSame(first.Metrics, second.Metrics);
+        Assert.Equal("winui-full-scan", coordinator.TryGetSnapshot(config.LibraryRoot)?.Metrics.InventorySource);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.ScanStarted, first.InventoryResolutionMetrics?.Outcome);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.CacheHit, second.InventoryResolutionMetrics?.Outcome);
+    }
+
+    [Fact]
+    public async Task ConcurrentCallers_ClassifyTheStarterAndJoinerSeparately()
+    {
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanner = new FakeInventoryScanner((config, _) =>
+        {
+            scanStarted.TrySetResult();
+            releaseScan.Task.GetAwaiter().GetResult();
+            return Result(config.LibraryRoot);
+        });
+        using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
+        var config = Config(TestRoot("resolution-join"));
+
+        var starterTask = coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        await scanStarted.Task;
+        var joinerTask = coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        releaseScan.TrySetResult();
+
+        var starter = await starterTask;
+        var joiner = await joinerTask;
+
+        Assert.Equal(1, scanner.CallCount);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.ScanStarted, starter.InventoryResolutionMetrics?.Outcome);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.JoinedInFlightScan, joiner.InventoryResolutionMetrics?.Outcome);
+        Assert.Equal(1, joiner.InventoryResolutionMetrics?.CacheMissCount);
+        Assert.Equal(1, joiner.InventoryResolutionMetrics?.JoinedInFlightScanCount);
     }
 
     [Fact]
@@ -358,6 +397,54 @@ public sealed class RepositoryInventoryCoordinatorTests
 
         Assert.Equal(2, scanner.CallCount);
         Assert.Equal("repo-2", Assert.Single(candidate.Inventory.Repositories).Name);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.ScanStarted, candidate.InventoryResolutionMetrics?.Outcome);
+    }
+
+    [Fact]
+    public async Task DirtyRaceRetry_ReportsTheFinalCandidateProducingAttempt()
+    {
+        var watcherFactory = new FakeWatcherFactory();
+        var firstScanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scanNumber = 0;
+        var scanner = new FakeInventoryScanner((config, _) =>
+        {
+            var currentScan = Interlocked.Increment(ref scanNumber);
+            if (currentScan == 1)
+            {
+                firstScanStarted.TrySetResult();
+                releaseFirstScan.Task.GetAwaiter().GetResult();
+            }
+
+            return Result(config.LibraryRoot, $"repo-{currentScan}");
+        });
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        using var starterCancellation = new CancellationTokenSource();
+        var root = TestRoot("dirty-race-resolution");
+        var config = Config(root);
+
+        var starter = coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            starterCancellation.Token);
+        await firstScanStarted.Task;
+        var joiner = coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        watcherFactory.WatcherFor(root).Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Created,
+            Path.Combine(root, "new-repository"),
+            IsDirectory: true));
+        starterCancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => starter);
+
+        releaseFirstScan.TrySetResult();
+        var candidate = await joiner;
+
+        Assert.Equal(2, scanner.CallCount);
+        Assert.Equal("repo-2", Assert.Single(candidate.Inventory.Repositories).Name);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.ScanStarted, candidate.InventoryResolutionMetrics?.Outcome);
     }
 
     [Fact]

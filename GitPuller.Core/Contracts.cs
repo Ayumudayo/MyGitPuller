@@ -19,6 +19,7 @@ public sealed record GitPullerRunRequest(
     RepositoryInventory Inventory)
 {
     public RepositoryScanMetrics? ScanMetrics { get; init; }
+    public RepositoryInventoryResolutionMetrics? InventoryResolutionMetrics { get; init; }
 }
 
 public sealed class GitPullerRunResult
@@ -33,6 +34,7 @@ public sealed class GitPullerRunResult
     public string? LatestReportPath { get; init; }
     public string? RunReportPath { get; init; }
     public RepositoryScanMetrics? ScanMetrics { get; init; }
+    public RepositoryInventoryResolutionMetrics? InventoryResolutionMetrics { get; init; }
 
     public int TotalRepositories => RepositoryResults.Count;
     public int SuccessCount => RepositoryResults.Count(x => !x.Failed);
@@ -117,5 +119,31 @@ public sealed class GitPullerProgressEvent
 }
 
 public sealed record RepositoryInventory(string LibraryRoot, IReadOnlyList<RepositoryDescriptor> Repositories);
+
+public enum RepositoryInventoryResolutionOutcome
+{
+    CacheHit,
+    ScanStarted,
+    JoinedInFlightScan
+}
+
+/// <summary>
+/// Describes how one inventory request obtained its candidate. The counts are derived
+/// so every resolved request contributes exactly one hit or miss.
+/// </summary>
+public sealed record RepositoryInventoryResolutionMetrics(RepositoryInventoryResolutionOutcome Outcome)
+{
+    public int CacheHitCount => Outcome == RepositoryInventoryResolutionOutcome.CacheHit ? 1 : 0;
+    public int CacheMissCount => Outcome == RepositoryInventoryResolutionOutcome.CacheHit ? 0 : 1;
+    public int JoinedInFlightScanCount => Outcome == RepositoryInventoryResolutionOutcome.JoinedInFlightScan ? 1 : 0;
+
+    public string OutcomeLabel => Outcome switch
+    {
+        RepositoryInventoryResolutionOutcome.CacheHit => "cache hit",
+        RepositoryInventoryResolutionOutcome.ScanStarted => "scan started",
+        RepositoryInventoryResolutionOutcome.JoinedInFlightScan => "joined in-flight scan",
+        _ => "unknown"
+    };
+}
 
 public sealed record RepositoryDescriptor(string Path, string Name, string Category, string? RemoteUrl);

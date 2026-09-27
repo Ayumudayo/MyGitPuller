@@ -30,7 +30,8 @@ internal sealed class RepositoryBatchWorkflow
         int maxParallelRepositories = MaxParallelRepositories,
         int? workerCountOverride = null,
         bool throwWhenCanceled = false,
-        bool containRepositoryExceptions = true)
+        bool containRepositoryExceptions = true,
+        RepositoryInventoryResolutionMetrics? inventoryResolutionMetrics = null)
     {
         var scheduledRepositories = DeduplicateRepositoryTargets(repositories);
         var startedAt = DateTimeOffset.Now;
@@ -143,7 +144,10 @@ internal sealed class RepositoryBatchWorkflow
                 .OrderBy(entry => entry.Key)
                 .Select(entry => entry.Value)
                 .ToArray(),
-            ScanMetrics = scanMetrics
+            ScanMetrics = inventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
+                ? null
+                : scanMetrics,
+            InventoryResolutionMetrics = inventoryResolutionMetrics
         };
 
         progress?.Report(GitPullerProgressEvent.RunCompleted(runResult));

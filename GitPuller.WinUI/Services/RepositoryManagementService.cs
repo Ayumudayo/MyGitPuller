@@ -431,11 +431,17 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
             config.RemovedRepositories.ToArray(),
             config.Categories.ToArray(),
             candidate?.Stamp,
-            candidate?.Metrics ?? new RepositoryScanMetrics
-            {
-                RepositoriesFound = inventory.Repositories.Count,
-                InventorySource = "winui-config-fallback"
-            });
+            candidate?.InventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
+                ? null
+                : candidate?.Metrics ?? new RepositoryScanMetrics
+                {
+                    RepositoriesFound = inventory.Repositories.Count,
+                    InventorySource = "winui-config-fallback"
+                },
+            candidate?.InventoryResolutionMetrics)
+        {
+            CandidateMetrics = candidate?.Metrics
+        };
     }
 
     private static RepositoryInventory CreateConfigInventory(LibraryConfig config)

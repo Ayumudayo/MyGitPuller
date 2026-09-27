@@ -101,7 +101,8 @@ public sealed class GitPullerRunner
                     maxParallelRepositories: configuredWorkers,
                     workerCountOverride: configuredWorkers,
                     throwWhenCanceled: true,
-                    containRepositoryExceptions: false);
+                    containRepositoryExceptions: false,
+                    inventoryResolutionMetrics: request.InventoryResolutionMetrics);
             },
             cancellationToken);
     }
@@ -154,7 +155,8 @@ public sealed class GitPullerRunner
             previousRunRequest.Options,
             progress,
             cancellationToken,
-            previousRunRequest.ScanMetrics);
+            previousRunRequest.ScanMetrics,
+            inventoryResolutionMetrics: previousRunRequest.InventoryResolutionMetrics);
     }
 
     private static RepositoryDescriptor? FindInventoryRepository(GitPullerRunRequest request, string repoPath)

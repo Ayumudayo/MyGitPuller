@@ -19,7 +19,8 @@ public sealed class RepositoryScanMetricsReportingTests
             new GitPullerOptions(),
             new RepositoryInventory(Path.GetTempPath(), []))
         {
-            ScanMetrics = metrics
+            ScanMetrics = metrics,
+            InventoryResolutionMetrics = new RepositoryInventoryResolutionMetrics(RepositoryInventoryResolutionOutcome.ScanStarted)
         };
 
         var result = await new GitPullerRunner().RunAllAsync(
@@ -28,6 +29,7 @@ public sealed class RepositoryScanMetricsReportingTests
             CancellationToken.None);
 
         Assert.Same(metrics, result.ScanMetrics);
+        Assert.Equal(RepositoryInventoryResolutionOutcome.ScanStarted, result.InventoryResolutionMetrics?.Outcome);
     }
 
     [Fact]
@@ -117,5 +119,53 @@ public sealed class RepositoryScanMetricsReportingTests
 
         Assert.Contains("- Source: other", section, StringComparison.Ordinal);
         Assert.DoesNotContain(privatePath, section, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildReport_ReportsCacheHitAndOmitsPriorScanMetrics()
+    {
+        var report = GitPullerReportWriter.BuildReport(
+            new GitPullerRunResult
+            {
+                InventoryResolutionMetrics = new RepositoryInventoryResolutionMetrics(RepositoryInventoryResolutionOutcome.CacheHit),
+                ScanMetrics = new RepositoryScanMetrics
+                {
+                    InventorySource = "winui-full-scan",
+                    TotalElapsed = TimeSpan.FromSeconds(19),
+                    RepositoriesFound = 3
+                }
+            },
+            new GitPullerOptions());
+
+        Assert.Contains("## Repository Inventory Resolution", report, StringComparison.Ordinal);
+        Assert.Contains("- Outcome: cache hit", report, StringComparison.Ordinal);
+        Assert.Contains("- Cache Hits: 1", report, StringComparison.Ordinal);
+        Assert.Contains("- Cache Misses: 0", report, StringComparison.Ordinal);
+        Assert.Contains("- Joined In-Flight Scans: 0", report, StringComparison.Ordinal);
+        Assert.DoesNotContain("## Repository Inventory Scan", report, StringComparison.Ordinal);
+        Assert.DoesNotContain("19.000s", report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildReport_ReportsJoinedScanAsMissAndJoinedScan()
+    {
+        var report = GitPullerReportWriter.BuildReport(
+            new GitPullerRunResult
+            {
+                InventoryResolutionMetrics = new RepositoryInventoryResolutionMetrics(RepositoryInventoryResolutionOutcome.JoinedInFlightScan),
+                ScanMetrics = new RepositoryScanMetrics
+                {
+                    InventorySource = "winui-full-scan",
+                    TotalElapsed = TimeSpan.FromMilliseconds(250)
+                }
+            },
+            new GitPullerOptions());
+
+        Assert.Contains("- Outcome: joined in-flight scan", report, StringComparison.Ordinal);
+        Assert.Contains("- Cache Hits: 0", report, StringComparison.Ordinal);
+        Assert.Contains("- Cache Misses: 1", report, StringComparison.Ordinal);
+        Assert.Contains("- Joined In-Flight Scans: 1", report, StringComparison.Ordinal);
+        Assert.Contains("## Repository Inventory Scan", report, StringComparison.Ordinal);
+        Assert.Contains("- Total Scan: 0.250s", report, StringComparison.Ordinal);
     }
 }

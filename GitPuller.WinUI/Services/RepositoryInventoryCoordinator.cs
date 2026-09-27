@@ -35,7 +35,10 @@ public readonly record struct RepositoryInventoryStamp(
 public sealed record RepositoryInventoryCandidate(
     RepositoryInventory Inventory,
     RepositoryScanMetrics Metrics,
-    RepositoryInventoryStamp Stamp);
+    RepositoryInventoryStamp Stamp)
+{
+    public RepositoryInventoryResolutionMetrics? InventoryResolutionMetrics { get; init; }
+}
 
 public sealed record RepositoryInventoryMutation(
     Guid Id,
@@ -142,6 +145,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             Task<RepositoryInventoryScanPublishResult> scanTask;
             RepositoryInventoryRootState state;
             CancellationToken stateLifetimeToken;
+            RepositoryInventoryResolutionOutcome resolutionOutcome;
 
             lock (gate)
             {
@@ -155,10 +159,13 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                 if (state.ScanTask is not null)
                 {
                     scanTask = state.ScanTask;
+                    resolutionOutcome = RepositoryInventoryResolutionOutcome.JoinedInFlightScan;
                 }
                 else if (!forceRescan && CanReuseSnapshot(state))
                 {
-                    return CreateCachedCandidate(state);
+                    return CreateCachedCandidate(
+                        state,
+                        new RepositoryInventoryResolutionMetrics(RepositoryInventoryResolutionOutcome.CacheHit));
                 }
                 else
                 {
@@ -178,6 +185,7 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
                     var scanGeneration = state.DirtyGeneration;
                     scanTask = ScanAndPublishAsync(state, normalizedConfig, scanGeneration);
                     state.ScanTask = scanTask;
+                    resolutionOutcome = RepositoryInventoryResolutionOutcome.ScanStarted;
                 }
             }
 
@@ -200,7 +208,10 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
             forceRescan = false;
             if (publishResult.Kind == RepositoryInventoryScanPublishResultKind.Published)
             {
-                return publishResult.Candidate!;
+                return publishResult.Candidate! with
+                {
+                    InventoryResolutionMetrics = new RepositoryInventoryResolutionMetrics(resolutionOutcome)
+                };
             }
 
             if (publishResult.Kind == RepositoryInventoryScanPublishResultKind.Retired)
@@ -472,20 +483,27 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         }
     }
 
-    private RepositoryInventoryCandidate CreateCachedCandidate(RepositoryInventoryRootState state)
+    private RepositoryInventoryCandidate CreateCachedCandidate(
+        RepositoryInventoryRootState state,
+        RepositoryInventoryResolutionMetrics resolutionMetrics)
     {
         return CreateCandidate(
             state,
             state.Snapshot!,
-            state.Metrics! with { InventorySource = "winui-memory-cache" });
+            state.Metrics! with { InventorySource = "winui-memory-cache" },
+            resolutionMetrics);
     }
 
     private static RepositoryInventoryCandidate CreateCandidate(
         RepositoryInventoryRootState state,
         RepositoryInventory inventory,
-        RepositoryScanMetrics metrics)
+        RepositoryScanMetrics metrics,
+        RepositoryInventoryResolutionMetrics? resolutionMetrics = null)
     {
-        return new RepositoryInventoryCandidate(inventory, metrics, CreateStamp(state));
+        return new RepositoryInventoryCandidate(inventory, metrics, CreateStamp(state))
+        {
+            InventoryResolutionMetrics = resolutionMetrics
+        };
     }
 
     private void MarkDirtyUnderLock(

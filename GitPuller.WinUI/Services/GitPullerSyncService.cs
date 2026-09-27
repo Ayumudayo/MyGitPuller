@@ -52,13 +52,19 @@ public sealed record GitPullerLibraryLoadResult(
     IReadOnlyList<RemovedRepositoryRecord> RemovedRepositories,
     IReadOnlyList<string> ConfiguredCategories,
     RepositoryInventoryStamp? InventoryStamp = null,
-    RepositoryScanMetrics? ScanMetrics = null)
+    RepositoryScanMetrics? ScanMetrics = null,
+    RepositoryInventoryResolutionMetrics? InventoryResolutionMetrics = null)
 {
+    internal RepositoryScanMetrics? CandidateMetrics { get; init; }
+
     public GitPullerRunRequest CreateRunRequest()
     {
         return new GitPullerRunRequest(Options, Inventory)
         {
-            ScanMetrics = ScanMetrics
+            ScanMetrics = InventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
+                ? null
+                : ScanMetrics,
+            InventoryResolutionMetrics = InventoryResolutionMetrics
         };
     }
 }
@@ -254,7 +260,13 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
             config.RemovedRepositories,
             config.Categories,
             candidate.Stamp,
-            candidate.Metrics);
+            candidate.InventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
+                ? null
+                : candidate.Metrics,
+            candidate.InventoryResolutionMetrics)
+        {
+            CandidateMetrics = candidate.Metrics
+        };
     }
 
     public bool TryActivateLibrary(GitPullerLibraryLoadResult loadResult)
@@ -277,13 +289,17 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
         GitPullerLibraryLoadResult loadResult,
         out RepositoryInventoryCandidate candidate)
     {
-        if (loadResult.InventoryStamp is not { } stamp || loadResult.ScanMetrics is not { } metrics)
+        var metrics = loadResult.CandidateMetrics ?? loadResult.ScanMetrics;
+        if (loadResult.InventoryStamp is not { } stamp || metrics is null)
         {
             candidate = null!;
             return false;
         }
 
-        candidate = new RepositoryInventoryCandidate(loadResult.Inventory, metrics, stamp);
+        candidate = new RepositoryInventoryCandidate(loadResult.Inventory, metrics, stamp)
+        {
+            InventoryResolutionMetrics = loadResult.InventoryResolutionMetrics
+        };
         return true;
     }
 
@@ -296,9 +312,21 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
             ? null
             : new RunCompletedDeferringProgress(progress);
         var runResult = await runner.RunAllAsync(request, progressProxy, cancellationToken).ConfigureAwait(false);
-        if (runResult.ScanMetrics is null && request.ScanMetrics is not null)
+        var resolutionMetrics = runResult.InventoryResolutionMetrics ?? request.InventoryResolutionMetrics;
+        var scanMetrics = runResult.ScanMetrics;
+        if (resolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit)
         {
-            runResult = CopyWithScanMetrics(runResult, request.ScanMetrics);
+            scanMetrics = null;
+        }
+        else if (scanMetrics is null && request.ScanMetrics is not null)
+        {
+            scanMetrics = request.ScanMetrics;
+        }
+
+        if (!ReferenceEquals(scanMetrics, runResult.ScanMetrics)
+            || !ReferenceEquals(resolutionMetrics, runResult.InventoryResolutionMetrics))
+        {
+            runResult = CopyWithInventoryMetrics(runResult, scanMetrics, resolutionMetrics);
         }
 
         GitPullerReportWriteResult? reportResult = null;
@@ -326,7 +354,8 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
             WarningMessage = CombineWarningMessages(runResult.WarningMessage, warningMessage),
             LatestReportPath = reportResult?.LatestReportPath ?? runResult.LatestReportPath,
             RunReportPath = reportResult?.RunReportPath ?? runResult.RunReportPath,
-            ScanMetrics = runResult.ScanMetrics
+            ScanMetrics = runResult.ScanMetrics,
+            InventoryResolutionMetrics = runResult.InventoryResolutionMetrics
         };
 
         progress?.Report(GitPullerProgressEvent.RunCompleted(completedResult));
@@ -344,9 +373,10 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
             : string.Join(" ", activeWarnings);
     }
 
-    private static GitPullerRunResult CopyWithScanMetrics(
+    private static GitPullerRunResult CopyWithInventoryMetrics(
         GitPullerRunResult runResult,
-        RepositoryScanMetrics scanMetrics)
+        RepositoryScanMetrics? scanMetrics,
+        RepositoryInventoryResolutionMetrics? resolutionMetrics)
     {
         return new GitPullerRunResult
         {
@@ -359,7 +389,8 @@ public sealed class CoreGitPullerSyncService : IGitPullerSyncService, IDisposabl
             WarningMessage = runResult.WarningMessage,
             LatestReportPath = runResult.LatestReportPath,
             RunReportPath = runResult.RunReportPath,
-            ScanMetrics = scanMetrics
+            ScanMetrics = scanMetrics,
+            InventoryResolutionMetrics = resolutionMetrics
         };
     }
 
