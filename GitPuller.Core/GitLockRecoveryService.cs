@@ -104,148 +104,171 @@ internal sealed class GitLockRecoveryService
             AddWarning(result, $"Git lock scan was incomplete: {diagnostic}");
         }
 
-        foreach (var lockPath in scan.LockFiles)
+        var windowsOwnerProbe = ownerProbe as WindowsGitLockOwnerProbe;
+        GitLockCleanupSnapshot? windowsCleanupSnapshot = null;
+        try
         {
-            var retained = true;
-            try
+            foreach (var lockPath in scan.LockFiles)
             {
-                var before = TryReadLockMetadata(lockPath, out var metadataError);
-                if (before == null)
-                {
-                    if (!string.IsNullOrWhiteSpace(metadataError))
-                    {
-                        AddWarning(result, $"Git lock scan could not inspect '{lockPath}': {metadataError}");
-                    }
-                    else
-                    {
-                        // The candidate disappeared after enumeration, so it was not retained.
-                        retained = false;
-                    }
-
-                    continue;
-                }
-
-                var age = utcNow() - new DateTimeOffset(before.LastWriteTimeUtc, TimeSpan.Zero);
-                var mayInspectRecentOrphan = context == GitLockCleanupContext.ObservedGitLockFailure
-                    && supportsRecentObservedFailureCleanup;
-                if (age < options.StaleGitLockAge && !mayInspectRecentOrphan)
-                {
-                    result?.LockRecoveryMetrics.RecordAgeGatedSkip();
-                    var recentLockExplanation = context == GitLockCleanupContext.ObservedGitLockFailure
-                        ? "Recent-orphan recovery requires a validated Windows owner probe and exclusive deletion lease. No owner check was performed."
-                        : "No owner check was performed.";
-                    AddWarning(result,
-                        $"Retained recent Git lock file ({FormatAge(age)} old; configured minimum age {FormatAge(options.StaleGitLockAge)}): {lockPath}. {recentLockExplanation}");
-                    continue;
-                }
-
-                GitLockOwnerAssessment assessment;
+                var retained = true;
                 try
                 {
-                    assessment = ownerProbe.AcquireDeletionLease(repoPath, lockPath);
-                }
-                catch
-                {
-                    result?.LockRecoveryMetrics.RecordUnknownOwnerProbe();
-                    throw;
-                }
-
-                result?.LockRecoveryMetrics.RecordOwnerProbe(
-                    assessment.State == GitLockOwnerState.ExclusiveDeletionLeaseAcquired && assessment.DeletionLease == null
-                        ? GitLockOwnerState.Unknown
-                        : assessment.State);
-                if (assessment.State != GitLockOwnerState.ExclusiveDeletionLeaseAcquired
-                    || assessment.DeletionLease == null)
-                {
-                    var state = assessment.State == GitLockOwnerState.Active ? "an active owner was detected" : "the owner state is unknown";
-                    AddWarning(result,
-                        $"Retained Git lock file ({FormatAge(age)} old; {state}): {lockPath}. {assessment.Explanation}");
-                    continue;
-                }
-
-                using (assessment.DeletionLease)
-                {
-                    if (!assessment.DeletionLease.TryGetSnapshot(out var heldSnapshot, out var snapshotFailure)
-                        || heldSnapshot == null)
+                    var before = TryReadLockMetadata(lockPath, out var metadataError);
+                    if (before == null)
                     {
-                        AddWarning(result,
-                            $"Retained Git lock file because metadata could not be read through the exclusive handle: {lockPath}. {snapshotFailure}");
+                        if (!string.IsNullOrWhiteSpace(metadataError))
+                        {
+                            AddWarning(result, $"Git lock scan could not inspect '{lockPath}': {metadataError}");
+                        }
+                        else
+                        {
+                            // The candidate disappeared after enumeration, so it was not retained.
+                            retained = false;
+                        }
+
                         continue;
                     }
 
-                    // Compare the initial path metadata with metadata read through the pinned
-                    // handle. This prevents a fresh file substituted between the age check
-                    // and owner probe from inheriting an older lock's age decision.
-                    if (before.CreationTimeUtc != heldSnapshot.CreationTimeUtc
-                        || before.LastWriteTimeUtc != heldSnapshot.LastWriteTimeUtc
-                        || before.Length != heldSnapshot.Length)
-                    {
-                        AddWarning(result,
-                            $"Retained Git lock file because its identity metadata changed during the ownership check: {lockPath}");
-                        continue;
-                    }
-
-                    // The exclusive share mode prevents path replacement while held; this
-                    // second path read also detects unexpected filesystem behavior.
-                    var after = TryReadLockMetadata(lockPath, out metadataError);
-                    if (after == null)
-                    {
-                        AddWarning(result,
-                            $"Retained Git lock file because it disappeared or became inaccessible during the ownership check: {lockPath}. {metadataError}");
-                        continue;
-                    }
-
-                    if (heldSnapshot.CreationTimeUtc != after.CreationTimeUtc
-                        || heldSnapshot.LastWriteTimeUtc != after.LastWriteTimeUtc
-                        || heldSnapshot.Length != after.Length)
-                    {
-                        AddWarning(result,
-                            $"Retained Git lock file because its identity metadata changed during the ownership check: {lockPath}");
-                        continue;
-                    }
-
-                    age = utcNow() - new DateTimeOffset(heldSnapshot.LastWriteTimeUtc, TimeSpan.Zero);
+                    var age = utcNow() - new DateTimeOffset(before.LastWriteTimeUtc, TimeSpan.Zero);
+                    var mayInspectRecentOrphan = context == GitLockCleanupContext.ObservedGitLockFailure
+                        && supportsRecentObservedFailureCleanup;
                     if (age < options.StaleGitLockAge && !mayInspectRecentOrphan)
                     {
                         result?.LockRecoveryMetrics.RecordAgeGatedSkip();
+                        var recentLockExplanation = context == GitLockCleanupContext.ObservedGitLockFailure
+                            ? "Recent-orphan recovery requires a validated Windows owner probe and exclusive deletion lease. No owner check was performed."
+                            : "No owner check was performed.";
                         AddWarning(result,
-                            $"Retained recent Git lock file ({FormatAge(age)} old; configured minimum age {FormatAge(options.StaleGitLockAge)}): {lockPath}. The held-handle metadata was newer than the initial scan.");
+                            $"Retained recent Git lock file ({FormatAge(age)} old; configured minimum age {FormatAge(options.StaleGitLockAge)}): {lockPath}. {recentLockExplanation}");
                         continue;
                     }
 
-                    if (assessment.DeletionLease.TryDelete(lockPath, out var failureReason))
+                    GitLockOwnerAssessment assessment;
+                    try
                     {
-                        result?.LockRecoveryMetrics.RecordDeleteSuccess();
-                        retained = false;
-                        AddWarning(result,
-                            $"Removed Git lock file ({FormatAge(age)} old; a race-free deletion lease was held): {lockPath}");
+                        if (windowsOwnerProbe != null)
+                        {
+                            // Capture each candidate's file identity before the one process scan.
+                            // The identity check prevents a lock created after that scan from
+                            // inheriting its owner-free result, while avoiding a full process scan
+                            // for every nested lock file.
+                            windowsCleanupSnapshot ??= windowsOwnerProbe.CaptureCleanupSnapshot(repoPath, scan.LockFiles);
+                            assessment = windowsOwnerProbe.AcquireDeletionLease(repoPath, lockPath, windowsCleanupSnapshot);
+                        }
+                        else
+                        {
+                            assessment = ownerProbe.AcquireDeletionLease(repoPath, lockPath);
+                        }
                     }
-                    else
+                    catch
                     {
+                        result?.LockRecoveryMetrics.RecordUnknownOwnerProbe();
+                        throw;
+                    }
+
+                    result?.LockRecoveryMetrics.RecordOwnerProbe(
+                        assessment.State == GitLockOwnerState.ExclusiveDeletionLeaseAcquired && assessment.DeletionLease == null
+                            ? GitLockOwnerState.Unknown
+                            : assessment.State);
+                    if (assessment.State != GitLockOwnerState.ExclusiveDeletionLeaseAcquired
+                        || assessment.DeletionLease == null)
+                    {
+                        var state = assessment.State == GitLockOwnerState.Active
+                            ? "an active Git process may own the lock"
+                            : "the owner state is unknown";
                         AddWarning(result,
-                            $"Retained Git lock file ({FormatAge(age)} old; deletion lease could not remove it): {lockPath}. {failureReason ?? "Deletion failed."}");
+                            $"Retained Git lock file ({FormatAge(age)} old; {state}): {lockPath}. {assessment.Explanation}");
+                        continue;
+                    }
+
+                    using (assessment.DeletionLease)
+                    {
+                        if (!assessment.DeletionLease.TryGetSnapshot(out var heldSnapshot, out var snapshotFailure)
+                            || heldSnapshot == null)
+                        {
+                            AddWarning(result,
+                                $"Retained Git lock file because metadata could not be read through the exclusive handle: {lockPath}. {snapshotFailure}");
+                            continue;
+                        }
+
+                        // Compare the initial path metadata with metadata read through the pinned
+                        // handle. This prevents a fresh file substituted between the age check
+                        // and owner probe from inheriting an older lock's age decision.
+                        if (before.CreationTimeUtc != heldSnapshot.CreationTimeUtc
+                            || before.LastWriteTimeUtc != heldSnapshot.LastWriteTimeUtc
+                            || before.Length != heldSnapshot.Length)
+                        {
+                            AddWarning(result,
+                                $"Retained Git lock file because its identity metadata changed during the ownership check: {lockPath}");
+                            continue;
+                        }
+
+                        // The exclusive share mode prevents path replacement while held; this
+                        // second path read also detects unexpected filesystem behavior.
+                        var after = TryReadLockMetadata(lockPath, out metadataError);
+                        if (after == null)
+                        {
+                            AddWarning(result,
+                                $"Retained Git lock file because it disappeared or became inaccessible during the ownership check: {lockPath}. {metadataError}");
+                            continue;
+                        }
+
+                        if (heldSnapshot.CreationTimeUtc != after.CreationTimeUtc
+                            || heldSnapshot.LastWriteTimeUtc != after.LastWriteTimeUtc
+                            || heldSnapshot.Length != after.Length)
+                        {
+                            AddWarning(result,
+                                $"Retained Git lock file because its identity metadata changed during the ownership check: {lockPath}");
+                            continue;
+                        }
+
+                        age = utcNow() - new DateTimeOffset(heldSnapshot.LastWriteTimeUtc, TimeSpan.Zero);
+                        if (age < options.StaleGitLockAge && !mayInspectRecentOrphan)
+                        {
+                            result?.LockRecoveryMetrics.RecordAgeGatedSkip();
+                            AddWarning(result,
+                                $"Retained recent Git lock file ({FormatAge(age)} old; configured minimum age {FormatAge(options.StaleGitLockAge)}): {lockPath}. The held-handle metadata was newer than the initial scan.");
+                            continue;
+                        }
+
+                        if (assessment.DeletionLease.TryDelete(lockPath, out var failureReason))
+                        {
+                            result?.LockRecoveryMetrics.RecordDeleteSuccess();
+                            retained = false;
+                            AddWarning(result,
+                                $"Removed Git lock file ({FormatAge(age)} old; a race-free deletion lease was held): {lockPath}");
+                        }
+                        else
+                        {
+                            AddWarning(result,
+                                $"Retained Git lock file ({FormatAge(age)} old; deletion lease could not remove it): {lockPath}. {failureReason ?? "Deletion failed."}");
+                        }
                     }
                 }
-            }
-            catch (FileNotFoundException)
-            {
-                retained = false;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                retained = false;
-            }
-            catch (Exception ex)
-            {
-                AddWarning(result, $"Retained Git lock file after an inspection error: {lockPath}. {ex.Message}");
-            }
-            finally
-            {
-                if (retained)
+                catch (FileNotFoundException)
                 {
-                    result?.LockRecoveryMetrics.RecordRetainedFile();
+                    retained = false;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    retained = false;
+                }
+                catch (Exception ex)
+                {
+                    AddWarning(result, $"Retained Git lock file after an inspection error: {lockPath}. {ex.Message}");
+                }
+                finally
+                {
+                    if (retained)
+                    {
+                        result?.LockRecoveryMetrics.RecordRetainedFile();
+                    }
                 }
             }
+        }
+        finally
+        {
+            windowsCleanupSnapshot?.Dispose();
         }
     }
 

@@ -1,18 +1,15 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace GitPuller;
 
 /// <summary>
-/// Obtains a deletion lease only after checking that no app-owned Git process for this
-/// repository and no untracked Git executable is active, then opens the exact lock file
-/// with exclusive sharing and rechecks before returning the lease. A new Git invocation
-/// cannot claim the existing .lock path while that handle is held.
-///
-/// Windows exposes no supported current-working-directory query for arbitrary processes.
-/// Therefore any untracked Git executable conservatively defers deletion, even if it may
-/// belong to another repository; the next retry can inspect again after it exits.
+/// Obtains a deletion lease only after checking app-managed Git processes for this repository
+/// and enumerating external Git process trees. Descendants are excluded only when their tracked
+/// root is registered for this same repository; an external Git tree remains a conservative
+/// blocker because Windows does not expose a supported current-working-directory query for arbitrary processes.
 /// </summary>
 internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 {
@@ -28,16 +25,14 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
     private const uint FileAttributeReparsePoint = 0x00000400;
     private const int FileDispositionInfo = 4;
 
-    private readonly Func<GitProcessScan> processSnapshot;
+    private readonly Func<string, GitProcessScan> processSnapshot;
 
     public WindowsGitLockOwnerProbe()
         : this(EnumerateUntrackedGitProcesses)
     {
     }
 
-    // Internal so tests can isolate a real Git process from unrelated processes on the
-    // desktop while still exercising the production ownership and deletion-lease path.
-    internal WindowsGitLockOwnerProbe(Func<GitProcessScan> processSnapshot)
+    internal WindowsGitLockOwnerProbe(Func<string, GitProcessScan> processSnapshot)
     {
         this.processSnapshot = processSnapshot ?? throw new ArgumentNullException(nameof(processSnapshot));
     }
@@ -49,12 +44,56 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             return Unknown("Safe Git lock ownership inspection is implemented only on Windows.");
         }
 
+        using var cleanupSnapshot = CaptureCleanupSnapshot(repoPath, [lockPath]);
+        return AcquireDeletionLease(repoPath, lockPath, cleanupSnapshot);
+    }
+
+    internal GitLockCleanupSnapshot CaptureCleanupSnapshot(string repoPath, IReadOnlyCollection<string> lockPaths)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return new GitLockCleanupSnapshot(
+                new GitProcessScan(false, [], "Safe Git lock ownership inspection is implemented only on Windows."),
+                new Dictionary<string, GitLockCandidateSnapshot>(StringComparer.OrdinalIgnoreCase));
+        }
+
+        var candidateSnapshots = new Dictionary<string, GitLockCandidateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var lockPath in lockPaths)
+            {
+                candidateSnapshots[lockPath] = CapturePathSnapshot(lockPath);
+            }
+
+            // Keep each candidate handle open until its deletion lease is acquired or the pass
+            // ends. This prevents file-ID reuse if a candidate is unlinked and replaced while
+            // the process snapshot is being collected.
+            return new GitLockCleanupSnapshot(FindUntrackedGitProcesses(repoPath), candidateSnapshots);
+        }
+        catch
+        {
+            foreach (var candidate in candidateSnapshots.Values)
+            {
+                candidate.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    internal GitLockOwnerAssessment AcquireDeletionLease(string repoPath, string lockPath, GitLockCleanupSnapshot cleanupSnapshot)
+    {
+        var processScan = cleanupSnapshot.ProcessScan;
+        if (!OperatingSystem.IsWindows())
+        {
+            return Unknown("Safe Git lock ownership inspection is implemented only on Windows.");
+        }
+
         if (ActiveGitProcessRegistry.HasProcessForRepository(repoPath))
         {
             return Active("This process still has an app-managed Git command in the repository.");
         }
 
-        var processScan = FindUntrackedGitProcesses();
         if (!processScan.Succeeded)
         {
             return Unknown(processScan.FailureReason ?? "Could not inspect active Git processes.");
@@ -62,14 +101,25 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 
         if (processScan.Processes.Count > 0)
         {
-            return Active("An active Git process outside this app's tracked commands prevents proving lock ownership is idle: "
+            return Active("An active Git process outside this app's tracked process trees may own the lock; its repository could not be confirmed: "
                 + string.Join(", ", processScan.Processes.Select(process => $"{process.Name} (PID {process.ProcessId})")));
+        }
+
+        if (!cleanupSnapshot.CandidateFiles.TryGetValue(lockPath, out var candidateSnapshot)
+            || candidateSnapshot.FileSnapshot == null)
+        {
+            return Unknown($"Could not capture lock-file identity before the process snapshot: {candidateSnapshot?.FailureReason ?? "The lock path was not included in the snapshot."}");
         }
 
         if (!TryReadPathSnapshot(lockPath, out var pathSnapshot, out var pathSnapshotError)
             || pathSnapshot == null)
         {
             return Unknown($"Could not capture lock-file identity before acquiring the deletion lease: {pathSnapshotError}");
+        }
+
+        if (candidateSnapshot.FileSnapshot != pathSnapshot)
+        {
+            return Unknown("The lock path was replaced after its identity was captured and before the process snapshot completed.");
         }
 
         if (!TryAcquireExclusiveFileLease(lockPath, out var deletionLease, out var leaseFailureReason))
@@ -84,7 +134,7 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             return Unknown($"Could not read lock-file identity through the exclusive handle: {heldSnapshotError}");
         }
 
-        if (pathSnapshot != heldSnapshot)
+        if (pathSnapshot != heldSnapshot || candidateSnapshot.FileSnapshot != heldSnapshot)
         {
             deletionLease.Dispose();
             return Unknown("The lock path was replaced while its deletion lease was being acquired.");
@@ -96,24 +146,10 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             return Active("An app-managed Git command became active during the ownership check.");
         }
 
-        processScan = FindUntrackedGitProcesses();
-        if (!processScan.Succeeded)
-        {
-            deletionLease!.Dispose();
-            return Unknown(processScan.FailureReason ?? "Could not recheck active Git processes.");
-        }
-
-        if (processScan.Processes.Count > 0)
-        {
-            deletionLease!.Dispose();
-            return Active("A Git process became active during the ownership check: "
-                + string.Join(", ", processScan.Processes.Select(process => $"{process.Name} (PID {process.ProcessId})")));
-        }
-
         return new GitLockOwnerAssessment(
             GitLockOwnerState.ExclusiveDeletionLeaseAcquired,
             deletionLease,
-            "No active Git process could own this existing lock, and an exclusive handle prevents a new Git process from replacing it until deletion completes.");
+            "No app-managed Git command overlaps this repository, no external Git process tree was active in the cleanup snapshot, and an exclusive handle pins this lock file until deletion completes.");
     }
 
     internal static bool TryAcquireExclusiveFileLease(string lockPath, out IGitLockDeletionLease? lease, out string? failureReason)
@@ -122,7 +158,7 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         var handle = CreateFileW(
             lockPath,
             DeleteAccess | FileReadAttributes,
-            0,
+            FileShareRead,
             IntPtr.Zero,
             OpenExisting,
             FileFlagOpenReparsePoint,
@@ -155,7 +191,14 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 
     private static bool TryReadPathSnapshot(string lockPath, out GitLockFileSnapshot? snapshot, out string? failureReason)
     {
-        snapshot = null;
+        using var candidate = CapturePathSnapshot(lockPath);
+        snapshot = candidate.FileSnapshot;
+        failureReason = candidate.FailureReason;
+        return snapshot != null;
+    }
+
+    private static GitLockCandidateSnapshot CapturePathSnapshot(string lockPath)
+    {
         var handle = CreateFileW(
             lockPath,
             FileReadAttributes,
@@ -166,29 +209,25 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             IntPtr.Zero);
         if (handle.IsInvalid)
         {
-            failureReason = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+            var failureReason = new Win32Exception(Marshal.GetLastWin32Error()).Message;
             handle.Dispose();
-            return false;
+            return new GitLockCandidateSnapshot(null, failureReason);
         }
 
-        using (handle)
+        if (!GetFileInformationByHandle(handle, out var information))
         {
-            if (!GetFileInformationByHandle(handle, out var information))
-            {
-                failureReason = new Win32Exception(Marshal.GetLastWin32Error()).Message;
-                return false;
-            }
-
-            if ((information.FileAttributes & FileAttributeReparsePoint) != 0)
-            {
-                failureReason = "The lock path is a reparse point and will not be followed or deleted.";
-                return false;
-            }
-
-            snapshot = CreateSnapshot(information);
-            failureReason = null;
-            return true;
+            var failureReason = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+            handle.Dispose();
+            return new GitLockCandidateSnapshot(null, failureReason);
         }
+
+        if ((information.FileAttributes & FileAttributeReparsePoint) != 0)
+        {
+            handle.Dispose();
+            return new GitLockCandidateSnapshot(null, "The lock path is a reparse point and will not be followed or deleted.");
+        }
+
+        return new GitLockCandidateSnapshot(CreateSnapshot(information), handle);
     }
 
     private static GitLockFileSnapshot CreateSnapshot(ByHandleFileInformation information)
@@ -201,11 +240,11 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             ((ulong)information.FileIndexHigh << 32) | information.FileIndexLow);
     }
 
-    private GitProcessScan FindUntrackedGitProcesses()
+    private GitProcessScan FindUntrackedGitProcesses(string repoPath)
     {
         try
         {
-            return processSnapshot();
+            return processSnapshot(repoPath);
         }
         catch (Exception ex)
         {
@@ -213,9 +252,10 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         }
     }
 
-    // This is the production Toolhelp32 global process enumeration, including the same
-    // app-managed PID exclusion used by the owner check. Keep incomplete snapshots fail-closed.
-    internal static GitProcessScan EnumerateUntrackedGitProcesses()
+    // A tracked process tree is only considered app-owned for the repository associated with
+    // its root. Git hooks can launch helpers against another checkout, so descendants of roots
+    // registered for a different repository must remain conservative blockers.
+    internal static GitProcessScan EnumerateUntrackedGitProcesses(string repoPath)
     {
         SafeFileHandle snapshot;
         try
@@ -234,10 +274,8 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
                 return new GitProcessScan(false, [], new Win32Exception(Marshal.GetLastWin32Error()).Message);
             }
 
-            var knownAppProcessIds = ActiveGitProcessRegistry.Snapshot()
-                .Select(process => unchecked((uint)process.ProcessId))
-                .ToHashSet();
-            var found = new List<GitProcessIdentity>();
+            var trackedRootProcesses = ActiveGitProcessRegistry.Snapshot();
+            var processEntries = new List<GitProcessIdentity>();
             var entry = new ProcessEntry32 { Size = (uint)Marshal.SizeOf<ProcessEntry32>() };
 
             if (!Process32FirstW(snapshot, ref entry))
@@ -247,11 +285,11 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 
             do
             {
-                if (IsGitExecutable(entry.ExecutableFile) && !knownAppProcessIds.Contains(entry.ProcessId))
-                {
-                    found.Add(new GitProcessIdentity(entry.ProcessId, entry.ExecutableFile));
-                }
-
+                processEntries.Add(new GitProcessIdentity(
+                    entry.ProcessId,
+                    entry.ParentProcessId,
+                    entry.ExecutableFile,
+                    CreationTimeUtcFileTime: null));
                 entry.Size = (uint)Marshal.SizeOf<ProcessEntry32>();
             }
             while (Process32NextW(snapshot, ref entry));
@@ -262,7 +300,130 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
                 return new GitProcessScan(false, [], new Win32Exception(finalError).Message);
             }
 
-            return new GitProcessScan(true, found, null);
+            var relevantProcessIds = CollectGitProcessAndAncestorIds(processEntries);
+            var relevantProcesses = processEntries
+                .Where(process => relevantProcessIds.Contains(process.ProcessId))
+                .Select(process => process with
+                {
+                    CreationTimeUtcFileTime = TryGetProcessCreationTimeUtcFileTime(process.ProcessId)
+                })
+                .ToArray();
+
+            return new GitProcessScan(true, FindUntrackedGitProcesses(relevantProcesses, trackedRootProcesses, repoPath), null);
+        }
+    }
+
+    internal static IReadOnlyList<GitProcessIdentity> FindUntrackedGitProcesses(
+        IReadOnlyCollection<GitProcessIdentity> processes,
+        IReadOnlyCollection<ActiveGitProcessRegistry.ActiveGitProcess> trackedRootProcesses,
+        string repoPath)
+    {
+        ArgumentNullException.ThrowIfNull(processes);
+        ArgumentNullException.ThrowIfNull(trackedRootProcesses);
+
+        var byProcessId = processes
+            .GroupBy(process => process.ProcessId)
+            .ToDictionary(group => group.Key, group => group.First());
+        var trackedRoots = trackedRootProcesses
+            .Where(root => ActiveGitProcessRegistry.IsRepositoryAncestorOfWorkingDirectory(repoPath, root.WorkingDirectory))
+            .GroupBy(process => unchecked((uint)process.ProcessId))
+            .ToDictionary(group => group.Key, group => group.First());
+        var untracked = new List<GitProcessIdentity>();
+
+        foreach (var process in processes)
+        {
+            if (!IsGitExecutable(process.Name) || HasTrackedAncestor(process, byProcessId, trackedRoots))
+            {
+                continue;
+            }
+
+            untracked.Add(process);
+        }
+
+        return untracked;
+    }
+
+    private static HashSet<uint> CollectGitProcessAndAncestorIds(IReadOnlyCollection<GitProcessIdentity> processes)
+    {
+        var byProcessId = processes
+            .GroupBy(process => process.ProcessId)
+            .ToDictionary(group => group.Key, group => group.First());
+        var relevant = new HashSet<uint>();
+
+        foreach (var gitProcess in processes.Where(process => IsGitExecutable(process.Name)))
+        {
+            var current = gitProcess;
+            while (relevant.Add(current.ProcessId)
+                && current.ParentProcessId != 0
+                && byProcessId.TryGetValue(current.ParentProcessId, out var parent))
+            {
+                current = parent;
+            }
+        }
+
+        return relevant;
+    }
+
+    private static bool HasTrackedAncestor(
+        GitProcessIdentity process,
+        IReadOnlyDictionary<uint, GitProcessIdentity> byProcessId,
+        IReadOnlyDictionary<uint, ActiveGitProcessRegistry.ActiveGitProcess> trackedRoots)
+    {
+        if (trackedRoots.TryGetValue(process.ProcessId, out var trackedProcess))
+        {
+            return HasMatchingCreationTime(process, trackedProcess.ProcessCreationTimeUtcFileTime);
+        }
+
+        var visited = new HashSet<uint>();
+        var child = process;
+        var parentProcessId = process.ParentProcessId;
+        while (parentProcessId != 0 && visited.Add(parentProcessId))
+        {
+            if (!byProcessId.TryGetValue(parentProcessId, out var parent))
+            {
+                return false;
+            }
+
+            if (!IsProvenParent(child, parent))
+            {
+                return false;
+            }
+
+            if (trackedRoots.TryGetValue(parentProcessId, out trackedProcess))
+            {
+                return HasMatchingCreationTime(parent, trackedProcess.ProcessCreationTimeUtcFileTime);
+            }
+
+            child = parent;
+            parentProcessId = parent.ParentProcessId;
+        }
+
+        return false;
+    }
+
+    private static bool IsProvenParent(GitProcessIdentity child, GitProcessIdentity parent) =>
+        child.CreationTimeUtcFileTime is { } childCreationTime
+        && parent.CreationTimeUtcFileTime is { } parentCreationTime
+        && childCreationTime > parentCreationTime;
+
+    private static bool HasMatchingCreationTime(
+        GitProcessIdentity process,
+        long? trackedCreationTimeUtcFileTime) =>
+        process.CreationTimeUtcFileTime is { } processCreationTime
+        && trackedCreationTimeUtcFileTime is { } trackedCreationTime
+        && processCreationTime == trackedCreationTime;
+
+    private static long? TryGetProcessCreationTimeUtcFileTime(uint processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(checked((int)processId));
+            return process.StartTime.ToUniversalTime().ToFileTimeUtc();
+        }
+        catch
+        {
+            // Unknown process identity is kept as an untracked owner for fail-closed behavior.
+            return null;
         }
     }
 
@@ -412,5 +573,52 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         ref FileDispositionInformation information, uint bufferSize);
 }
 
-internal sealed record GitProcessScan(bool Succeeded, IReadOnlyList<GitProcessIdentity> Processes, string? FailureReason);
-internal sealed record GitProcessIdentity(uint ProcessId, string Name);
+internal sealed record GitProcessScan(
+    bool Succeeded,
+    IReadOnlyList<GitProcessIdentity> Processes,
+    string? FailureReason);
+internal sealed class GitLockCleanupSnapshot(
+    GitProcessScan processScan,
+    IReadOnlyDictionary<string, GitLockCandidateSnapshot> candidateFiles) : IDisposable
+{
+    public GitProcessScan ProcessScan { get; } = processScan;
+    public IReadOnlyDictionary<string, GitLockCandidateSnapshot> CandidateFiles { get; } = candidateFiles;
+
+    public void Dispose()
+    {
+        foreach (var candidate in CandidateFiles.Values)
+        {
+            candidate.Dispose();
+        }
+    }
+}
+
+internal sealed class GitLockCandidateSnapshot : IDisposable
+{
+    private SafeFileHandle? handle;
+
+    public GitLockCandidateSnapshot(GitLockFileSnapshot? fileSnapshot, string? failureReason)
+    {
+        FileSnapshot = fileSnapshot;
+        FailureReason = failureReason;
+    }
+
+    public GitLockCandidateSnapshot(GitLockFileSnapshot fileSnapshot, SafeFileHandle handle)
+    {
+        FileSnapshot = fileSnapshot;
+        this.handle = handle;
+    }
+
+    public GitLockFileSnapshot? FileSnapshot { get; }
+    public string? FailureReason { get; }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref handle, null)?.Dispose();
+    }
+}
+internal sealed record GitProcessIdentity(
+    uint ProcessId,
+    uint ParentProcessId,
+    string Name,
+    long? CreationTimeUtcFileTime);

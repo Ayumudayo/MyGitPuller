@@ -183,7 +183,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         Assert.Equal(ownerState == GitLockOwnerState.Unknown ? 1L : 0L, result.LockRecoveryMetrics.UnknownOwnerProbes);
         Assert.Equal(1, result.LockRecoveryMetrics.RetainedFiles);
         Assert.Contains(result.Logs, log => log.IsWarning && log.Text.Contains(
-            ownerState == GitLockOwnerState.Active ? "active owner" : "owner state is unknown",
+            ownerState == GitLockOwnerState.Active ? "active Git process may own the lock" : "owner state is unknown",
             StringComparison.Ordinal));
     }
 
@@ -452,68 +452,243 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task WindowsOwnerProbe_RetainsAgedLockWhileRealGitProcessLivesThenCleansItAfterExit()
+    public void WindowsOwnerProbe_RetainsLockWhileAnAppManagedGitCommandUsesTheRepository()
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
-        var repositoryPath = Path.Combine(tempRoot, "live-git-owner");
+        var fixture = CreateRepository();
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "index.lock"), DateTimeOffset.UtcNow.AddHours(-1));
+        var service = new GitLockRecoveryService(new WindowsGitLockOwnerProbe(_ => new GitProcessScan(true, [], null)));
+        var options = new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) };
+        var activeResult = new RepoResult();
+
+        using (ActiveGitProcessRegistry.Register(fixture.RepositoryPath, Environment.ProcessId))
+        {
+            service.Cleanup(fixture.RepositoryPath, options, activeResult);
+        }
+
+        Assert.True(File.Exists(lockPath));
+        Assert.Equal(1, activeResult.LockRecoveryMetrics.ActiveOwnerProbes);
+        Assert.Equal(1, activeResult.LockRecoveryMetrics.RetainedFiles);
+        Assert.Contains(activeResult.Logs, log => log.IsWarning && log.Text.Contains("app-managed Git command", StringComparison.Ordinal));
+
+        var exitedResult = new RepoResult();
+        service.Cleanup(fixture.RepositoryPath, options, exitedResult);
+
+        Assert.False(File.Exists(lockPath));
+        Assert.Equal(1, exitedResult.LockRecoveryMetrics.DeletionLeasesAcquired);
+        Assert.Equal(1, exitedResult.LockRecoveryMetrics.DeleteSuccesses);
+        Assert.Equal(0, exitedResult.LockRecoveryMetrics.RetainedFiles);
+    }
+
+    [Fact]
+    public void WindowsOwnerProbe_ReusesOneProcessSnapshotForMultipleLockFilesInACleanupPass()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var fixture = CreateRepository();
+        var firstLock = CreateLock(Path.Combine(fixture.GitDirectory, "index.lock"), DateTimeOffset.UtcNow.AddHours(-1));
+        var secondLock = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "stale.lock"), DateTimeOffset.UtcNow.AddHours(-1));
+        var processSnapshotCalls = 0;
+        var probe = new WindowsGitLockOwnerProbe(_ =>
+        {
+            processSnapshotCalls++;
+            return new GitProcessScan(true, [], null);
+        });
+        var service = new GitLockRecoveryService(probe);
+        var result = new RepoResult();
+
+        service.Cleanup(fixture.RepositoryPath, new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) }, result);
+
+        Assert.Equal(1, processSnapshotCalls);
+        Assert.False(File.Exists(firstLock));
+        Assert.False(File.Exists(secondLock));
+        Assert.Equal(2, result.LockRecoveryMetrics.DeletionLeasesAcquired);
+        Assert.Equal(2, result.LockRecoveryMetrics.DeleteSuccesses);
+    }
+
+    [Fact]
+    public void WindowsOwnerProbe_RetainsLockReplacedAfterBatchedSnapshot()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var fixture = CreateRepository();
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "replaced-after-snapshot.lock"), DateTimeOffset.UtcNow.AddMinutes(-20));
+        var probe = new WindowsGitLockOwnerProbe(_ =>
+        {
+            File.Delete(lockPath);
+            File.WriteAllText(lockPath, "replacement created after the file snapshot");
+            File.SetLastWriteTimeUtc(lockPath, DateTimeOffset.UtcNow.AddMinutes(-20).UtcDateTime);
+            return new GitProcessScan(true, [], null);
+        });
+        var service = new GitLockRecoveryService(probe);
+        var result = new RepoResult();
+
+        service.Cleanup(
+            fixture.RepositoryPath,
+            new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) },
+            result,
+            GitLockCleanupContext.ObservedGitLockFailure);
+
+        Assert.True(File.Exists(lockPath));
+        Assert.Equal(1, result.LockRecoveryMetrics.UnknownOwnerProbes);
+        Assert.Equal(1, result.LockRecoveryMetrics.RetainedFiles);
+        Assert.Contains(result.Logs, log => log.IsWarning && log.Text.Contains("lock path was replaced", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ProcessScan_ExcludesDescendantsOfTrackedGitRootsButKeepsExternalGitTree()
+    {
+        var processes = new GitProcessIdentity[]
+        {
+            new(100, 1, "git.exe", 1_000),
+            new(101, 100, "git-remote-https.exe", 2_000),
+            new(102, 101, "git.exe", 3_000),
+            new(200, 1, "git.exe", 4_000),
+            new(201, 200, "git-remote-https.exe", 5_000),
+            new(300, 100, "notepad.exe", 2_000)
+        };
+        var trackedRoots = new ActiveGitProcessRegistry.ActiveGitProcess[]
+        {
+            new(@"C:\repos\tracked", 100, 1_000)
+        };
+
+        var untrackedGitProcesses = WindowsGitLockOwnerProbe.FindUntrackedGitProcesses(
+            processes,
+            trackedRoots,
+            @"C:\repos\tracked\");
+
+        Assert.Equal([200u, 201u], untrackedGitProcesses.Select(process => process.ProcessId));
+
+        var crossRepositoryGitProcesses = WindowsGitLockOwnerProbe.FindUntrackedGitProcesses(
+            processes,
+            trackedRoots,
+            @"C:\repos\other");
+        Assert.Equal([100u, 101u, 102u, 200u, 201u], crossRepositoryGitProcesses.Select(process => process.ProcessId));
+    }
+
+    [Fact]
+    public void ProcessScan_DoesNotTreatReusedParentPidAsAnAppOwnedDescendant()
+    {
+        var processes = new GitProcessIdentity[]
+        {
+            new(100, 1, "git.exe", 5_000),
+            new(101, 100, "git-remote-https.exe", 3_000)
+        };
+        var trackedRoots = new ActiveGitProcessRegistry.ActiveGitProcess[]
+        {
+            new(@"C:\repos\tracked", 100, 1_000)
+        };
+
+        var untrackedGitProcesses = WindowsGitLockOwnerProbe.FindUntrackedGitProcesses(
+            processes,
+            trackedRoots,
+            @"C:\repos\tracked");
+
+        Assert.Equal([100u, 101u], untrackedGitProcesses.Select(process => process.ProcessId));
+    }
+
+    [Fact]
+    public void ProcessScan_DoesNotExcludeGitTreeRegisteredFromAnAncestorContainerDirectory()
+    {
+        var processes = new GitProcessIdentity[]
+        {
+            new(100, 1, "git.exe", 1_000),
+            new(101, 100, "git-remote-https.exe", 2_000)
+        };
+        var trackedRoots = new ActiveGitProcessRegistry.ActiveGitProcess[]
+        {
+            new(@"C:\repos", 100, 1_000)
+        };
+
+        var untrackedGitProcesses = WindowsGitLockOwnerProbe.FindUntrackedGitProcesses(
+            processes,
+            trackedRoots,
+            @"C:\repos\sibling-checkout");
+
+        Assert.Equal([100u, 101u], untrackedGitProcesses.Select(process => process.ProcessId));
+    }
+
+    [Fact]
+    public async Task WindowsOwnerProbe_UsesExactGitLockHandleToRetainActiveOwnerAndRecoverOrphan()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var repositoryPath = Path.Combine(tempRoot, "git-ref-lock-owner");
         Directory.CreateDirectory(repositoryPath);
         await RunGitCommandAsync(repositoryPath, "init", "--quiet");
+        await RunGitCommandAsync(
+            repositoryPath,
+            "-c", "user.name=Lock Recovery Test",
+            "-c", "user.email=lock-recovery@example.invalid",
+            "commit", "--allow-empty", "-m", "seed");
+        var commit = (await RunGitCommandAsync(repositoryPath, "rev-parse", "HEAD")).Trim();
+        Assert.False(string.IsNullOrWhiteSpace(commit));
 
-        var gitProcess = StartGitCatFileBatch(repositoryPath);
+        var lockPath = Path.Combine(repositoryPath, ".git", "refs", "tags", "active-owner.lock");
+        var holder = await StartGitUpdateRefWhilePreparedAsync(repositoryPath, commit, lockPath);
+        var observedProcesses = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses(repositoryPath);
+        Assert.True(observedProcesses.Succeeded, observedProcesses.FailureReason);
+        Assert.Contains(observedProcesses.Processes, process => process.ProcessId == unchecked((uint)holder.Process.Id));
+
+        var probe = new WindowsGitLockOwnerProbe(_ =>
+        {
+            var processScan = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses(repositoryPath);
+            return processScan.Succeeded
+                ? new GitProcessScan(
+                    true,
+                    processScan.Processes
+                        .Where(process => process.ProcessId == unchecked((uint)holder.Process.Id))
+                        .ToArray(),
+                    null)
+                : processScan;
+        });
+        var service = new GitLockRecoveryService(probe);
+        var options = new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) };
         try
         {
-            var observed = await WaitForProductionGitProcessAsync(gitProcess.Process.Id);
-            Assert.True(observed.Succeeded, observed.FailureReason);
-            Assert.Contains(observed.Processes, process => process.ProcessId == unchecked((uint)gitProcess.Process.Id));
-
-            var lockPath = CreateLock(
-                Path.Combine(repositoryPath, ".git", "index.lock"),
-                DateTimeOffset.UtcNow.AddHours(-1));
-            var testProcessIdentity = new GitProcessIdentity(
-                unchecked((uint)gitProcess.Process.Id),
-                "git.exe");
-            var probe = new WindowsGitLockOwnerProbe(() =>
-            {
-                gitProcess.Process.Refresh();
-                return gitProcess.Process.HasExited
-                    ? new GitProcessScan(true, [], null)
-                    : new GitProcessScan(true, [testProcessIdentity], null);
-            });
-            var service = new GitLockRecoveryService(probe);
-            var options = new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) };
-            var liveResult = new RepoResult();
-
-            service.Cleanup(repositoryPath, options, liveResult);
+            var activeResult = new RepoResult();
+            service.Cleanup(repositoryPath, options, activeResult, GitLockCleanupContext.ObservedGitLockFailure);
 
             Assert.True(File.Exists(lockPath));
-            Assert.Equal(1, liveResult.LockRecoveryMetrics.ActiveOwnerProbes);
-            Assert.Equal(1, liveResult.LockRecoveryMetrics.RetainedFiles);
-            Assert.Contains(liveResult.Logs, log => log.IsWarning && log.Text.Contains("active owner", StringComparison.Ordinal));
+            Assert.Equal(1, activeResult.LockRecoveryMetrics.ActiveOwnerProbes);
+            Assert.Equal(1, activeResult.LockRecoveryMetrics.RetainedFiles);
+            Assert.Contains(activeResult.Logs, log => log.IsWarning && log.Text.Contains("active Git process may own the lock", StringComparison.Ordinal));
 
-            await StopGitProcessAsync(gitProcess);
-            var exitedResult = new RepoResult();
+            TryKillProcessTree(holder.Process);
+            Assert.True(holder.Process.WaitForExit(10_000), "The blocked git update-ref process did not exit after termination.");
+            await Task.WhenAll(holder.StandardOutput, holder.StandardError).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(File.Exists(lockPath), "The terminated Git process should leave its in-progress lock file for recovery.");
 
-            service.Cleanup(repositoryPath, options, exitedResult);
+            var recoveredResult = new RepoResult();
+            service.Cleanup(repositoryPath, options, recoveredResult, GitLockCleanupContext.ObservedGitLockFailure);
 
             Assert.False(File.Exists(lockPath));
-            Assert.Equal(1, exitedResult.LockRecoveryMetrics.DeletionLeasesAcquired);
-            Assert.Equal(1, exitedResult.LockRecoveryMetrics.DeleteSuccesses);
-            Assert.Equal(0, exitedResult.LockRecoveryMetrics.RetainedFiles);
+            Assert.Equal(1, recoveredResult.LockRecoveryMetrics.DeletionLeasesAcquired);
+            Assert.Equal(1, recoveredResult.LockRecoveryMetrics.DeleteSuccesses);
+            Assert.Equal(0, recoveredResult.LockRecoveryMetrics.RetainedFiles);
         }
         finally
         {
-            try
+            if (!holder.Process.HasExited)
             {
-                await StopGitProcessAsync(gitProcess);
+                TryKillProcessTree(holder.Process);
+                holder.Process.WaitForExit(10_000);
             }
-            finally
-            {
-                gitProcess.Process.Dispose();
-            }
+
+            holder.Process.Dispose();
         }
     }
 
@@ -572,7 +747,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         return path;
     }
 
-    private static async Task RunGitCommandAsync(string workingDirectory, params string[] arguments)
+    private static async Task<string> RunGitCommandAsync(string workingDirectory, params string[] arguments)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -611,84 +786,72 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
 
         var output = await standardOutput;
         var error = await standardError;
-        Assert.True(process.ExitCode == 0, $"git init failed with exit code {process.ExitCode}. stdout: {output} stderr: {error}");
+        Assert.True(process.ExitCode == 0, $"Git command '{string.Join(' ', arguments)}' failed with exit code {process.ExitCode}. stdout: {output} stderr: {error}");
+        return output;
     }
 
-    private static GitBatchProcess StartGitCatFileBatch(string workingDirectory)
+    private static async Task<GitLockProcess> StartGitUpdateRefWhilePreparedAsync(
+        string workingDirectory,
+        string targetCommit,
+        string lockPath)
     {
+        var gitDirectory = Path.Combine(workingDirectory, ".git");
+        var readyPath = Path.Combine(gitDirectory, "lock-owner-hook-ready");
+        var hookPath = Path.Combine(gitDirectory, "hooks", "reference-transaction");
+        File.WriteAllText(
+            hookPath,
+            "#!/bin/sh\n"
+            + "if [ \"$1\" = prepared ]; then\n"
+            + "  printf ready > .git/lock-owner-hook-ready\n"
+            + "  while [ ! -f .git/lock-owner-hook-release ]; do sleep 0.05; done\n"
+            + "fi\n");
+
         var startInfo = new ProcessStartInfo
         {
             FileName = "git",
             WorkingDirectory = workingDirectory,
             UseShellExecute = false,
-            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true
         };
-        startInfo.ArgumentList.Add("cat-file");
-        startInfo.ArgumentList.Add("--batch");
+        startInfo.ArgumentList.Add("update-ref");
+        startInfo.ArgumentList.Add("refs/tags/active-owner");
+        startInfo.ArgumentList.Add(targetCommit);
 
         var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start git.exe cat-file --batch.");
-        return new GitBatchProcess(
+            ?? throw new InvalidOperationException("Could not start git.exe update-ref for the lock-owner test.");
+        var holder = new GitLockProcess(
             process,
             process.StandardOutput.ReadToEndAsync(),
             process.StandardError.ReadToEndAsync());
-    }
-
-    private static async Task<GitProcessScan> WaitForProductionGitProcessAsync(int processId)
-    {
         var deadline = DateTime.UtcNow.AddSeconds(15);
-        GitProcessScan? latestScan = null;
         while (DateTime.UtcNow < deadline)
         {
-            latestScan = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses();
-            if (!latestScan.Succeeded)
+            if (File.Exists(readyPath) && File.Exists(lockPath))
             {
-                return latestScan;
+                return holder;
             }
 
-            if (latestScan.Processes.Any(process => process.ProcessId == unchecked((uint)processId)))
+            if (process.HasExited)
             {
-                return latestScan;
+                break;
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(100));
+            await Task.Delay(TimeSpan.FromMilliseconds(50));
         }
 
-        return latestScan ?? new GitProcessScan(false, [], "No process snapshot was obtained.");
-    }
-
-    private static async Task StopGitProcessAsync(GitBatchProcess gitProcess)
-    {
-        var process = gitProcess.Process;
         if (!process.HasExited)
         {
-            try
-            {
-                process.StandardInput.Close();
-            }
-            catch (InvalidOperationException)
-            {
-                // The process may exit between the check and closing stdin.
-            }
-            catch (IOException)
-            {
-                // Closing standard input can race process shutdown.
-            }
-        }
-
-        if (!process.WaitForExit(10_000))
-        {
             TryKillProcessTree(process);
-            if (!process.WaitForExit(10_000))
-            {
-                throw new TimeoutException("git cat-file --batch did not exit after shutdown and process-tree termination.");
-            }
+            process.WaitForExit(10_000);
         }
 
-        await Task.WhenAll(gitProcess.StandardOutput, gitProcess.StandardError).WaitAsync(TimeSpan.FromSeconds(10));
+        var output = await holder.StandardOutput.WaitAsync(TimeSpan.FromSeconds(10));
+        var error = await holder.StandardError.WaitAsync(TimeSpan.FromSeconds(10));
+        process.Dispose();
+        throw new InvalidOperationException(
+            $"git update-ref did not hold its reference lock before the deadline. stdout: {output} stderr: {error}");
     }
 
     private static void TryKillProcessTree(Process process)
@@ -708,7 +871,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         }
     }
 
-    private sealed record GitBatchProcess(Process Process, Task<string> StandardOutput, Task<string> StandardError);
+    private sealed record GitLockProcess(Process Process, Task<string> StandardOutput, Task<string> StandardError);
 
     private static void CreateGitAdminDirectory(string gitDirectory)
     {
