@@ -13,7 +13,8 @@ internal enum GitLockOwnerState
 internal enum GitLockCleanupContext
 {
     Proactive,
-    ObservedGitLockFailure
+    ObservedGitLockFailure,
+    TimedOutGitProcessTreeExited
 }
 
 internal sealed record GitLockOwnerAssessment(
@@ -59,7 +60,7 @@ internal sealed class GitLockRecoveryService
 {
     private readonly IGitLockOwnerProbe ownerProbe;
     private readonly Func<DateTimeOffset> utcNow;
-    private readonly bool supportsRecentObservedFailureCleanup;
+    private readonly bool supportsRecentOrphanCleanup;
 
     public GitLockRecoveryService()
         : this(OperatingSystem.IsWindows() ? new WindowsGitLockOwnerProbe() : new FailClosedGitLockOwnerProbe(), () => DateTimeOffset.UtcNow)
@@ -69,13 +70,13 @@ internal sealed class GitLockRecoveryService
     internal GitLockRecoveryService(
         IGitLockOwnerProbe ownerProbe,
         Func<DateTimeOffset>? utcNow = null,
-        bool? supportsRecentObservedFailureCleanup = null)
+        bool? supportsRecentOrphanCleanup = null)
     {
         this.ownerProbe = ownerProbe ?? throw new ArgumentNullException(nameof(ownerProbe));
         this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         // Default construction only enables recent-lock inspection for the validated Windows owner probe.
         // The override is an internal seam for exercising the lease/metadata contract deterministically.
-        this.supportsRecentObservedFailureCleanup = supportsRecentObservedFailureCleanup
+        this.supportsRecentOrphanCleanup = supportsRecentOrphanCleanup
             ?? (OperatingSystem.IsWindows() && ownerProbe is WindowsGitLockOwnerProbe);
     }
 
@@ -130,14 +131,18 @@ internal sealed class GitLockRecoveryService
                     }
 
                     var age = utcNow() - new DateTimeOffset(before.LastWriteTimeUtc, TimeSpan.Zero);
-                    var mayInspectRecentOrphan = context == GitLockCleanupContext.ObservedGitLockFailure
-                        && supportsRecentObservedFailureCleanup;
+                    var mayInspectRecentOrphan = (context is GitLockCleanupContext.ObservedGitLockFailure
+                        or GitLockCleanupContext.TimedOutGitProcessTreeExited)
+                        && supportsRecentOrphanCleanup;
                     if (age < options.StaleGitLockAge && !mayInspectRecentOrphan)
                     {
                         result?.LockRecoveryMetrics.RecordAgeGatedSkip();
-                        var recentLockExplanation = context == GitLockCleanupContext.ObservedGitLockFailure
-                            ? "Recent-orphan recovery requires a validated Windows owner probe and exclusive deletion lease. No owner check was performed."
-                            : "No owner check was performed.";
+                        var recentLockExplanation = context switch
+                        {
+                            GitLockCleanupContext.ObservedGitLockFailure => "Recent-lock recovery after an observed Git lock failure requires a validated Windows owner probe and exclusive deletion lease. No owner check was performed.",
+                            GitLockCleanupContext.TimedOutGitProcessTreeExited => "Recent-lock recovery after a timed out Git command requires confirmed process-tree exit, a validated Windows owner probe, and an exclusive deletion lease. No owner check was performed.",
+                            _ => "No owner check was performed."
+                        };
                         AddWarning(result,
                             $"Retained recent Git lock file ({FormatAge(age)} old; configured minimum age {FormatAge(options.StaleGitLockAge)}): {lockPath}. {recentLockExplanation}");
                         continue;

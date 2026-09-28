@@ -58,7 +58,10 @@ internal sealed class GitFetchRetryWorkflow
             var assessment = GitRetryPolicy.Assess(executionResult.Output, executionResult.TimedOut);
             if (executionResult.TimedOut)
             {
-                lockRecoveryService.Cleanup(workingDirectory, options, repositoryResult);
+                var cleanupContext = executionResult.ProcessTermination.ProcessTreeExitConfirmed
+                    ? GitLockCleanupContext.TimedOutGitProcessTreeExited
+                    : GitLockCleanupContext.Proactive;
+                lockRecoveryService.Cleanup(workingDirectory, options, repositoryResult, cleanupContext);
             }
 
             if (assessment.SshRewriteEligible && !usingHttpsRewrite)

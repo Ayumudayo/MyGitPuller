@@ -125,7 +125,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         var lockRecovery = new GitLockRecoveryService(
             probe,
             () => now,
-            supportsRecentObservedFailureCleanup: true);
+            supportsRecentOrphanCleanup: true);
         var attempt = 0;
         var executor = new SequencedExecutor(request =>
             ++attempt == 1
@@ -152,6 +152,75 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         Assert.Contains(repositoryResult.Logs, log => log.Text.Contains("race-free deletion lease was held", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void FetchWorkflow_ConfirmedTimeoutCanRemoveRecentOrphanBeforeRetry()
+    {
+        var fixture = CreateRepository();
+        var now = DateTimeOffset.UtcNow;
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "fetch-created.lock"), now.AddSeconds(-2));
+        var probe = new RecordingOwnerProbe(path => new GitLockOwnerAssessment(
+            GitLockOwnerState.ExclusiveDeletionLeaseAcquired,
+            new FakeDeletionLease(path),
+            "The fake lease confirms no owner and protects deletion."));
+        var lockRecovery = new GitLockRecoveryService(
+            probe,
+            () => now,
+            supportsRecentOrphanCleanup: true);
+        var attempt = 0;
+        var executor = new SequencedExecutor(_ =>
+            ++attempt == 1
+                ? CreateTimeoutExecutionResult("fatal: fetch timed out", processTreeExited: true)
+                : CreateExecutionResult(0, string.Empty));
+        var gateway = new GitCommandGateway(executor, lockRecovery);
+        var fetchWorkflow = new GitFetchRetryWorkflow(gateway, lockRecovery, (_, _) => { });
+        var repositoryResult = new RepoResult { Path = fixture.RepositoryPath, Name = "repo" };
+
+        var (exitCode, _) = fetchWorkflow.RunFetchWithRetryPolicy(
+            fixture.RepositoryPath,
+            "fetch --prune",
+            GitCommandCategory.Fetch,
+            new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) },
+            repositoryResult,
+            CancellationToken.None);
+
+        Assert.Equal(0, exitCode);
+        Assert.Equal(2, executor.Requests.Count);
+        Assert.False(File.Exists(lockPath));
+        Assert.Equal(lockPath, Assert.Single(probe.Paths));
+        Assert.Equal(1, repositoryResult.LockRecoveryMetrics.DeletionLeasesAcquired);
+        Assert.Equal(1, repositoryResult.LockRecoveryMetrics.DeleteSuccesses);
+        Assert.Equal(0, repositoryResult.LockRecoveryMetrics.AgeGatedSkips);
+    }
+
+    [Fact]
+    public void FetchWorkflow_UnconfirmedTimeoutNeverProbesOrDeletesRecentLock()
+    {
+        var fixture = CreateRepository();
+        var now = DateTimeOffset.UtcNow;
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "unconfirmed-timeout.lock"), now.AddSeconds(-2));
+        var probe = new RecordingOwnerProbe(_ => throw new InvalidOperationException("Unconfirmed timeout must not probe ownership."));
+        var lockRecovery = new GitLockRecoveryService(
+            probe,
+            () => now,
+            supportsRecentOrphanCleanup: true);
+        var executor = new SequencedExecutor(_ =>
+            CreateTimeoutExecutionResult("fatal: fetch timed out", processTreeExited: false));
+        var gateway = new GitCommandGateway(executor, lockRecovery);
+        var fetchWorkflow = new GitFetchRetryWorkflow(gateway, lockRecovery, (_, _) => { });
+
+        Assert.Throws<GitProcessTreeUnconfirmedException>(() => fetchWorkflow.RunFetchWithRetryPolicy(
+            fixture.RepositoryPath,
+            "fetch --prune",
+            GitCommandCategory.Fetch,
+            new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) },
+            new RepoResult { Path = fixture.RepositoryPath, Name = "repo" },
+            CancellationToken.None));
+
+        Assert.Single(executor.Requests);
+        Assert.True(File.Exists(lockPath));
+        Assert.Empty(probe.Paths);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -169,7 +238,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         var service = new GitLockRecoveryService(
             probe,
             () => now,
-            supportsRecentObservedFailureCleanup: true);
+            supportsRecentOrphanCleanup: true);
 
         service.Cleanup(
             fixture.RepositoryPath,
@@ -198,7 +267,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         var service = new GitLockRecoveryService(
             probe,
             () => now,
-            supportsRecentObservedFailureCleanup: true);
+            supportsRecentOrphanCleanup: true);
 
         service.Cleanup(
             fixture.RepositoryPath,
@@ -244,7 +313,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         var now = DateTimeOffset.UtcNow;
         var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "index.lock"), now.AddSeconds(-2));
         var probe = new RecordingOwnerProbe(_ => throw new InvalidOperationException("Proactive age gate should run before owner probing."));
-        var lockRecovery = new GitLockRecoveryService(probe, () => now, supportsRecentObservedFailureCleanup: true);
+        var lockRecovery = new GitLockRecoveryService(probe, () => now, supportsRecentOrphanCleanup: true);
         var attempt = 0;
         var executor = new SequencedExecutor(request =>
             ++attempt == 1
@@ -1222,6 +1291,26 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
             Elapsed = TimeSpan.Zero,
             ProcessStarted = true,
             Outcome = succeeded ? GitCommandOutcome.Success : GitCommandOutcome.Failure
+        };
+    }
+
+    private static GitCommandExecutionResult CreateTimeoutExecutionResult(
+        string output,
+        bool processTreeExited)
+    {
+        var result = CreateExecutionResult(-1, output);
+        return result with
+        {
+            TimedOut = true,
+            Outcome = GitCommandOutcome.Timeout,
+            ProcessTermination = new ProcessTerminationResult(
+                TerminationRequested: true,
+                RootProcessExitConfirmed: true,
+                ProcessTreeExitConfirmed: processTreeExited,
+                ConfirmationFailureReason: processTreeExited ? null : "Timed-out process tree exit was not confirmed.")
+            {
+                ConfirmationAttempted = true
+            }
         };
     }
 

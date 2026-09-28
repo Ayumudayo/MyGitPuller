@@ -110,7 +110,7 @@ public sealed class GitPullerFetchRetryTests : IDisposable
         var lockRecoveryService = new GitLockRecoveryService(
             ownerProbe,
             () => DateTimeOffset.UtcNow,
-            supportsRecentObservedFailureCleanup: true);
+            supportsRecentOrphanCleanup: true);
         var runner = CreateRunner(executor, backoffs, lockRecoveryService);
 
         var result = await runner.RunRepositoryAsync(runRequest, fixture.Repository.Path, progress: null, CancellationToken.None);
