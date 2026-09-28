@@ -124,6 +124,7 @@ internal sealed class GitCommandExecutor : IGitCommandExecutor
                     var outputDrainFailure = string.Join(Environment.NewLine,
                         "Git exited, but redirected output did not reach EOF within the post-exit drain period.",
                         $"Output drain limit: {GitProcessOutputDrain.PostExitGracePeriod.TotalSeconds:0} seconds.",
+                        "The Job Object had reported no active processes before this output-drain check.",
                         $"Standard output complete: {stdout.IsCompleted}.",
                         $"Standard error complete: {stderr.IsCompleted}.",
                         "The process tree is treated as unconfirmed; no repository follow-up should run.");

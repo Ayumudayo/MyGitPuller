@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using GitPuller;
@@ -28,6 +29,48 @@ public sealed class GitProcessLauncherTests : IDisposable
         Assert.True(process.WaitForTreeExit(TimeSpan.FromSeconds(5), out var reason), reason);
         Assert.Equal(0, process.ExitCode);
         Assert.Contains("git version", await process.StandardOutput, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void WindowsJobLauncher_ConcurrentShortGitCommandsDrainBothOutputPipes()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const int commandCount = 10;
+        var executor = new GitCommandExecutor();
+        var results = new ConcurrentBag<GitCommandExecutionResult>();
+
+        Parallel.For(
+            0,
+            commandCount,
+            new ParallelOptions { MaxDegreeOfParallelism = commandCount },
+            index =>
+            {
+                var request = GitCommandRequest.Structured(
+                    tempRoot,
+                    ["--version"],
+                    standardInput: null,
+                    timeoutMilliseconds: 10_000,
+                    GitCommandCategory.Inventory,
+                    logicalOperationId: $"concurrent-short-command-{index}",
+                    commandAttemptId: $"concurrent-short-command-attempt-{index}",
+                    attemptNumber: 1,
+                    CancellationToken.None);
+                results.Add(executor.Execute(request));
+            });
+
+        Assert.Equal(commandCount, results.Count);
+        Assert.All(results, result =>
+        {
+            Assert.Equal(GitCommandOutcome.Success, result.Outcome);
+            Assert.Equal(0, result.ExitCode);
+            Assert.True(result.ProcessTermination.RootProcessExitConfirmed);
+            Assert.True(result.ProcessTermination.ProcessTreeExitConfirmed);
+            Assert.Contains("git version", result.StandardOutput, StringComparison.OrdinalIgnoreCase);
+        });
     }
 
     [Fact]
@@ -137,7 +180,9 @@ public sealed class GitProcessLauncherTests : IDisposable
             waitForExit: _ => true,
             terminate: UnconfirmedTermination,
             standardOutput: neverDraining,
-            standardError: neverDraining));
+            standardError: neverDraining,
+            waitForTreeExit: true,
+            supportsProcessTreeConfirmation: true));
         var executor = new GitCommandExecutor(processLauncher: launcher);
         var backoffs = new List<int>();
         var runner = new GitPullerRunner(
@@ -153,6 +198,7 @@ public sealed class GitProcessLauncherTests : IDisposable
         Assert.Single(ownerProbe.LockPaths); // Startup inspection only; undrained output blocks cleanup.
         Assert.True(File.Exists(lockPath));
         Assert.Contains(result.Logs, log => log.IsError && log.Text.Contains("process tree", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(result.Logs, log => log.IsError && log.Text.Contains("Job Object had reported no active processes", StringComparison.Ordinal));
         Assert.Single(result.Operations);
         Assert.True(result.Operations[0].RootProcessExitConfirmed);
         Assert.True(result.Operations[0].ProcessTreeConfirmationAttempted);
@@ -405,17 +451,23 @@ public sealed class GitProcessLauncherTests : IDisposable
     {
         private readonly Func<int, bool> waitForExit;
         private readonly Func<ProcessTerminationResult> terminate;
+        private readonly bool waitForTreeExit;
+        private readonly bool supportsProcessTreeConfirmation;
 
         public FakeGitProcessSession(
             Func<int, bool> waitForExit,
             Func<ProcessTerminationResult> terminate,
             Task<string>? standardOutput = null,
-            Task<string>? standardError = null)
+            Task<string>? standardError = null,
+            bool waitForTreeExit = false,
+            bool supportsProcessTreeConfirmation = false)
         {
             this.waitForExit = waitForExit;
             this.terminate = terminate;
             StandardOutput = standardOutput ?? Task.FromResult(string.Empty);
             StandardError = standardError ?? Task.FromResult(string.Empty);
+            this.waitForTreeExit = waitForTreeExit;
+            this.supportsProcessTreeConfirmation = supportsProcessTreeConfirmation;
         }
 
         public Task<string> StandardOutput { get; }
@@ -435,11 +487,11 @@ public sealed class GitProcessLauncherTests : IDisposable
 
         public bool WaitForTreeExit(TimeSpan timeout, out string? failureReason)
         {
-            failureReason = "Fake session does not report tree completion.";
-            return false;
+            failureReason = waitForTreeExit ? null : "Fake session does not report tree completion.";
+            return waitForTreeExit;
         }
 
-        public bool SupportsProcessTreeConfirmation => false;
+        public bool SupportsProcessTreeConfirmation => supportsProcessTreeConfirmation;
 
         public ProcessTerminationResult TerminateAndConfirm(TimeSpan waitTimeout)
         {
