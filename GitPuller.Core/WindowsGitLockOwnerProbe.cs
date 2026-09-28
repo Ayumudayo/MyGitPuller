@@ -252,9 +252,13 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         }
     }
 
-    // A tracked process tree is only considered app-owned for the repository associated with
-    // its root. Git hooks can launch helpers against another checkout, so descendants of roots
-    // registered for a different repository must remain conservative blockers.
+    // Concurrent workers may run Git in unrelated checkouts while this repository's locks are
+    // being inspected. Their registered trees should not globally block lock recovery. Keep a
+    // tracked root whose working directory is a parent/container of the target (for example,
+    // a clone started from the target's parent) conservative, because that command may still
+    // be operating on this repository. Same-repository activity is checked separately, and the
+    // deletion lease pins the candidate file identity through removal; it does not replace the
+    // process-owner check for an already open Git lock.
     internal static GitProcessScan EnumerateUntrackedGitProcesses(string repoPath)
     {
         SafeFileHandle snapshot;
@@ -325,7 +329,9 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             .GroupBy(process => process.ProcessId)
             .ToDictionary(group => group.Key, group => group.First());
         var trackedRoots = trackedRootProcesses
-            .Where(root => ActiveGitProcessRegistry.IsRepositoryAncestorOfWorkingDirectory(repoPath, root.WorkingDirectory))
+            .Where(root =>
+                ActiveGitProcessRegistry.IsRepositoryAncestorOfWorkingDirectory(repoPath, root.WorkingDirectory)
+                || !ActiveGitProcessRegistry.PathsOverlap(repoPath, root.WorkingDirectory))
             .GroupBy(process => unchecked((uint)process.ProcessId))
             .ToDictionary(group => group.Key, group => group.First());
         var untracked = new List<GitProcessIdentity>();

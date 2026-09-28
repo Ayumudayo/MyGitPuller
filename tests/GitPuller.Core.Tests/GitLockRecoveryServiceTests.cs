@@ -546,7 +546,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
     }
 
     [Fact]
-    public void ProcessScan_ExcludesDescendantsOfTrackedGitRootsButKeepsExternalGitTree()
+    public void ProcessScan_ExcludesTrackedTreesFromOtherCheckoutsButKeepsExternalGitTree()
     {
         var processes = new GitProcessIdentity[]
         {
@@ -573,7 +573,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
             processes,
             trackedRoots,
             @"C:\repos\other");
-        Assert.Equal([100u, 101u, 102u, 200u, 201u], crossRepositoryGitProcesses.Select(process => process.ProcessId));
+        Assert.Equal([200u, 201u], crossRepositoryGitProcesses.Select(process => process.ProcessId));
     }
 
     [Fact]
