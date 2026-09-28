@@ -169,6 +169,13 @@ public static class GitPullerReportWriter
         reportBuilder.AppendLine($"- Wall-clock Elapsed: {runResult.Elapsed.TotalSeconds:F2}s");
         reportBuilder.AppendLine();
 
+        if (orderedResults.Any(result => result.LockRecoveryMetrics.ScanPasses > 0))
+        {
+            reportBuilder.AppendLine(
+                "Note: Lock-recovery counters are cumulative across scan passes. `Retained Files` counts retention decisions, not the final on-disk count; a later pass may delete a previously retained path.");
+            reportBuilder.AppendLine();
+        }
+
         AppendRepositoryInventoryResolutionMetrics(reportBuilder, runResult.InventoryResolutionMetrics);
         var scanMetrics = runResult.InventoryResolutionMetrics?.Outcome == RepositoryInventoryResolutionOutcome.CacheHit
             ? null

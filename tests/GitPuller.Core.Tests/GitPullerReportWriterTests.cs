@@ -203,6 +203,10 @@ public sealed class GitPullerReportWriterTests : IDisposable
         Assert.Contains("active=1; unknown=1; deletion-lease=1", summary, StringComparison.Ordinal);
         Assert.Contains("- Delete Successes: 1", summary, StringComparison.Ordinal);
         Assert.Contains("- Retained Files: 1", summary, StringComparison.Ordinal);
+        Assert.Contains(
+            "`Retained Files` counts retention decisions, not the final on-disk count; a later pass may delete a previously retained path.",
+            report,
+            StringComparison.Ordinal);
         Assert.Contains("- Incomplete Scan Diagnostics: 2", summary, StringComparison.Ordinal);
         Assert.DoesNotContain(runResult.RepositoryResults[0].Path, summary, StringComparison.OrdinalIgnoreCase);
     }
