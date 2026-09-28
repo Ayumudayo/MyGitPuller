@@ -17,7 +17,7 @@ internal readonly record struct CoalescingProgressSnapshot(
     long DispatcherRejections,
     long Drains);
 
-internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
+internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>, IDisposable
 {
     private readonly object gate = new();
     private readonly ConcurrentQueue<QueueItem> queue = new();
@@ -34,6 +34,7 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
     private long drainCount;
     private bool terminalQueued;
     private Exception? dispatcherUnavailable;
+    private Task? stopTask;
 
     public CoalescingProgress(
         IViewModelDispatcher dispatcher,
@@ -114,18 +115,30 @@ internal sealed class CoalescingProgress : IProgress<GitPullerProgressEvent>
         TaskCompletionSource completion;
         lock (gate)
         {
+            if (stopTask is not null)
+            {
+                return stopTask;
+            }
+
             terminalQueued = true;
             if (dispatcherUnavailable is not null)
             {
-                return Task.CompletedTask;
+                stopTask = Task.CompletedTask;
+                return stopTask;
             }
 
             completion = NewCompletionSource();
+            stopTask = completion.Task;
             queue.Enqueue(new BarrierItem(completion, FailOnDispatcherUnavailable: false));
         }
 
         ScheduleDrain();
         return completion.Task;
+    }
+
+    public void Dispose()
+    {
+        MarkDispatcherUnavailable(new OperationCanceledException("The run workflow was disposed."));
     }
 
     private void ScheduleDrain()

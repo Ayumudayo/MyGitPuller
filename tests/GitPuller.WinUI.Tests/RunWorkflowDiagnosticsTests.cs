@@ -192,6 +192,70 @@ public sealed class RunWorkflowDiagnosticsTests
     }
 
     [Fact]
+    public async Task DisposeAsync_WhenCompletionBarrierIsPending_PersistsCanceledFinalState()
+    {
+        var host = new FakeRunWorkflowHost();
+        var store = new InMemoryRunStateStore();
+        var dispatcher = new QueuedDispatcher();
+        var syncService = new FakeSyncService
+        {
+            RunAllAsyncHandler = (_, progress, _) =>
+            {
+                progress?.Report(GitPullerProgressEvent.RunStarted(0));
+                return Task.FromResult(new GitPullerRunResult());
+            }
+        };
+        var workflow = new RunWorkflow(host, syncService, dispatcher, store);
+
+        var runTask = workflow.RunSyncAsync(
+            _ => Task.FromResult(CreateRequest()),
+            CancellationToken.None);
+        await dispatcher.ActionQueued.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.False(runTask.IsCompleted);
+        await workflow.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+        dispatcher.DrainAll();
+
+        Assert.Equal("Sync was canceled.", Assert.Single(host.FailureMessages));
+        Assert.True(Assert.Single(host.FailureWasCanceled));
+        Assert.Equal(PersistedRunStatus.Canceled, store.SavedStates[^1].Status);
+        Assert.Equal("Sync was canceled.", store.SavedStates[^1].ErrorMessage);
+    }
+
+    [Fact]
+    public async Task RunSyncAsync_WhenStopBarrierApplyFails_StillPersistsOriginalFailure()
+    {
+        var host = new FakeRunWorkflowHost
+        {
+            ProgressApplyException = new InvalidOperationException("progress apply failed")
+        };
+        var store = new InMemoryRunStateStore();
+        var dispatcher = new QueuedDispatcher();
+        var syncService = new FakeSyncService
+        {
+            RunAllAsyncHandler = (_, progress, _) =>
+            {
+                progress?.Report(GitPullerProgressEvent.RunStarted(0));
+                return Task.FromException<GitPullerRunResult>(new IOException("original sync failure"));
+            }
+        };
+        await using var workflow = new RunWorkflow(host, syncService, dispatcher, store);
+
+        var runTask = workflow.RunSyncAsync(
+            _ => Task.FromResult(CreateRequest()),
+            CancellationToken.None);
+        await dispatcher.ActionQueued.WaitAsync(TimeSpan.FromSeconds(2));
+        dispatcher.DrainAll();
+        await runTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("original sync failure", Assert.Single(host.FailureMessages));
+        Assert.Equal("progress apply failed", workflow.LastProgressFlushError);
+        Assert.Equal(PersistedRunStatus.Failed, store.SavedStates[^1].Status);
+        Assert.Equal("original sync failure", store.SavedStates[^1].ErrorMessage);
+    }
+
+    [Fact]
     public async Task RetrySelectedAsync_WhenDispatcherRejectsResultEnqueue_FailsAndPersistsFinalState()
     {
         var host = new FakeRunWorkflowHost();
@@ -293,6 +357,7 @@ public sealed class RunWorkflowDiagnosticsTests
 
     private sealed class FakeRunWorkflowHost : IRunWorkflowHost
     {
+        public Exception? ProgressApplyException { get; init; }
         public List<string> FailureMessages { get; } = [];
         public List<bool> FailureWasCanceled { get; } = [];
         public int FinishRunCallCount { get; private set; }
@@ -322,7 +387,13 @@ public sealed class RunWorkflowDiagnosticsTests
         }
         public void FinishRun(bool flushDeferredNavigation) => FinishRunCallCount++;
         public void SetRepositoryNavigationRefreshDeferred(bool deferred) { }
-        public void SetRunProgress(int completedRepositories, int totalRepositories, string message) { }
+        public void SetRunProgress(int completedRepositories, int totalRepositories, string message)
+        {
+            if (ProgressApplyException is not null)
+            {
+                throw ProgressApplyException;
+            }
+        }
         public void ApplyRepositoryProgressResult(RepoResult result, RepositoryDescriptor? repository) { }
         public void ApplyRepositoryCompletionBatch(IReadOnlyList<GitPullerProgressEvent> completionEvents) { }
         public void ApplyRunCompleted(GitPullerRunResult runResult) => RunCompletedCallCount++;

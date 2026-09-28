@@ -10,6 +10,9 @@ namespace GitPuller_WinUI.ViewModels;
 /// </summary>
 internal sealed class RunWorkflow : IAsyncDisposable
 {
+    private readonly object lifecycleGate = new();
+    private readonly HashSet<CoalescingProgress> activeProgress = [];
+    private readonly CancellationTokenSource lifetimeCancellation = new();
     private readonly IRunWorkflowHost host;
     private readonly IGitPullerSyncService? syncService;
     private readonly IViewModelDispatcher dispatcher;
@@ -19,6 +22,11 @@ internal sealed class RunWorkflow : IAsyncDisposable
     private long nextRunGeneration;
     private RunStateVersion? activeRunStateVersion;
     private bool runCompletionApplied;
+    private bool isDisposing;
+    private int activeOperationCount;
+    private TaskCompletionSource? activeOperationsCompletion;
+    private Task activeOperationsDrained = Task.CompletedTask;
+    private Task? disposeTask;
 
     public RunWorkflow(
         IRunWorkflowHost host,
@@ -38,6 +46,8 @@ internal sealed class RunWorkflow : IAsyncDisposable
     internal CoalescingProgressSnapshot? LastProgressMetrics { get; private set; }
 
     internal string? LastReportFinalizationError { get; private set; }
+
+    internal string? LastProgressFlushError { get; private set; }
 
     public void NotifyLibraryRootChanged() => Interlocked.Increment(ref rootGeneration);
 
@@ -87,15 +97,19 @@ internal sealed class RunWorkflow : IAsyncDisposable
             return;
         }
 
+        using var operation = BeginOperation(cancellationToken);
+        var operationToken = operation.Token;
+
         LastProgressMetrics = null;
         LastReportFinalizationError = null;
+        LastProgressFlushError = null;
         host.PrepareSync();
         RunStateVersion? runStateVersion = null;
         CoalescingProgress? progress = null;
 
         try
         {
-            var request = await loadRequestAsync(cancellationToken);
+            var request = await loadRequestAsync(operationToken);
             runCompletionApplied = false;
             CurrentRunStartedAt = DateTimeOffset.Now;
             host.BeginRun(request.Inventory.Repositories.Count, "Starting sync...");
@@ -106,7 +120,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
             var runResult = await syncService.RunAllAsync(
                 request,
                 progress,
-                cancellationToken);
+                operationToken);
             await progress.CompleteAsync(runResult);
             FinalizeRunReportBestEffort(runResult, progress.MetricsSnapshot);
             await WriteFinalRunStateAsync(
@@ -122,7 +136,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         {
             if (progress is not null)
             {
-                await progress.StopAsync();
+                await StopProgressBestEffortAsync(progress);
             }
 
             host.FailRun("Sync was canceled.", canceled: true);
@@ -136,7 +150,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         {
             if (progress is not null)
             {
-                await progress.StopAsync();
+                await StopProgressBestEffortAsync(progress);
             }
 
             host.FailRun(ex.Message);
@@ -149,7 +163,14 @@ internal sealed class RunWorkflow : IAsyncDisposable
         finally
         {
             LastProgressMetrics = progress?.MetricsSnapshot;
-            host.FinishRun(flushDeferredNavigation: true);
+            try
+            {
+                host.FinishRun(flushDeferredNavigation: true);
+            }
+            finally
+            {
+                RetireProgress(progress);
+            }
         }
     }
 
@@ -164,19 +185,25 @@ internal sealed class RunWorkflow : IAsyncDisposable
             return;
         }
 
+        using var operation = BeginOperation(cancellationToken);
+        var operationToken = operation.Token;
+
         LastProgressMetrics = null;
+        LastProgressFlushError = null;
         CurrentRunStartedAt = DateTimeOffset.Now;
         host.BeginRetry(1, $"Retrying {repositoryName}...");
-        var runStateVersion = await BeginRunStateAsync();
-        var progress = CreateProgress(runStateVersion);
+        RunStateVersion? runStateVersion = null;
+        CoalescingProgress? progress = null;
 
         try
         {
+            runStateVersion = await BeginRunStateAsync();
+            progress = CreateProgress(runStateVersion);
             var retryResult = await syncService.RetryRepositoryAsync(
                 request,
                 repositoryPath,
                 progress,
-                cancellationToken);
+                operationToken);
             await progress.StopAsync();
             await dispatcher.EnqueueAsync(() => host.ApplyRetryCompleted(retryResult));
             await WriteFinalRunStateAsync(
@@ -186,7 +213,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            await progress.StopAsync();
+            await StopProgressBestEffortAsync(progress);
             host.FailRun("Retry was canceled.", canceled: true);
             await WriteFinalRunStateAsync(
                 runStateVersion,
@@ -196,7 +223,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            await progress.StopAsync();
+            await StopProgressBestEffortAsync(progress);
             host.FailRun(ex.Message);
             await WriteFinalRunStateAsync(
                 runStateVersion,
@@ -206,8 +233,15 @@ internal sealed class RunWorkflow : IAsyncDisposable
         }
         finally
         {
-            LastProgressMetrics = progress.MetricsSnapshot;
-            host.FinishRun(flushDeferredNavigation: false);
+            LastProgressMetrics = progress?.MetricsSnapshot;
+            try
+            {
+                host.FinishRun(flushDeferredNavigation: false);
+            }
+            finally
+            {
+                RetireProgress(progress);
+            }
         }
     }
 
@@ -221,7 +255,11 @@ internal sealed class RunWorkflow : IAsyncDisposable
             return;
         }
 
+        using var operation = BeginOperation(cancellationToken);
+        var operationToken = operation.Token;
+
         LastProgressMetrics = null;
+        LastProgressFlushError = null;
         CurrentRunStartedAt = DateTimeOffset.Now;
         host.BeginRetry(targetPaths.Count, $"Retrying {targetPaths.Count} repositories...");
         var runStateVersion = await BeginRunStateAsync();
@@ -235,7 +273,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
                 request,
                 targetPaths,
                 progress,
-                cancellationToken);
+                operationToken);
             await progress.CompleteAsync(runResult);
 
             if (runResult.WasCanceled)
@@ -264,7 +302,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         {
             if (progress is not null)
             {
-                await progress.StopAsync();
+                await StopProgressBestEffortAsync(progress);
             }
 
             host.FailRun("Retry selected was canceled.", canceled: true);
@@ -278,7 +316,7 @@ internal sealed class RunWorkflow : IAsyncDisposable
         {
             if (progress is not null)
             {
-                await progress.StopAsync();
+                await StopProgressBestEffortAsync(progress);
             }
 
             host.FailRun(ex.Message);
@@ -291,7 +329,14 @@ internal sealed class RunWorkflow : IAsyncDisposable
         finally
         {
             LastProgressMetrics = progress?.MetricsSnapshot;
-            host.FinishRun(flushDeferredNavigation: true);
+            try
+            {
+                host.FinishRun(flushDeferredNavigation: true);
+            }
+            finally
+            {
+                RetireProgress(progress);
+            }
         }
     }
 
@@ -301,21 +346,191 @@ internal sealed class RunWorkflow : IAsyncDisposable
         runCompletionApplied = false;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (checkpointWriter is not null)
+        TaskCompletionSource completion;
+        CoalescingProgress[] progressToDispose;
+        Task activeOperations;
+        lock (lifecycleGate)
         {
-            await checkpointWriter.DisposeAsync().ConfigureAwait(false);
+            if (disposeTask is not null)
+            {
+                return new ValueTask(disposeTask);
+            }
+
+            isDisposing = true;
+            progressToDispose = activeProgress.ToArray();
+            activeOperations = activeOperationsDrained;
+            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            disposeTask = completion.Task;
         }
+
+        _ = CompleteDisposeAsync(progressToDispose, activeOperations, completion);
+        return new ValueTask(completion.Task);
     }
 
     private CoalescingProgress CreateProgress(
         RunStateVersion? runStateVersion = null,
         bool applyRunCompletion = true)
     {
-        return new CoalescingProgress(
+        var progress = new CoalescingProgress(
             dispatcher,
             progressEvents => ApplyProgressBatch(progressEvents, runStateVersion, applyRunCompletion));
+        var disposeImmediately = false;
+        lock (lifecycleGate)
+        {
+            if (isDisposing)
+            {
+                disposeImmediately = true;
+            }
+            else
+            {
+                activeProgress.Add(progress);
+            }
+        }
+
+        if (disposeImmediately)
+        {
+            progress.Dispose();
+        }
+
+        return progress;
+    }
+
+    private OperationScope BeginOperation(CancellationToken cancellationToken)
+    {
+        lock (lifecycleGate)
+        {
+            ObjectDisposedException.ThrowIf(isDisposing, this);
+            if (activeOperationCount == 0)
+            {
+                activeOperationsCompletion = new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                activeOperationsDrained = activeOperationsCompletion.Task;
+            }
+
+            activeOperationCount++;
+            try
+            {
+                return new OperationScope(
+                    this,
+                    CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellationToken,
+                        lifetimeCancellation.Token));
+            }
+            catch
+            {
+                EndOperation();
+                throw;
+            }
+        }
+    }
+
+    private void EndOperation()
+    {
+        lock (lifecycleGate)
+        {
+            activeOperationCount--;
+            if (activeOperationCount == 0)
+            {
+                activeOperationsCompletion?.TrySetResult();
+                activeOperationsCompletion = null;
+            }
+        }
+    }
+
+    private async Task CompleteDisposeAsync(
+        IReadOnlyList<CoalescingProgress> progressToDispose,
+        Task activeOperations,
+        TaskCompletionSource completion)
+    {
+        try
+        {
+            try
+            {
+                lifetimeCancellation.Cancel();
+            }
+            catch (AggregateException)
+            {
+                // Continue teardown even if a cancellation callback fails.
+            }
+
+            foreach (var progress in progressToDispose)
+            {
+                progress.Dispose();
+            }
+
+            await activeOperations.ConfigureAwait(false);
+            try
+            {
+                if (checkpointWriter is not null)
+                {
+                    await checkpointWriter.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                lifetimeCancellation.Dispose();
+            }
+
+            completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+    }
+
+    private async Task StopProgressBestEffortAsync(CoalescingProgress? progress)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await progress.StopAsync();
+        }
+        catch (Exception ex)
+        {
+            LastProgressFlushError = ex.Message;
+        }
+    }
+
+    private void RetireProgress(CoalescingProgress? progress)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+
+        lock (lifecycleGate)
+        {
+            activeProgress.Remove(progress);
+        }
+
+        progress.Dispose();
+    }
+
+    private sealed class OperationScope : IDisposable
+    {
+        private RunWorkflow? owner;
+        private CancellationTokenSource? cancellationSource;
+
+        public OperationScope(RunWorkflow owner, CancellationTokenSource cancellationSource)
+        {
+            this.owner = owner;
+            this.cancellationSource = cancellationSource;
+        }
+
+        public CancellationToken Token => cancellationSource?.Token ?? CancellationToken.None;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref cancellationSource, null)?.Dispose();
+            Interlocked.Exchange(ref owner, null)?.EndOperation();
+        }
     }
 
     private void FinalizeRunReportBestEffort(

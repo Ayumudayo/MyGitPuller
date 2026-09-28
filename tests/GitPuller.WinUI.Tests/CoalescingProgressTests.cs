@@ -76,6 +76,31 @@ public sealed class CoalescingProgressTests
     }
 
     [Fact]
+    public async Task Dispose_FailsPendingCompletionAndCompletesStopBarrier()
+    {
+        var dispatcher = new ControlledDispatcher { AcceptEnqueues = true };
+        var applied = new List<GitPullerProgressEvent>();
+        var progress = new CoalescingProgress(dispatcher, batch => applied.AddRange(batch));
+        progress.Report(GitPullerProgressEvent.RunStarted(1));
+        var completion = progress.CompleteAsync(new GitPullerRunResult());
+        var stop = progress.StopAsync();
+
+        progress.Dispose();
+        progress.Dispose();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await completion.WaitAsync(TimeSpan.FromSeconds(2)));
+        await stop.WaitAsync(TimeSpan.FromSeconds(2));
+        await progress.StopAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        dispatcher.DrainAll();
+
+        Assert.Empty(applied);
+        Assert.Equal(
+            new CoalescingProgressSnapshot(1, 2, 0, 0, 2, 0, 1),
+            progress.MetricsSnapshot);
+    }
+
+    [Fact]
     public async Task CompleteAsync_PreservesProgressEventOrderingWhenDispatcherAccepts()
     {
         var dispatcher = new ControlledDispatcher { AcceptEnqueues = true };
