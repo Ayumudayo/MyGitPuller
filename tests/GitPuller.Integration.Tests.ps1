@@ -64,6 +64,99 @@ function Assert-Equal {
     }
 }
 
+function Get-GitInstallationRoot {
+    param([string]$ExecutablePath)
+
+    if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
+        return $null
+    }
+
+    try {
+        $normalizedPath = [System.IO.Path]::GetFullPath($ExecutablePath)
+    }
+    catch {
+        return $null
+    }
+
+    foreach ($relativePath in @('cmd\git.exe', 'mingw64\bin\git.exe', 'usr\bin\git.exe')) {
+        $suffix = '\' + $relativePath
+        if ($normalizedPath.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $normalizedPath.Substring(0, $normalizedPath.Length - $suffix.Length)
+        }
+    }
+
+    return $null
+}
+
+function Test-TrustedGitExecutablePath {
+    param([string]$ExecutablePath)
+
+    $imageRoot = Get-GitInstallationRoot $ExecutablePath
+    if ($null -eq $imageRoot) {
+        return $false
+    }
+
+    try {
+        $imageVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExecutablePath)
+        $imageHasGitProduct = $imageVersion.ProductName -ceq 'Git'
+        $imageHasGitDescription = $imageVersion.FileDescription -ceq 'Git for Windows'
+        $imageHasGitCompany = $imageVersion.CompanyName -ceq 'The Git Development Community'
+        if (-not ($imageHasGitProduct -and $imageHasGitDescription -and $imageHasGitCompany)) {
+            return $false
+        }
+
+        foreach ($pathEntry in [Environment]::GetEnvironmentVariable('PATH').Split([System.IO.Path]::PathSeparator, [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $directory = $pathEntry.Trim().Trim('"')
+            $candidate = Join-Path $directory 'git.exe'
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                continue
+            }
+
+            $candidateRoot = Get-GitInstallationRoot $candidate
+            if ($null -eq $candidateRoot) {
+                continue
+            }
+
+            $candidateVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($candidate)
+            $candidateHasGitProduct = $candidateVersion.ProductName -ceq 'Git'
+            $candidateHasGitDescription = $candidateVersion.FileDescription -ceq 'Git for Windows'
+            $candidateHasGitCompany = $candidateVersion.CompanyName -ceq 'The Git Development Community'
+            $candidateMatchesImage = [string]::Equals($candidateRoot, $imageRoot, [System.StringComparison]::OrdinalIgnoreCase)
+            if ($candidateHasGitProduct -and $candidateHasGitDescription -and $candidateHasGitCompany -and $candidateMatchesImage) {
+                return $true
+            }
+        }
+    }
+    catch {
+        return $false
+    }
+
+    return $false
+}
+
+function Test-KnownReadOnlyNoIndexDiffProcess {
+    param([object]$Process)
+
+    $isGitImage = $Process.Name -ceq 'git.exe'
+    $hasCommandLine = -not [string]::IsNullOrWhiteSpace($Process.CommandLine)
+    $hasTrustedImage = Test-TrustedGitExecutablePath $Process.ExecutablePath
+    if (-not ($isGitImage -and $hasCommandLine -and $hasTrustedImage)) {
+        return $false
+    }
+
+    $knownArguments = @(
+        '-c diff.mnemonicPrefix=false',
+        '-c diff.noprefix=false',
+        '-c core.quotePath=false',
+        '-c safe.bareRepository=explicit',
+        '-c core.hooksPath=NUL',
+        '-c core.fsmonitor=',
+        'diff --no-ext-diff --no-textconv --color=never --src-prefix=a/ --dst-prefix=b/ --no-index --raw --numstat -z -- /dev/null -'
+    ) -join ' '
+    $pattern = '^(?:"[^"]*\\git\.exe"|git\.exe|"git"|git) ' + [regex]::Escape($knownArguments) + '$'
+    return [regex]::IsMatch($Process.CommandLine, $pattern)
+}
+
 function Test-LockRecoveryProcessScanIsUncontended {
     param([string]$Phase)
 
@@ -79,10 +172,13 @@ function Test-LockRecoveryProcessScanIsUncontended {
         return $false
     }
 
-    if ($activeGitProcesses.Count -gt 0) {
+    $unclassifiedGitProcesses = @(
+        $activeGitProcesses | Where-Object { -not (Test-KnownReadOnlyNoIndexDiffProcess $_) }
+    )
+    if ($unclassifiedGitProcesses.Count -gt 0) {
         $script:lockRecoveryIntegrationSkipped = $true
-        $processIds = ($activeGitProcesses | ForEach-Object { $_.ProcessId }) -join ', '
-        Write-Warning "$Phase lock-recovery integration check skipped because the global owner probe cannot scope active Git processes to a repository. PIDs: $processIds"
+        $processIds = ($unclassifiedGitProcesses | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Warning "$Phase lock-recovery integration check skipped because active Git processes could not be proven to be the known read-only no-index diff helper. PIDs: $processIds"
         return $false
     }
 

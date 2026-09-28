@@ -44,8 +44,33 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             return Unknown("Safe Git lock ownership inspection is implemented only on Windows.");
         }
 
-        using var cleanupSnapshot = CaptureCleanupSnapshot(repoPath, [lockPath]);
-        return AcquireDeletionLease(repoPath, lockPath, cleanupSnapshot);
+        var cleanupSnapshot = CaptureCleanupSnapshot(repoPath, [lockPath]);
+        try
+        {
+            var assessment = AcquireDeletionLease(repoPath, lockPath, cleanupSnapshot);
+            if (assessment.State != GitLockOwnerState.ExclusiveDeletionLeaseAcquired
+                || assessment.DeletionLease == null)
+            {
+                return assessment;
+            }
+
+            var processIdentityLeases = cleanupSnapshot.ProcessScan.DetachProcessIdentityLeases();
+            if (processIdentityLeases.Count == 0)
+            {
+                return assessment;
+            }
+
+            return assessment with
+            {
+                DeletionLease = new RetainedProcessGitLockDeletionLease(
+                    assessment.DeletionLease,
+                    processIdentityLeases)
+            };
+        }
+        finally
+        {
+            cleanupSnapshot.Dispose();
+        }
     }
 
     internal GitLockCleanupSnapshot CaptureCleanupSnapshot(string repoPath, IReadOnlyCollection<string> lockPaths)
@@ -305,7 +330,7 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
             }
 
             var relevantProcessIds = CollectGitProcessAndAncestorIds(processEntries);
-            var relevantProcesses = processEntries
+            IReadOnlyList<GitProcessIdentity> relevantProcesses = processEntries
                 .Where(process => relevantProcessIds.Contains(process.ProcessId))
                 .Select(process => process with
                 {
@@ -313,7 +338,118 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
                 })
                 .ToArray();
 
-            return new GitProcessScan(true, FindUntrackedGitProcesses(relevantProcesses, trackedRootProcesses, repoPath), null);
+            var gitProcessIds = relevantProcesses
+                .Where(process => IsGitExecutable(process.Name))
+                .Select(process => process.ProcessId)
+                .ToArray();
+            var commandLineSnapshot = WindowsGitProcessCommandLineReader.Read(gitProcessIds);
+            var retainedProcessLeases = new List<IDisposable>();
+            try
+            {
+                relevantProcesses = AttachVerifiedCommandLines(
+                    relevantProcesses,
+                    commandLineSnapshot,
+                    WindowsGitProcessIdentityLease.TryOpen,
+                    imagePath => GitExecutablePathPolicy.IsTrustedImagePath(imagePath),
+                    retainedProcessLeases);
+                return new GitProcessScan(
+                    true,
+                    FindUntrackedGitProcesses(relevantProcesses, trackedRootProcesses, repoPath),
+                    null,
+                    retainedProcessLeases);
+            }
+            catch
+            {
+                DisposeProcessLeases(retainedProcessLeases);
+                throw;
+            }
+        }
+    }
+
+    internal static IReadOnlyList<GitProcessIdentity> AttachVerifiedCommandLines(
+        IReadOnlyCollection<GitProcessIdentity> processes,
+        GitProcessCommandLineSnapshot commandLineSnapshot,
+        Func<uint, IGitProcessIdentityLease?> acquireProcessIdentityLease,
+        Func<string, bool> isTrustedImagePath,
+        List<IDisposable> retainedProcessLeases)
+    {
+        ArgumentNullException.ThrowIfNull(processes);
+        ArgumentNullException.ThrowIfNull(commandLineSnapshot);
+        ArgumentNullException.ThrowIfNull(acquireProcessIdentityLease);
+        ArgumentNullException.ThrowIfNull(isTrustedImagePath);
+        ArgumentNullException.ThrowIfNull(retainedProcessLeases);
+
+        if (!commandLineSnapshot.Succeeded)
+        {
+            return processes.ToArray();
+        }
+
+        var attachedProcesses = new List<GitProcessIdentity>(processes.Count);
+        foreach (var process in processes)
+        {
+            if (!IsGitExecutable(process.Name)
+                || process.CreationTimeUtcFileTime is not { } capturedCreationTime
+                || !commandLineSnapshot.CommandLines.TryGetValue(process.ProcessId, out var commandLine))
+            {
+                attachedProcesses.Add(process);
+                continue;
+            }
+
+            IGitProcessIdentityLease? processLease = null;
+            try
+            {
+                processLease = acquireProcessIdentityLease(process.ProcessId);
+                if (processLease == null
+                    || processLease.CreationTimeUtcFileTime != capturedCreationTime
+                    || !PathsEqual(processLease.ImagePath, commandLine.ExecutablePath)
+                    || !isTrustedImagePath(processLease.ImagePath)
+                    || !ReadOnlyGitDiffProcessPolicy.IsKnownReadOnlyNoIndexDiff(process.Name, commandLine.CommandLine))
+                {
+                    processLease?.Dispose();
+                    attachedProcesses.Add(process);
+                    continue;
+                }
+
+                retainedProcessLeases.Add(processLease);
+                processLease = null;
+                attachedProcesses.Add(process with { IsKnownReadOnlyNoIndexDiff = true });
+            }
+            catch
+            {
+                processLease?.Dispose();
+                attachedProcesses.Add(process);
+            }
+        }
+
+        return attachedProcesses;
+    }
+
+    private static bool PathsEqual(string first, string second)
+    {
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(first),
+                Path.GetFullPath(second),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void DisposeProcessLeases(IEnumerable<IDisposable> leases)
+    {
+        foreach (var lease in leases)
+        {
+            try
+            {
+                lease.Dispose();
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -338,7 +474,9 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
 
         foreach (var process in processes)
         {
-            if (!IsGitExecutable(process.Name) || HasTrackedAncestor(process, byProcessId, trackedRoots))
+            if (!IsGitExecutable(process.Name)
+                || HasTrackedAncestor(process, byProcessId, trackedRoots)
+                || process.IsKnownReadOnlyNoIndexDiff)
             {
                 continue;
             }
@@ -579,10 +717,50 @@ internal sealed class WindowsGitLockOwnerProbe : IGitLockOwnerProbe
         ref FileDispositionInformation information, uint bufferSize);
 }
 
-internal sealed record GitProcessScan(
-    bool Succeeded,
-    IReadOnlyList<GitProcessIdentity> Processes,
-    string? FailureReason);
+internal sealed class GitProcessScan : IDisposable
+{
+    private IReadOnlyList<IDisposable>? processIdentityLeases;
+
+    public GitProcessScan(
+        bool succeeded,
+        IReadOnlyList<GitProcessIdentity> processes,
+        string? failureReason,
+        IReadOnlyList<IDisposable>? processIdentityLeases = null)
+    {
+        Succeeded = succeeded;
+        Processes = processes ?? throw new ArgumentNullException(nameof(processes));
+        FailureReason = failureReason;
+        this.processIdentityLeases = processIdentityLeases;
+    }
+
+    public bool Succeeded { get; }
+    public IReadOnlyList<GitProcessIdentity> Processes { get; }
+    public string? FailureReason { get; }
+
+    internal IReadOnlyList<IDisposable> DetachProcessIdentityLeases()
+    {
+        return Interlocked.Exchange(ref processIdentityLeases, null) ?? Array.Empty<IDisposable>();
+    }
+
+    public void Dispose()
+    {
+        var leases = Interlocked.Exchange(ref processIdentityLeases, null);
+        if (leases != null)
+        {
+            foreach (var lease in leases)
+            {
+                try
+                {
+                    lease.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+}
+
 internal sealed class GitLockCleanupSnapshot(
     GitProcessScan processScan,
     IReadOnlyDictionary<string, GitLockCandidateSnapshot> candidateFiles) : IDisposable
@@ -592,9 +770,16 @@ internal sealed class GitLockCleanupSnapshot(
 
     public void Dispose()
     {
-        foreach (var candidate in CandidateFiles.Values)
+        try
         {
-            candidate.Dispose();
+            foreach (var candidate in CandidateFiles.Values)
+            {
+                candidate.Dispose();
+            }
+        }
+        finally
+        {
+            ProcessScan.Dispose();
         }
     }
 }
@@ -627,4 +812,5 @@ internal sealed record GitProcessIdentity(
     uint ProcessId,
     uint ParentProcessId,
     string Name,
-    long? CreationTimeUtcFileTime);
+    long? CreationTimeUtcFileTime,
+    bool IsKnownReadOnlyNoIndexDiff = false);

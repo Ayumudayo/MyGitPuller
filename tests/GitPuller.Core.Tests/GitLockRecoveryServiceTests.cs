@@ -577,6 +577,218 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
     }
 
     [Fact]
+    public void ProcessScan_ExcludesOnlyExactReadOnlyNoIndexDiffInvocations()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var processes = new GitProcessIdentity[]
+        {
+            new(100, 1, "git.exe", 1_000, true),
+            new(200, 1, "git.exe", 2_000),
+            new(300, 1, "git.exe", 3_000)
+        };
+
+        Assert.True(ReadOnlyGitDiffProcessPolicy.IsKnownReadOnlyNoIndexDiff("git.exe", CreateReadOnlyNoIndexDiffCommandLine()));
+        var unsafeCommandLines = new[]
+        {
+            CreateReadOnlyNoIndexDiffCommandLine().Replace("--no-ext-diff", "--ext-diff", StringComparison.Ordinal),
+            CreateReadOnlyNoIndexDiffCommandLine().Replace("--no-textconv", "--textconv", StringComparison.Ordinal),
+            CreateReadOnlyNoIndexDiffCommandLine().Replace("--no-index", "--output=changed.txt --no-index", StringComparison.Ordinal),
+            CreateReadOnlyNoIndexDiffCommandLine().Replace("-- /dev/null -", "-- /dev/null - extra", StringComparison.Ordinal),
+            CreateReadOnlyNoIndexDiffCommandLine().Replace("-c core.fsmonitor=", "-c core.fsmonitor= -c core.sshCommand=cmd", StringComparison.Ordinal),
+            CreateReadOnlyNoIndexDiffCommandLine().Replace(" diff --", " reset --")
+        };
+        Assert.All(unsafeCommandLines, commandLine =>
+            Assert.False(ReadOnlyGitDiffProcessPolicy.IsKnownReadOnlyNoIndexDiff("git.exe", commandLine)));
+        Assert.False(ReadOnlyGitDiffProcessPolicy.IsKnownReadOnlyNoIndexDiff("other.exe", CreateReadOnlyNoIndexDiffCommandLine()));
+
+        var untrackedGitProcesses = WindowsGitLockOwnerProbe.FindUntrackedGitProcesses(
+            processes,
+            [],
+            tempRoot);
+
+        Assert.Equal([200u, 300u], untrackedGitProcesses.Select(process => process.ProcessId));
+    }
+
+    [Fact]
+    public void ProcessScan_AttachesCommandLineOnlyWhenProcessIdentityIsUnchanged()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var processes = new GitProcessIdentity[]
+        {
+            new(100, 1, "git.exe", 1_000),
+            new(200, 1, "git.exe", 2_000)
+        };
+        var commandLineSnapshot = new GitProcessCommandLineSnapshot(
+            true,
+            new Dictionary<uint, GitProcessCommandLine>
+            {
+                [100] = new GitProcessCommandLine(CreateReadOnlyNoIndexDiffCommandLine(), @"C:\GitRoot\cmd\git.exe"),
+                [200] = new GitProcessCommandLine(CreateReadOnlyNoIndexDiffCommandLine(), @"C:\GitRoot\cmd\git.exe")
+            },
+            null);
+        var acceptedIdentityLease = new TestGitProcessIdentityLease(1_000, @"C:\GitRoot\cmd\git.exe");
+        var reusedIdentityLease = new TestGitProcessIdentityLease(2_001, @"C:\GitRoot\cmd\git.exe");
+        var retainedLeases = new List<IDisposable>();
+
+        var verified = WindowsGitLockOwnerProbe.AttachVerifiedCommandLines(
+            processes,
+            commandLineSnapshot,
+            processId => processId == 100 ? acceptedIdentityLease : reusedIdentityLease,
+            imagePath => imagePath.StartsWith(@"C:\GitRoot\", StringComparison.OrdinalIgnoreCase),
+            retainedLeases);
+        var failedRead = WindowsGitLockOwnerProbe.AttachVerifiedCommandLines(
+            processes,
+            commandLineSnapshot with { Succeeded = false },
+            _ => throw new InvalidOperationException("A failed WMI query must not open process identity leases."),
+            _ => true,
+            []);
+
+        Assert.True(verified.Single(process => process.ProcessId == 100).IsKnownReadOnlyNoIndexDiff);
+        Assert.False(verified.Single(process => process.ProcessId == 200).IsKnownReadOnlyNoIndexDiff);
+        Assert.All(failedRead, process => Assert.False(process.IsKnownReadOnlyNoIndexDiff));
+        Assert.Single(retainedLeases);
+        Assert.True(reusedIdentityLease.IsDisposed);
+        using (new GitProcessScan(true, verified, null, retainedLeases))
+        {
+            Assert.False(acceptedIdentityLease.IsDisposed);
+        }
+
+        Assert.True(acceptedIdentityLease.IsDisposed);
+    }
+
+    [Fact]
+    public void DirectDeletionLease_RetainsProcessIdentityUntilFileLeaseIsDisposed()
+    {
+        var lockPath = CreateLock(Path.Combine(tempRoot, "direct-owner", "index.lock"), DateTimeOffset.UtcNow.AddHours(-1));
+        var processIdentityLease = new TestGitProcessIdentityLease(1_000, @"C:\GitRoot\cmd\git.exe");
+        var deletionLease = new RetainedProcessGitLockDeletionLease(
+            new FakeDeletionLease(lockPath),
+            [processIdentityLease]);
+
+        using (deletionLease)
+        {
+            Assert.True(deletionLease.TryDelete(lockPath, out var failureReason), failureReason);
+            Assert.False(processIdentityLease.IsDisposed);
+        }
+
+        Assert.True(processIdentityLease.IsDisposed);
+    }
+
+    [Fact]
+    public void DirectDeletionLease_DisposesProcessIdentityWhenFileLeaseDisposeThrows()
+    {
+        var processIdentityLease = new TestGitProcessIdentityLease(1_000, @"C:\GitRoot\cmd\git.exe");
+        var deletionLease = new RetainedProcessGitLockDeletionLease(
+            new ThrowingDisposeDeletionLease(),
+            [processIdentityLease]);
+
+        Assert.Throws<InvalidOperationException>(deletionLease.Dispose);
+        Assert.True(processIdentityLease.IsDisposed);
+    }
+
+    [Fact]
+    public void WindowsOwnerProbeDirectLease_TransfersProcessIdentityLeaseToDeletionLease()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var fixture = CreateRepository();
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "index.lock"), DateTimeOffset.UtcNow.AddHours(-1));
+        var processIdentityLease = new TestGitProcessIdentityLease(1_000, @"C:\GitRoot\cmd\git.exe");
+        var ownerProbe = new WindowsGitLockOwnerProbe(_ =>
+            new GitProcessScan(true, [], null, [processIdentityLease]));
+        var assessment = ownerProbe.AcquireDeletionLease(fixture.RepositoryPath, lockPath);
+
+        Assert.Equal(GitLockOwnerState.ExclusiveDeletionLeaseAcquired, assessment.State);
+        Assert.NotNull(assessment.DeletionLease);
+        Assert.False(processIdentityLease.IsDisposed);
+        using (assessment.DeletionLease)
+        {
+            Assert.True(assessment.DeletionLease.TryDelete(lockPath, out var failureReason), failureReason);
+            Assert.False(processIdentityLease.IsDisposed);
+        }
+
+        Assert.True(processIdentityLease.IsDisposed);
+    }
+
+    [Fact]
+    public void GitExecutablePathPolicy_RejectsImageWithoutGitForWindowsMetadata()
+    {
+        var installationRoot = Path.Combine(tempRoot, "Git");
+        var executableDirectory = Path.Combine(installationRoot, "cmd");
+        Directory.CreateDirectory(executableDirectory);
+        var executablePath = Path.Combine(executableDirectory, "git.exe");
+        File.WriteAllText(executablePath, "not a Git executable");
+
+        Assert.False(GitExecutablePathPolicy.IsTrustedImagePath(executablePath, executableDirectory));
+    }
+
+    [Fact]
+    public async Task WindowsProcessScan_ExcludesLiveReadOnlyNoIndexDiffUsingWmiCommandLine()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = tempRoot,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in CreateReadOnlyNoIndexDiffArguments())
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Could not start the read-only Git diff probe process.");
+        var standardOutput = process.StandardOutput.ReadToEndAsync();
+        var standardError = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+            Assert.False(process.HasExited, "The no-index diff probe exited before the process scan could inspect it.");
+
+            using var processScan = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses(tempRoot);
+
+            Assert.True(processScan.Succeeded, processScan.FailureReason);
+            Assert.DoesNotContain(processScan.Processes, candidate => candidate.ProcessId == unchecked((uint)process.Id));
+        }
+        finally
+        {
+            process.StandardInput.Close();
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcessTree(process);
+                await process.WaitForExitAsync();
+            }
+        }
+
+        await Task.WhenAll(standardOutput, standardError);
+    }
+
+    [Fact]
     public void ProcessScan_DoesNotTreatReusedParentPidAsAnAppOwnedDescendant()
     {
         var processes = new GitProcessIdentity[]
@@ -639,7 +851,7 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
 
         var lockPath = Path.Combine(repositoryPath, ".git", "refs", "tags", "active-owner.lock");
         var holder = await StartGitUpdateRefWhilePreparedAsync(repositoryPath, commit, lockPath);
-        var observedProcesses = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses(repositoryPath);
+        using var observedProcesses = WindowsGitLockOwnerProbe.EnumerateUntrackedGitProcesses(repositoryPath);
         Assert.True(observedProcesses.Succeeded, observedProcesses.FailureReason);
         Assert.Contains(observedProcesses.Processes, process => process.ProcessId == unchecked((uint)holder.Process.Id));
 
@@ -788,6 +1000,71 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         var error = await standardError;
         Assert.True(process.ExitCode == 0, $"Git command '{string.Join(' ', arguments)}' failed with exit code {process.ExitCode}. stdout: {output} stderr: {error}");
         return output;
+    }
+
+    private static string CreateReadOnlyNoIndexDiffCommandLine()
+    {
+        return "\"C:\\Program Files\\Git\\cmd\\git.exe\" "
+            + string.Join(' ', CreateReadOnlyNoIndexDiffArguments());
+    }
+
+    private static string[] CreateReadOnlyNoIndexDiffArguments()
+    {
+        return
+        [
+            "-c", "diff.mnemonicPrefix=false",
+            "-c", "diff.noprefix=false",
+            "-c", "core.quotePath=false",
+            "-c", "safe.bareRepository=explicit",
+            "-c", "core.hooksPath=NUL",
+            "-c", "core.fsmonitor=",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--color=never",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-index",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--",
+            "/dev/null",
+            "-"
+        ];
+    }
+
+    private sealed class TestGitProcessIdentityLease(long creationTimeUtcFileTime, string imagePath) : IGitProcessIdentityLease
+    {
+        public long CreationTimeUtcFileTime { get; } = creationTimeUtcFileTime;
+        public string ImagePath { get; } = imagePath;
+        public bool IsDisposed { get; private set; }
+
+        public void Dispose()
+        {
+            IsDisposed = true;
+        }
+    }
+
+    private sealed class ThrowingDisposeDeletionLease : IGitLockDeletionLease
+    {
+        public bool TryGetSnapshot(out GitLockFileSnapshot? snapshot, out string? failureReason)
+        {
+            snapshot = null;
+            failureReason = "Not used by this test.";
+            return false;
+        }
+
+        public bool TryDelete(string lockPath, out string? failureReason)
+        {
+            failureReason = "Not used by this test.";
+            return false;
+        }
+
+        public void Dispose()
+        {
+            throw new InvalidOperationException("Simulated file lease disposal failure.");
+        }
     }
 
     private static async Task<GitLockProcess> StartGitUpdateRefWhilePreparedAsync(
