@@ -540,6 +540,46 @@ public sealed partial class MainPage : Page
         await ShowRemovedRepositoriesDialogAsync();
     }
 
+    private async void RemoveSelectedRepositoryButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ViewModel.CanRemoveSelectedRepository || ViewModel.SelectedResult is not { } repository)
+        {
+            return;
+        }
+
+        var content = new StackPanel
+        {
+            Spacing = 8,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "This moves the repository folder into Removed repositories. You can restore it later; its files will not be deleted.",
+                    TextWrapping = TextWrapping.WrapWholeWords
+                },
+                new TextBlock
+                {
+                    Text = repository.Path,
+                    TextWrapping = TextWrapping.WrapWholeWords
+                }
+            }
+        };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = $"Remove {repository.Name} from this library?",
+            Content = content,
+            PrimaryButtonText = "Move to Removed",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            await ViewModel.RemoveSelectedRepositoryAsync();
+        }
+    }
+
     private async Task ShowRemovedRepositoriesDialogAsync()
     {
         var emptyMessage = new TextBlock

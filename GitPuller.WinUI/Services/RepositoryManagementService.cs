@@ -16,6 +16,11 @@ public interface IRepositoryManagementService
         GitPullerOptions options,
         CancellationToken cancellationToken);
 
+    Task<GitPullerLibraryLoadResult> RemoveRepositoryAsync(
+        string libraryRoot,
+        RepositoryDescriptor repository,
+        CancellationToken cancellationToken);
+
     Task<GitPullerLibraryLoadResult> RestoreRepositoryAsync(
         string libraryRoot,
         RemovedRepositoryRecord removedRepository,
@@ -231,6 +236,61 @@ public sealed class CoreRepositoryManagementService : IRepositoryManagementServi
         }
 
         return CreateLoadResult(config, inventoryCoordinator.CompleteMutation(mutation));
+    }
+
+    public async Task<GitPullerLibraryLoadResult> RemoveRepositoryAsync(
+        string libraryRoot,
+        RepositoryDescriptor repository,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(libraryRoot);
+        ArgumentNullException.ThrowIfNull(repository);
+
+        var config = await configStore.LoadAsync(libraryRoot, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var mutation = inventoryCoordinator.BeginMutation(config.LibraryRoot, repository.Path);
+        RemovedRepositoryRecord removed;
+        try
+        {
+            removed = removalService.RemoveRepository(config, repository);
+        }
+        catch
+        {
+            inventoryCoordinator.AbortMutation(mutation);
+            throw;
+        }
+
+        try
+        {
+            config = await configStore.SaveAsync(config, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception saveException)
+        {
+            Exception? rollbackException = null;
+            try
+            {
+                removalService.RestoreRepository(config, removed);
+            }
+            catch (Exception ex)
+            {
+                rollbackException = ex;
+            }
+
+            inventoryCoordinator.AbortMutation(mutation, markDirty: rollbackException is not null);
+            ThrowIfCompensationFailed(
+                "Repository remove metadata save failed and rollback move also failed.",
+                saveException,
+                rollbackException);
+            throw;
+        }
+
+        var inventory = inventoryCoordinator.TryApplyRemovedRepository(
+            mutation,
+            repository.Path,
+            out var candidate)
+            ? candidate
+            : null;
+        return CreateLoadResult(config, inventory);
     }
 
     public async Task<GitPullerLibraryLoadResult> RestoreRepositoryAsync(

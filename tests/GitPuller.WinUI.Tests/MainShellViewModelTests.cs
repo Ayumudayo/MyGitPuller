@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Reflection;
 using GitPuller;
 using GitPuller_WinUI.Services;
 using GitPuller_WinUI.ViewModels;
@@ -17,6 +18,26 @@ public sealed class MainShellViewModelTests
             () => MainShellViewModel.CreateDefault(dispatcher: null!));
 
         Assert.Equal("dispatcher", exception.ParamName);
+    }
+
+    [Fact]
+    public async Task CreateDefault_SharesOneInventoryCoordinatorBetweenSyncAndManagement()
+    {
+        var viewModel = MainShellViewModel.CreateDefault(ImmediateViewModelDispatcher.Instance);
+        try
+        {
+            var syncService = Assert.IsType<CoreGitPullerSyncService>(GetPrivateField(viewModel, "syncService"));
+            var managementService = Assert.IsType<CoreRepositoryManagementService>(
+                GetPrivateField(viewModel, "repositoryManagementService"));
+            var syncCoordinator = GetPrivateField(syncService, "inventoryCoordinator");
+            var managementCoordinator = GetPrivateField(managementService, "inventoryCoordinator");
+
+            Assert.Same(syncCoordinator, managementCoordinator);
+        }
+        finally
+        {
+            await viewModel.DisposeAsync();
+        }
     }
 
     [Fact]
@@ -235,6 +256,61 @@ public sealed class MainShellViewModelTests
     }
 
     [Fact]
+    public async Task RepositoryProjection_CombinesTreeFilterSearchAndRetrySelection()
+    {
+        var retryRepository = Descriptor("Plugins/Group", "NeedleRetry");
+        var warningRepository = Descriptor("Plugins/Group", "NeedleWarning");
+        var otherCategoryRepository = Descriptor("Plugins/Other", "NeedleOtherCategory");
+        var otherNameRepository = Descriptor("Plugins/Group", "OtherName");
+        var syncService = new FakeGitPullerSyncService(LoadResult(
+            new GitPullerOptions(),
+            [retryRepository, warningRepository, otherCategoryRepository, otherNameRepository],
+            ["Plugins", "Plugins/Group", "Plugins/Other"]));
+        IReadOnlyCollection<string>? retriedPaths = null;
+        syncService.RetryRepositoriesAsyncHandler = (_, paths, _, _) =>
+        {
+            retriedPaths = paths.ToArray();
+            return Task.FromResult(new GitPullerRunResult { RepositoryResults = [] });
+        };
+        var viewModel = new MainShellViewModel(TestRoot, syncService);
+        await viewModel.InitializeAsync();
+
+        viewModel.RepositoryResults.Add(Result(
+            retryRepository.Name,
+            RepositoryResultStatus.Failed,
+            Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error),
+            retryRepository.Category));
+        viewModel.RepositoryResults.Add(Result(
+            warningRepository.Name,
+            RepositoryResultStatus.Warning,
+            Diagnostic(RetryPolicy.BlockedUntilAction, DiagnosticSeverity.Warning),
+            warningRepository.Category));
+        viewModel.RepositoryResults.Add(Result(
+            otherCategoryRepository.Name,
+            RepositoryResultStatus.Failed,
+            Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error),
+            otherCategoryRepository.Category));
+        viewModel.RepositoryResults.Add(Result(
+            otherNameRepository.Name,
+            RepositoryResultStatus.Failed,
+            Diagnostic(RetryPolicy.Recommended, DiagnosticSeverity.Error),
+            otherNameRepository.Category));
+
+        SetRequiredPropertyValue(viewModel, "SelectedFolderNode", FindTreeNode(viewModel, "Plugins/Group"));
+        viewModel.SelectedResultFilter = RepositoryResultFilter.Retryable;
+        viewModel.RepositorySearchText = "needle";
+        viewModel.ClearSelectedRetryableIssues();
+        viewModel.SetRetryIssueSelected(retryRepository.Path, selected: true);
+
+        Assert.Equal("Plugins/Group", viewModel.SelectedCategoryName);
+        Assert.Equal([retryRepository.Name], viewModel.VisibleResults.Select(result => result.Name).ToArray());
+        Assert.Equal(1, viewModel.SelectedRetryIssueCount);
+        await viewModel.RetrySelectedIssuesAsync();
+
+        Assert.Equal([retryRepository.Path], retriedPaths);
+    }
+
+    [Fact]
     public void VisibleResults_ReusesCachedProjectionUntilFiltersOrResultsChange()
     {
         var viewModel = CreateViewModel(
@@ -439,6 +515,9 @@ public sealed class MainShellViewModelTests
         Assert.DoesNotContain("<ColumnDefinition Width=\"48\" />", resultTableHeader, StringComparison.Ordinal);
         Assert.Contains("RetryIssueCheckBox", xaml, StringComparison.Ordinal);
         Assert.Contains("RetryIssueSelectorHost", xaml, StringComparison.Ordinal);
+        Assert.Contains("Margin=\"6,0,0,0\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"RetryIssueSelectionHighlight\"", xaml, StringComparison.Ordinal);
+        Assert.Contains("IsHitTestVisible=\"False\"", xaml, StringComparison.Ordinal);
         Assert.Contains("GitPullerRetryIssueCheckBoxStyle", xaml, StringComparison.Ordinal);
         Assert.Contains("ControlTemplate TargetType=\"CheckBox\"", retryCheckBoxStyle, StringComparison.Ordinal);
         Assert.Contains("CheckedBox", retryCheckBoxStyle, StringComparison.Ordinal);
@@ -1612,9 +1691,55 @@ public sealed class MainShellViewModelTests
         Assert.Contains("x:Key=\"RemovedRepositoryDialogItemTemplate\"", xaml, StringComparison.Ordinal);
         Assert.Contains("RestoreRemovedRepositoryButton_Click", xaml, StringComparison.Ordinal);
         Assert.Contains("PermanentlyDeleteRemovedRepositoryButton_Click", xaml, StringComparison.Ordinal);
+        Assert.Contains("RemoveSelectedRepositoryButton_Click", xaml, StringComparison.Ordinal);
+        Assert.Contains("CanRemoveSelectedRepository", xaml, StringComparison.Ordinal);
         Assert.Contains("ItemsSource = ViewModel.RemovedRepositories", codeBehind, StringComparison.Ordinal);
+        Assert.Contains("You can restore it later", codeBehind, StringComparison.Ordinal);
         Assert.Contains("RemovedRepositoryDialogList", codeBehind, StringComparison.Ordinal);
         Assert.DoesNotContain("CreateRemovedRepositoryRow", codeBehind, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RemoveSelectedRepository_MovesItToRemovedAndClearsItsResultRow()
+    {
+        var repository = Descriptor("Plugins", "RemoveMe");
+        var repositoryService = new FakeRepositoryManagementService();
+        repositoryService.RemoveHandler = (libraryRoot, actualRepository, _) =>
+        {
+            Assert.Equal(TestRoot, libraryRoot);
+            Assert.Equal(repository, actualRepository);
+            var removed = new RemovedRepositoryRecord
+            {
+                Name = repository.Name,
+                Category = repository.Category,
+                OriginalPath = repository.Path,
+                RemovedPath = Path.Combine(TestRoot, ".mygitpuller", "removed", "Plugins", repository.Name),
+                RemoteUrl = repository.RemoteUrl,
+                RemovedAt = DateTimeOffset.UtcNow
+            };
+            return Task.FromResult(LoadResult(
+                new GitPullerOptions(),
+                [],
+                ["Plugins"],
+                [removed]));
+        };
+        var syncService = new FakeGitPullerSyncService(LoadResult(repository));
+        var viewModel = new MainShellViewModel(
+            TestRoot,
+            syncService,
+            repositoryManagementService: repositoryService);
+        await viewModel.InitializeAsync();
+        viewModel.RepositoryResults.Add(Result(repository.Name, RepositoryResultStatus.Clean));
+
+        Assert.True(viewModel.CanRemoveSelectedRepository);
+        await viewModel.RemoveSelectedRepositoryAsync();
+
+        Assert.Equal(1, repositoryService.RemoveCallCount);
+        Assert.Equal(repository, repositoryService.LastRemovedRepository);
+        Assert.Empty(viewModel.RepositoryResults);
+        Assert.Equal(repository.Name, Assert.Single(viewModel.RemovedRepositories).Name);
+        Assert.False(viewModel.CanRemoveSelectedRepository);
+        Assert.Contains("moved", viewModel.RemovedRepositoryStatusMessage, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -1882,6 +2007,89 @@ public sealed class MainShellViewModelTests
         Assert.Empty(viewModel.RemovedRepositories);
     }
 
+    [Theory]
+    [InlineData("restore")]
+    [InlineData("restore-as")]
+    [InlineData("delete")]
+    [InlineData("remove")]
+    public async Task RemovedRepositoryOperation_WhenGenerationChanges_DoesNotApplyStaleInventory(string operation)
+    {
+        var root = Path.GetFullPath(TestRoot);
+        var removed = RemovedRecord($"Stale{operation}", root);
+        var activeRepository = new RepositoryDescriptor(
+            Path.Combine(root, "Current", "Active"),
+            "Active",
+            "Current",
+            "https://github.com/example/Active.git");
+        var initialLoad = new GitPullerLibraryLoadResult(
+            root,
+            new GitPullerOptions(),
+            new RepositoryInventory(root, [activeRepository]),
+            [removed],
+            ["Current"],
+            new RepositoryInventoryStamp(root, RootGeneration: 7, SnapshotGeneration: 0),
+            new RepositoryScanMetrics());
+        var staleLoad = new GitPullerLibraryLoadResult(
+            root,
+            new GitPullerOptions(),
+            new RepositoryInventory(root, []),
+            [],
+            ["Stale"],
+            new RepositoryInventoryStamp(root, RootGeneration: 8, SnapshotGeneration: 0),
+            new RepositoryScanMetrics());
+        var syncService = new FakeGitPullerSyncService(initialLoad);
+        var repositoryService = new FakeRepositoryManagementService
+        {
+            RemoveHandler = (_, _, _) => Task.FromResult(staleLoad),
+            RestoreHandler = (_, _, _) => Task.FromResult(staleLoad),
+            RestoreAsHandler = (_, _, _, _, _) => Task.FromResult(staleLoad),
+            DeleteHandler = (_, _, _) => Task.FromResult(staleLoad)
+        };
+        var viewModel = new MainShellViewModel(
+            root,
+            syncService,
+            repositoryManagementService: repositoryService);
+        await viewModel.InitializeAsync();
+
+        var removedRepository = Assert.Single(viewModel.RemovedRepositories);
+        if (operation == "remove")
+        {
+            viewModel.RepositoryResults.Add(Result(
+                activeRepository.Name,
+                RepositoryResultStatus.Clean,
+                category: activeRepository.Category,
+                remoteUrl: activeRepository.RemoteUrl));
+        }
+
+        switch (operation)
+        {
+            case "remove":
+                await viewModel.RemoveSelectedRepositoryAsync();
+                break;
+            case "restore":
+                await viewModel.RestoreRemovedRepositoryAsync(removedRepository);
+                break;
+            case "restore-as":
+                await viewModel.RestoreRemovedRepositoryAsAsync(removedRepository, "Stale", "StaleRepo");
+                break;
+            case "delete":
+                await viewModel.PermanentlyDeleteRemovedRepositoryAsync(removedRepository);
+                break;
+            default:
+                throw new Xunit.Sdk.XunitException($"Unexpected operation: {operation}");
+        }
+
+        Assert.Contains(viewModel.Categories, category => category.Name == "Current");
+        Assert.DoesNotContain(viewModel.Categories, category => category.Name == "Stale");
+        Assert.Single(viewModel.RemovedRepositories);
+        Assert.Contains("not applied", viewModel.RemovedRepositoryStatusMessage, StringComparison.OrdinalIgnoreCase);
+        if (operation == "remove")
+        {
+            Assert.Contains(viewModel.RepositoryResults, result => result.Name == activeRepository.Name);
+            Assert.Equal(1, repositoryService.RemoveCallCount);
+        }
+    }
+
     [Fact]
     public async Task RemovedRepositoryActions_ApplyCommittedResult_WhenCancellationArrivesAfterServiceCompletes()
     {
@@ -2123,6 +2331,81 @@ public sealed class MainShellViewModelTests
         Assert.True(Directory.Exists(removed.RemovedPath));
         Assert.False(Directory.Exists(removed.OriginalPath));
         Assert.Single(store.PersistedConfig.RemovedRepositories);
+    }
+
+    [Fact]
+    public async Task CoreRepositoryManagementService_RemoveMovesFolderAndUpdatesInventory()
+    {
+        var libraryRoot = Path.Combine(TestRoot, Guid.NewGuid().ToString("N"));
+        var repository = new RepositoryDescriptor(
+            Path.Combine(libraryRoot, "Plugins", "RemoveMe"),
+            "RemoveMe",
+            "Plugins",
+            "https://github.com/example/RemoveMe.git");
+        CreateRepositoryDirectory(repository.Path);
+        var configStore = new LibraryConfigStore();
+        await configStore.SaveAsync(new LibraryConfig
+        {
+            LibraryRoot = libraryRoot,
+            Categories = ["Plugins"],
+            Repositories =
+            [
+                new LibraryRepositoryConfig
+                {
+                    Name = repository.Name,
+                    Path = repository.Path,
+                    Category = repository.Category,
+                    RemoteUrl = repository.RemoteUrl
+                }
+            ]
+        }, CancellationToken.None);
+        using var service = CoreRepositoryManagementService.CreateIsolated(configStore);
+
+        var result = await service.RemoveRepositoryAsync(libraryRoot, repository, CancellationToken.None);
+
+        Assert.False(Directory.Exists(repository.Path));
+        Assert.True(Directory.Exists(Path.Combine(libraryRoot, ".mygitpuller", "removed", "Plugins", "RemoveMe")));
+        Assert.Empty(result.Inventory.Repositories);
+        Assert.Equal(repository.Name, Assert.Single(result.RemovedRepositories).Name);
+    }
+
+    [Fact]
+    public async Task CoreRepositoryManagementService_RemoveRollsBackMove_WhenConfigSaveFails()
+    {
+        var libraryRoot = Path.Combine(TestRoot, Guid.NewGuid().ToString("N"));
+        var repository = new RepositoryDescriptor(
+            Path.Combine(libraryRoot, "Plugins", "RemoveRollback"),
+            "RemoveRollback",
+            "Plugins",
+            "https://github.com/example/RemoveRollback.git");
+        CreateRepositoryDirectory(repository.Path);
+        var store = new FailingRepositoryManagementConfigStore(new LibraryConfig
+        {
+            LibraryRoot = libraryRoot,
+            Categories = ["Plugins"],
+            Repositories =
+            [
+                new LibraryRepositoryConfig
+                {
+                    Name = repository.Name,
+                    Path = repository.Path,
+                    Category = repository.Category,
+                    RemoteUrl = repository.RemoteUrl
+                }
+            ]
+        })
+        {
+            ThrowOnSave = true
+        };
+        using var service = CoreRepositoryManagementService.CreateIsolated(store);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RemoveRepositoryAsync(libraryRoot, repository, CancellationToken.None));
+
+        Assert.True(Directory.Exists(repository.Path));
+        Assert.False(Directory.Exists(Path.Combine(libraryRoot, ".mygitpuller", "removed", "Plugins", repository.Name)));
+        Assert.Single(store.PersistedConfig.Repositories);
+        Assert.Empty(store.PersistedConfig.RemovedRepositories);
     }
 
     [Fact]
@@ -4688,6 +4971,17 @@ public sealed class MainShellViewModelTests
             .ToArray();
     }
 
+    private static object GetPrivateField(object instance, string fieldName)
+    {
+        var field = instance.GetType().GetField(
+            fieldName,
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        var value = field.GetValue(instance);
+        Assert.NotNull(value);
+        return value;
+    }
+
     private static T GetRequiredPropertyValue<T>(object instance, string propertyName)
     {
         var property = instance.GetType().GetProperty(propertyName);
@@ -4823,10 +5117,12 @@ public sealed class MainShellViewModelTests
         private int restoreCallCount;
         private int restoreAsCallCount;
         private int deleteCallCount;
+        private int removeCallCount;
 
         public Func<RepositoryAddRequest, RepositoryAddPreview>? PreviewHandler { get; set; }
         public Func<RepositoryAddRequest, GitPullerOptions, CancellationToken, Task<RepositoryAddWorkflowResult>>? CloneHandler { get; set; }
         public Func<string, GitPullerOptions, CancellationToken, Task<GitPullerLibraryLoadResult>>? SaveOptionsHandler { get; set; }
+        public Func<string, RepositoryDescriptor, CancellationToken, Task<GitPullerLibraryLoadResult>>? RemoveHandler { get; set; }
         public Func<string, RemovedRepositoryRecord, CancellationToken, Task<GitPullerLibraryLoadResult>>? RestoreHandler { get; set; }
         public Func<string, RemovedRepositoryRecord, string, string, CancellationToken, Task<GitPullerLibraryLoadResult>>? RestoreAsHandler { get; set; }
         public Func<string, RemovedRepositoryRecord, CancellationToken, Task<GitPullerLibraryLoadResult>>? DeleteHandler { get; set; }
@@ -4835,6 +5131,8 @@ public sealed class MainShellViewModelTests
         public int RestoreCallCount => restoreCallCount;
         public int RestoreAsCallCount => restoreAsCallCount;
         public int DeleteCallCount => deleteCallCount;
+        public int RemoveCallCount => removeCallCount;
+        public RepositoryDescriptor? LastRemovedRepository { get; private set; }
 
         public RepositoryAddPreview PreviewAddRepository(RepositoryAddRequest request)
         {
@@ -4866,6 +5164,17 @@ public sealed class MainShellViewModelTests
         {
             return SaveOptionsHandler?.Invoke(libraryRoot, options, cancellationToken)
                 ?? Task.FromResult(LoadResult(options, [], ["Plugins", "Tools"]));
+        }
+
+        public Task<GitPullerLibraryLoadResult> RemoveRepositoryAsync(
+            string libraryRoot,
+            RepositoryDescriptor repository,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref removeCallCount);
+            LastRemovedRepository = repository;
+            return RemoveHandler?.Invoke(libraryRoot, repository, cancellationToken)
+                ?? Task.FromResult(LoadResult(new GitPullerOptions(), [], ["Plugins", "Tools"]));
         }
 
         public Task<GitPullerLibraryLoadResult> RestoreRepositoryAsync(

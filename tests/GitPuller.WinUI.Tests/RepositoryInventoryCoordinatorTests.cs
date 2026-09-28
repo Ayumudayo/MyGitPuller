@@ -265,6 +265,57 @@ public sealed class RepositoryInventoryCoordinatorTests
     }
 
     [Fact]
+    public async Task RemoveRepository_UpdatesSharedInventoryWithoutRescanning()
+    {
+        var root = UniquePhysicalRoot("remove-service-delta");
+        var repository = new RepositoryDescriptor(
+            Path.Combine(root, "Plugins", "RemoveMe"),
+            "RemoveMe",
+            "Plugins",
+            "https://example.invalid/RemoveMe.git");
+        Directory.CreateDirectory(repository.Path);
+        var config = new LibraryConfig
+        {
+            LibraryRoot = root,
+            Categories = ["Plugins"],
+            Repositories =
+            [
+                new LibraryRepositoryConfig
+                {
+                    Name = repository.Name,
+                    Path = repository.Path,
+                    Category = repository.Category,
+                    RemoteUrl = repository.RemoteUrl
+                }
+            ]
+        };
+        var store = new RecordingConfigStore(config);
+        var scanner = new FakeInventoryScanner((loaded, _) => new RepositoryScanResult(
+            new RepositoryInventory(loaded.LibraryRoot, [repository]),
+            new RepositoryScanMetrics { RepositoriesFound = 1 }));
+        using var coordinator = CreateCoordinator(scanner, new FakeWatcherFactory());
+        var initial = await coordinator.GetCandidateAsync(
+            config,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.True(coordinator.TryActivate(initial));
+        var service = new CoreRepositoryManagementService(coordinator, store);
+
+        var removed = await service.RemoveRepositoryAsync(root, repository, CancellationToken.None);
+        var cached = await coordinator.GetCandidateAsync(
+            store.Persisted,
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+
+        Assert.False(Directory.Exists(repository.Path));
+        Assert.Empty(removed.Inventory.Repositories);
+        Assert.Equal("winui-management-delta", removed.ScanMetrics?.InventorySource);
+        Assert.Empty(cached.Inventory.Repositories);
+        Assert.Equal(1, scanner.CallCount);
+        TryDelete(root);
+    }
+
+    [Fact]
     public async Task GetCandidateAsync_RunsScannerOnWorkerThread_AndReusesFreshSnapshot()
     {
         var callerThread = Environment.CurrentManagedThreadId;
@@ -866,6 +917,91 @@ public sealed class RepositoryInventoryCoordinatorTests
             IsDirectory: true));
         await coordinator.GetCandidateAsync(config, RepositoryInventoryFreshness.PreferFresh, CancellationToken.None);
         Assert.Equal(2, scanner.CallCount);
+    }
+
+    [Fact]
+    public async Task RemoveMutationDelta_RemovesRepositoryAndCorrelatesWatcherEvents()
+    {
+        var watcherFactory = new FakeWatcherFactory();
+        var scanner = new FakeInventoryScanner((config, _) => Result(config.LibraryRoot, "removed"));
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = UniquePhysicalRoot("remove-mutation");
+        var initial = await coordinator.GetCandidateAsync(
+            Config(root),
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.True(coordinator.TryActivate(initial));
+        var repositoryPath = Path.Combine(root, "removed");
+        var mutation = coordinator.BeginMutation(root, repositoryPath);
+        var watcher = watcherFactory.WatcherFor(root);
+
+        Assert.True(coordinator.TryApplyRemovedRepository(mutation, repositoryPath, out var updated));
+        Assert.Empty(updated!.Inventory.Repositories);
+        Assert.Equal("winui-management-delta", updated.Metrics.InventorySource);
+
+        watcher.Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Deleted,
+            repositoryPath,
+            IsDirectory: true));
+        var cached = await coordinator.GetCandidateAsync(
+            Config(root),
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+
+        Assert.Empty(cached.Inventory.Repositories);
+        Assert.Equal(1, scanner.CallCount);
+        Assert.Equal(updated.Stamp, cached.Stamp);
+        TryDelete(root);
+    }
+
+    [Fact]
+    public async Task DuplicateAndOutOfOrderWatcherEvents_RefreshToOneCurrentSnapshotGeneration()
+    {
+        var watcherFactory = new FakeWatcherFactory();
+        var scanNumber = 0;
+        var scanner = new FakeInventoryScanner((config, _) =>
+            Result(config.LibraryRoot, $"snapshot-{Interlocked.Increment(ref scanNumber)}"));
+        using var coordinator = CreateCoordinator(scanner, watcherFactory);
+        var root = UniquePhysicalRoot("watcher-event-order");
+        var initial = await coordinator.GetCandidateAsync(
+            Config(root),
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.True(coordinator.TryActivate(initial));
+        var watcher = watcherFactory.WatcherFor(root);
+        var earlierPath = Path.Combine(root, "earlier-name");
+        var laterPath = Path.Combine(root, "later-name");
+
+        watcher.Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Renamed,
+            laterPath,
+            earlierPath,
+            IsDirectory: true));
+        watcher.Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Created,
+            laterPath,
+            IsDirectory: true));
+        watcher.Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Deleted,
+            earlierPath,
+            IsDirectory: true));
+        watcher.Raise(new RepositoryWatcherChange(
+            RepositoryWatcherChangeKind.Created,
+            laterPath,
+            IsDirectory: true));
+
+        var refreshed = await coordinator.GetCandidateAsync(
+            Config(root),
+            RepositoryInventoryFreshness.PreferFresh,
+            CancellationToken.None);
+        Assert.True(coordinator.TryActivate(refreshed));
+
+        Assert.Equal(2, scanner.CallCount);
+        Assert.Equal("snapshot-2", Assert.Single(refreshed.Inventory.Repositories).Name);
+        Assert.Equal(initial.Stamp.RootGeneration, refreshed.Stamp.RootGeneration);
+        Assert.True(refreshed.Stamp.SnapshotGeneration > initial.Stamp.SnapshotGeneration);
+        Assert.Equal(refreshed.Stamp, coordinator.ActiveStamp);
+        TryDelete(root);
     }
 
     [Fact]

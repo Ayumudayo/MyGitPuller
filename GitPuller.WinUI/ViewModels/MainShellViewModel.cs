@@ -201,6 +201,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
                 OnPropertyChanged(nameof(CanOpenLibraryFolder));
                 OnPropertyChanged(nameof(LatestReportPath));
                 OnPropertyChanged(nameof(CanOpenLatestReport));
+                OnPropertyChanged(nameof(CanRemoveSelectedRepository));
             }
         }
     }
@@ -248,6 +249,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
                 OnPropertyChanged(nameof(CanAddRepositoryFromUrl));
                 OnPropertyChanged(nameof(CanCloneRepository));
                 OnPropertyChanged(nameof(CanSaveAdvancedOptions));
+                OnPropertyChanged(nameof(CanRemoveSelectedRepository));
                 OnPropertyChanged(nameof(CanChangeLibraryRoot));
                 RaiseRetryIssueSelectionPropertiesChanged();
                 RaiseCommandCanExecuteChanged();
@@ -264,6 +266,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
             {
                 OnPropertyChanged(nameof(CanCloneRepository));
                 OnPropertyChanged(nameof(CanSaveAdvancedOptions));
+                OnPropertyChanged(nameof(CanRemoveSelectedRepository));
                 OnPropertyChanged(nameof(CanRunSync));
                 OnPropertyChanged(nameof(CanChangeLibraryRoot));
                 RaiseCommandCanExecuteChanged();
@@ -498,6 +501,14 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
         && !IsRepositoryManagementBusy
         && repositoryManagementService is not null
         && addRepositoryPreview?.IsValid == true;
+
+    public bool CanRemoveSelectedRepository =>
+        !IsRunning
+        && !IsRepositoryManagementBusy
+        && repositoryManagementService is not null
+        && SelectedResult is { } selectedResult
+        && currentRunRequest?.Inventory.Repositories.Any(repository =>
+            RepositoryResultsState.PathsEqual(repository.Path, selectedResult.Path)) == true;
 
     public int AdvancedWorkers
     {
@@ -972,6 +983,22 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
             removedRepository.Record,
             removedRepository.Name,
             cancellationToken);
+    }
+
+    public async Task RemoveSelectedRepositoryAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CanRemoveSelectedRepository || SelectedResult is not { } selectedResult)
+        {
+            return;
+        }
+
+        var repository = repositoryResultsState.FindRepositoryDescriptor(selectedResult.Path);
+        if (repository is null)
+        {
+            return;
+        }
+
+        await repositoryManagementWorkflow.RemoveRepositoryAsync(repository, cancellationToken);
     }
 
     public Task OpenSelectedRepositoryFolderAsync()
@@ -1607,6 +1634,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
     {
         currentLibraryLoad = loadResult;
         currentRunRequest = loadResult.CreateRunRequest();
+        OnPropertyChanged(nameof(CanRemoveSelectedRepository));
         repositoryNavigationState.SetLibraryLoadResult(loadResult);
         repositoryNavigationState.SetRunRequest(currentRunRequest);
         RebuildRepositoryDescriptorIndex();
@@ -1984,6 +2012,7 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
         OnPropertyChanged(nameof(HasSelectedResult));
         OnPropertyChanged(nameof(CanOpenSelectedRepositoryFolder));
         OnPropertyChanged(nameof(CanOpenSelectedRemote));
+        OnPropertyChanged(nameof(CanRemoveSelectedRepository));
     }
 
     private void RaiseRetryIssueSelectionPropertiesChanged()
@@ -2320,6 +2349,30 @@ public sealed class MainShellViewModel : ObservableObject, IDisposable, IAsyncDi
                 owner.SetRemovedRepositoryStatus(
                     $"{successMessage} The active library changed, so the stale inventory result was not applied.");
             }
+        }
+
+        public void ApplyActiveRepositoryRemovedResult(
+            GitPullerLibraryLoadResult loadResult,
+            string repositoryPath,
+            string successMessage,
+            bool isCurrent)
+        {
+            if (!isCurrent)
+            {
+                owner.SetRemovedRepositoryStatus(
+                    $"{successMessage} The active library changed, so the stale inventory result was not applied.");
+                return;
+            }
+
+            owner.ApplyLibraryLoadResult(loadResult, resetResults: false);
+            var removedResult = owner.RepositoryResults.FirstOrDefault(result =>
+                RepositoryResultsState.PathsEqual(result.Path, repositoryPath));
+            if (removedResult is not null)
+            {
+                owner.RepositoryResults.Remove(removedResult);
+            }
+
+            owner.SetRemovedRepositoryStatus(successMessage);
         }
 
         public void SetRemovedRepositoryError(string message) => owner.SetRemovedRepositoryError(message);

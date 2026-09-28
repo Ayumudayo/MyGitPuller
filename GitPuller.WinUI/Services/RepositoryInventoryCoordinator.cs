@@ -343,6 +343,44 @@ public sealed class RepositoryInventoryCoordinator : IDisposable
         }
     }
 
+    public bool TryApplyRemovedRepository(
+        RepositoryInventoryMutation mutation,
+        string repositoryPath,
+        out RepositoryInventoryCandidate? candidate)
+    {
+        ArgumentNullException.ThrowIfNull(mutation);
+        ArgumentException.ThrowIfNullOrWhiteSpace(repositoryPath);
+
+        lock (gate)
+        {
+            candidate = null;
+            if (disposed
+                || !stateStore.TryGet(NormalizePath(mutation.LibraryRoot), out var state)
+                || !state.GetMutationTracker(timeProvider).TryConsumeActive(mutation.Id)
+                || state.RootGeneration != mutation.Stamp.RootGeneration
+                || state.DirtyGeneration != mutation.Stamp.SnapshotGeneration
+                || state.Snapshot is null
+                || !PathsEqual(state.LibraryRoot, mutation.LibraryRoot))
+            {
+                MarkDirtyUnderLock(mutation.LibraryRoot, RepositoryInventoryInvalidationReason.MutationDeltaFailed);
+                return false;
+            }
+
+            var repositories = state.Snapshot.Repositories
+                .Where(existing => !PathsEqual(existing.Path, repositoryPath))
+                .ToArray();
+            state.Snapshot = new RepositoryInventory(state.LibraryRoot, repositories);
+            state.Metrics = state.Metrics! with
+            {
+                RepositoriesFound = repositories.Length,
+                InventorySource = "winui-management-delta"
+            };
+            state.GetMutationTracker(timeProvider).AddCompletedLease(mutation);
+            candidate = CreateCandidate(state, state.Snapshot, state.Metrics);
+            return true;
+        }
+    }
+
     public RepositoryInventoryCandidate? CompleteMutation(RepositoryInventoryMutation mutation)
     {
         ArgumentNullException.ThrowIfNull(mutation);

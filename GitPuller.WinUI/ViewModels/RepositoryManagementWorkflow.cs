@@ -165,6 +165,18 @@ internal sealed class RepositoryManagementWorkflow
             cancellationToken);
     }
 
+    public Task RemoveRepositoryAsync(
+        RepositoryDescriptor repository,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        return RunRemovedRepositoryOperationAsync(
+            (root, token) => managementService!.RemoveRepositoryAsync(root, repository, token),
+            $"Moved {repository.Name} to removed repositories.",
+            cancellationToken,
+            repository.Path);
+    }
+
     public Task RestoreRepositoryAsAsync(
         RemovedRepositoryRecord removedRepository,
         string repositoryName,
@@ -197,7 +209,8 @@ internal sealed class RepositoryManagementWorkflow
     private async Task RunRemovedRepositoryOperationAsync(
         Func<string, CancellationToken, Task<GitPullerLibraryLoadResult>> operation,
         string successMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? removedRepositoryPath = null)
     {
         if (managementService is null || host.IsRepositoryManagementBusy || !TryBeginOperation())
         {
@@ -212,10 +225,22 @@ internal sealed class RepositoryManagementWorkflow
             try
             {
                 var loadResult = await operation(operationContext.LibraryRoot, cancellationToken).ConfigureAwait(false);
-                await DispatchAsync(() => host.ApplyRemovedRepositoryResult(
-                    loadResult,
-                    successMessage,
-                    host.IsCurrentManagementResult(operationContext, loadResult))).ConfigureAwait(false);
+                var isCurrent = host.IsCurrentManagementResult(operationContext, loadResult);
+                if (removedRepositoryPath is null)
+                {
+                    await DispatchAsync(() => host.ApplyRemovedRepositoryResult(
+                        loadResult,
+                        successMessage,
+                        isCurrent)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await DispatchAsync(() => host.ApplyActiveRepositoryRemovedResult(
+                        loadResult,
+                        removedRepositoryPath,
+                        successMessage,
+                        isCurrent)).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -302,6 +327,11 @@ internal interface IRepositoryManagementWorkflowHost
     void BeginRemovedRepositoryOperation();
     void ApplyRemovedRepositoryResult(
         GitPullerLibraryLoadResult loadResult,
+        string successMessage,
+        bool isCurrent);
+    void ApplyActiveRepositoryRemovedResult(
+        GitPullerLibraryLoadResult loadResult,
+        string repositoryPath,
         string successMessage,
         bool isCurrent);
     void SetRemovedRepositoryError(string message);
