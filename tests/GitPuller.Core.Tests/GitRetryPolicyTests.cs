@@ -32,6 +32,9 @@ public sealed class GitRetryPolicyTests
     [InlineData("fatal: cannot lock ref 'refs/heads/main': is at aaaa but expected bbbb")]
     [InlineData("fatal: another git process seems to be running in this repository")]
     [InlineData("error: could not lock config file .git/config.lock: File exists")]
+    [InlineData("error: fetching ref refs/tags/v1.2.3 failed: reference already exists")]
+    [InlineData("warning: fetch failed\nerror: fetching ref refs/heads/main failed: reference already exists\n")]
+    [InlineData("warning: fetch failed\r\nerror: fetching ref refs/heads/main failed: reference already exists\r\n")]
     public void Assess_PreciseLockEvidence_ReturnsLock(string evidence)
     {
         var assessment = GitRetryPolicy.Assess(evidence, timedOut: false);
@@ -87,6 +90,8 @@ public sealed class GitRetryPolicyTests
     [InlineData("helper executable not found while resolving optional tool")]
     [InlineData("fatal: Could not read from remote repository.")]
     [InlineData("fatal: Not a valid object name refs/remotes/origin/missing")]
+    [InlineData("fatal: reference already exists")]
+    [InlineData("error: update ref refs/heads/main failed: reference already exists")]
     public void Assess_AmbiguousOrBroadPresentationEvidence_RemainsUnknown(string evidence)
     {
         var assessment = GitRetryPolicy.Assess(evidence, timedOut: false);

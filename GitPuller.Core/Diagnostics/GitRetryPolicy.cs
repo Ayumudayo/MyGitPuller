@@ -107,11 +107,22 @@ internal static class GitRetryPolicy
     {
         return Contains(text, "cannot lock ref")
             || Contains(text, "another git process seems to be running")
+            || IsFetchRefAlreadyExistsFailure(text)
             || (Contains(text, ".lock")
                 && (Contains(text, "file exists")
                     || Contains(text, "unable to create")
                     || Contains(text, "cannot lock")
                     || Contains(text, "could not lock")));
+    }
+
+    private static bool IsFetchRefAlreadyExistsFailure(string text)
+    {
+        // Git emits this fetch-specific diagnostic when an existing ref lock prevents an update.
+        // Keep the match narrow so unrelated reference namespace conflicts remain unknown.
+        return Regex.IsMatch(
+            text,
+            @"^[ \t]*error:[ \t]+fetching ref refs/[^\s]+[ \t]+failed:[ \t]+reference already exists[ \t]*\r?$",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant);
     }
 
     private static bool IsTransientTransportFailure(string text)

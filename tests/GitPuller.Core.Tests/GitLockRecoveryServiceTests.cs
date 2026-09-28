@@ -221,6 +221,89 @@ public sealed class GitLockRecoveryServiceTests : IDisposable
         Assert.Empty(probe.Paths);
     }
 
+    [Fact]
+    public void FetchWorkflow_RefAlreadyExistsRechecksOwnerAndDeletesOnlyAfterItExits()
+    {
+        var fixture = CreateRepository();
+        var now = DateTimeOffset.UtcNow;
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "v1.2.3.lock"), now.AddSeconds(-2));
+        var ownerProbeAttempt = 0;
+        var probe = new RecordingOwnerProbe(path =>
+            ++ownerProbeAttempt == 1
+                ? new GitLockOwnerAssessment(GitLockOwnerState.Active, null, "A Git process still owns the lock.")
+                : new GitLockOwnerAssessment(
+                    GitLockOwnerState.ExclusiveDeletionLeaseAcquired,
+                    new FakeDeletionLease(path),
+                    "The owner exited and the exclusive lease pins the orphan lock."));
+        var lockRecovery = new GitLockRecoveryService(
+            probe,
+            () => now,
+            supportsRecentOrphanCleanup: true);
+        const string lockFailure = "error: fetching ref refs/tags/v1.2.3 failed: reference already exists";
+        var attempt = 0;
+        var executor = new SequencedExecutor(_ =>
+            ++attempt < 3
+                ? CreateExecutionResult(1, lockFailure)
+                : CreateExecutionResult(0, string.Empty));
+        var gateway = new GitCommandGateway(executor, lockRecovery);
+        var fetchWorkflow = new GitFetchRetryWorkflow(gateway, lockRecovery, (_, _) => { });
+        var repositoryResult = new RepoResult { Path = fixture.RepositoryPath, Name = "repo" };
+
+        var (exitCode, _) = fetchWorkflow.RunFetchWithRetryPolicy(
+            fixture.RepositoryPath,
+            "fetch --prune",
+            GitCommandCategory.Fetch,
+            new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) },
+            repositoryResult,
+            CancellationToken.None);
+
+        Assert.Equal(0, exitCode);
+        Assert.Equal(3, executor.Requests.Count);
+        Assert.Equal(2, probe.Paths.Count);
+        Assert.All(probe.Paths, path => Assert.Equal(lockPath, path));
+        Assert.False(File.Exists(lockPath));
+        Assert.Equal(1, repositoryResult.LockRecoveryMetrics.ActiveOwnerProbes);
+        Assert.Equal(1, repositoryResult.LockRecoveryMetrics.DeletionLeasesAcquired);
+        Assert.Equal(1, repositoryResult.LockRecoveryMetrics.DeleteSuccesses);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FetchWorkflow_RefAlreadyExistsRetainsLockWhenOwnerCannotBeCleared(bool hasActiveOwner)
+    {
+        var fixture = CreateRepository();
+        var now = DateTimeOffset.UtcNow;
+        var lockPath = CreateLock(Path.Combine(fixture.GitDirectory, "refs", "tags", "v1.2.3.lock"), now.AddSeconds(-2));
+        var ownerState = hasActiveOwner ? GitLockOwnerState.Active : GitLockOwnerState.Unknown;
+        var probe = new RecordingOwnerProbe(_ => new GitLockOwnerAssessment(
+            ownerState,
+            DeletionLease: null,
+            "The owner state is not proven clear."));
+        var lockRecovery = new GitLockRecoveryService(
+            probe,
+            () => now,
+            supportsRecentOrphanCleanup: true);
+        const string lockFailure = "error: fetching ref refs/tags/v1.2.3 failed: reference already exists";
+        var executor = new SequencedExecutor(_ => CreateExecutionResult(1, lockFailure));
+        var gateway = new GitCommandGateway(executor, lockRecovery);
+        var fetchWorkflow = new GitFetchRetryWorkflow(gateway, lockRecovery, (_, _) => { });
+
+        var (exitCode, _) = fetchWorkflow.RunFetchWithRetryPolicy(
+            fixture.RepositoryPath,
+            "fetch --prune",
+            GitCommandCategory.Fetch,
+            new GitPullerOptions { StaleGitLockAge = TimeSpan.FromMinutes(10) },
+            new RepoResult { Path = fixture.RepositoryPath, Name = "repo" },
+            CancellationToken.None);
+
+        Assert.Equal(1, exitCode);
+        Assert.Equal(GitFetchRetryWorkflow.MaxFetchAppInvocations, executor.Requests.Count);
+        Assert.Equal(GitFetchRetryWorkflow.MaxFetchAppInvocations, probe.Paths.Count);
+        Assert.All(probe.Paths, path => Assert.Equal(lockPath, path));
+        Assert.True(File.Exists(lockPath));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
