@@ -8,6 +8,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $projectPath = Join-Path $repoRoot 'GitPuller.csproj'
 $rollbackPreflightScript = Join-Path $repoRoot 'scripts\Test-MyGitPullerRollback.ps1'
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("MyGitPullerTests-" + [System.Guid]::NewGuid().ToString('N'))
+$lockRecoveryIntegrationSkipped = $false
 
 function Invoke-Native {
     param(
@@ -61,6 +62,31 @@ function Assert-Equal {
     if ($Expected.Trim() -ne $Actual.Trim()) {
         throw "$Message`nExpected: $Expected`nActual:   $Actual"
     }
+}
+
+function Test-LockRecoveryProcessScanIsUncontended {
+    param([string]$Phase)
+
+    try {
+        $activeGitProcesses = @(
+            Get-CimInstance Win32_Process -ErrorAction Stop |
+                Where-Object { $_.Name -match '^git(?:\.exe|-)' }
+        )
+    }
+    catch {
+        $script:lockRecoveryIntegrationSkipped = $true
+        Write-Warning "$Phase lock-recovery integration check skipped because active Git processes could not be enumerated."
+        return $false
+    }
+
+    if ($activeGitProcesses.Count -gt 0) {
+        $script:lockRecoveryIntegrationSkipped = $true
+        $processIds = ($activeGitProcesses | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Warning "$Phase lock-recovery integration check skipped because the global owner probe cannot scope active Git processes to a repository. PIDs: $processIds"
+        return $false
+    }
+
+    return $true
 }
 
 try {
@@ -399,9 +425,12 @@ try {
     Set-Content -LiteralPath (Join-Path $repoPath 'main.txt') -Value 'dirty local main' -Encoding UTF8
     Set-Content -LiteralPath (Join-Path $repoPath 'untracked.tmp') -Value 'delete me' -Encoding UTF8
 
+    $canTestAgedLockRecovery = Test-LockRecoveryProcessScanIsUncontended 'Aged-lock'
     $staleIndexLock = Join-Path $repoPath '.git\index.lock'
-    Set-Content -LiteralPath $staleIndexLock -Value 'stale lock' -Encoding UTF8
-    (Get-Item -LiteralPath $staleIndexLock).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    if ($canTestAgedLockRecovery) {
+        Set-Content -LiteralPath $staleIndexLock -Value 'stale lock' -Encoding UTF8
+        (Get-Item -LiteralPath $staleIndexLock).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    }
 
     Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120') $scanRoot | Out-Null
 
@@ -414,14 +443,19 @@ try {
     $mainContent = Get-Content -Raw -LiteralPath (Join-Path $repoPath 'main.txt')
     Assert-Equal 'remote main update' $mainContent 'Dirty tracked worktree content was not reset to the remote main branch.'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoPath 'untracked.tmp'))) 'Untracked worktree file was not removed.'
-    Assert-True (-not (Test-Path -LiteralPath $staleIndexLock)) 'Stale .git/index.lock was not removed.'
-    $freshLock = Join-Path $repoPath '.git\index.lock'
-    Set-Content -LiteralPath $freshLock -Value 'fresh lock' -Encoding UTF8
-    Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120', '--stale-lock-minutes', '999') $scanRoot | Out-Null
-    Assert-True (-not (Test-Path -LiteralPath $freshLock)) 'A recent lock with no active owner was not removed after Git reported a lock conflict.'
-    $observedLockReport = Get-Content -Raw -LiteralPath (Join-Path $scanRoot 'git_update_report.md')
-    Assert-True ($observedLockReport -match 'Age-Gated Skips: 1') 'The preflight scan did not retain the recent lock under its configured age threshold.'
-    Assert-True ($observedLockReport -match 'Removed Git lock file .*race-free deletion lease was held') 'The observed lock-conflict cleanup did not report its verified deletion.'
+    if ($canTestAgedLockRecovery) {
+        Assert-True (-not (Test-Path -LiteralPath $staleIndexLock)) 'Stale .git/index.lock was not removed.'
+    }
+
+    if (Test-LockRecoveryProcessScanIsUncontended 'Observed-failure') {
+        $freshLock = Join-Path $repoPath '.git\index.lock'
+        Set-Content -LiteralPath $freshLock -Value 'fresh lock' -Encoding UTF8
+        Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120', '--stale-lock-minutes', '999') $scanRoot | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $freshLock)) 'A recent lock with no active owner was not removed after Git reported a lock conflict.'
+        $observedLockReport = Get-Content -Raw -LiteralPath (Join-Path $scanRoot 'git_update_report.md')
+        Assert-True ($observedLockReport -match 'Age-Gated Skips: 1') 'The preflight scan did not retain the recent lock under its configured age threshold.'
+        Assert-True ($observedLockReport -match 'Removed Git lock file .*race-free deletion lease was held') 'The observed lock-conflict cleanup did not report its verified deletion.'
+    }
 
     Invoke-Native $gitPullerExe @('--root', $scanRoot, '--rescan', '-w', '1', '-t', '120') $scanRoot | Out-Null
     Start-Sleep -Milliseconds 1100
@@ -679,7 +713,12 @@ try {
     $invalidSummary = Get-Content -Raw -LiteralPath $invalidSummaryPath | ConvertFrom-Json
     Assert-True ($invalidSummary.AppGitInvocationCount -eq 0) 'Git commands ran after malformed config failure.'
 
-    Write-Host 'Integration tests passed.'
+    if ($lockRecoveryIntegrationSkipped) {
+        Write-Warning 'Integration tests passed with one or more lock-recovery CLI checks skipped because the global Git process scan was not uncontended.'
+    }
+    else {
+        Write-Host 'Integration tests passed.'
+    }
 }
 finally {
     if ($KeepTemp) {

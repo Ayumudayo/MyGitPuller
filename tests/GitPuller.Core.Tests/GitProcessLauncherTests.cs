@@ -74,84 +74,13 @@ public sealed class GitProcessLauncherTests : IDisposable
     }
 
     [Fact]
-    public void ManagedFallback_PreservesSuccessfulRootExitWithoutClaimingTreeConfirmation()
+    public void DefaultProcessLauncher_FailsFastOutsideWindows()
     {
-        var executor = new GitCommandExecutor(processLauncher: new ManagedGitProcessLauncher());
-        var request = GitCommandRequest.Structured(
-            tempRoot,
-            ["--version"],
-            standardInput: null,
-            timeoutMilliseconds: 10_000,
-            GitCommandCategory.Inventory,
-            logicalOperationId: "fallback-lifecycle",
-            commandAttemptId: "fallback-attempt",
-            attemptNumber: 1,
-            CancellationToken.None);
+        var exception = Assert.Throws<PlatformNotSupportedException>(
+            () => GitProcessLaunchers.CreateDefault(isWindows: false));
 
-        var result = executor.Execute(request);
-
-        Assert.Equal(GitCommandOutcome.Success, result.Outcome);
-        Assert.True(result.ProcessTermination.RootProcessExitConfirmed);
-        Assert.False(result.ProcessTermination.ProcessTreeExitConfirmed);
-        Assert.False(result.ProcessTermination.ConfirmationAttempted);
-    }
-
-    [Fact]
-    public async Task ManagedGitProcessSessionRootExitWithOpenPipes_DoesNotCompleteOutputTasks()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        var pidFile = Path.Combine(tempRoot, "pipe-holder.pid");
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "/bin/sh",
-            WorkingDirectory = tempRoot,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        startInfo.ArgumentList.Add("-c");
-        startInfo.ArgumentList.Add("sleep 60 & echo $! > \"$GITPULLER_TEST_PID_FILE\"; exit 0");
-        startInfo.Environment["GITPULLER_TEST_PID_FILE"] = pidFile;
-
-        try
-        {
-            using var process = new ManagedGitProcessLauncher().Start(startInfo);
-            Assert.True(process.WaitForExit(5_000));
-            Assert.True(SpinWait.SpinUntil(() => File.Exists(pidFile), TimeSpan.FromSeconds(5)));
-            var outputDrain = Task.WhenAll(process.StandardOutput, process.StandardError);
-            var completedTask = await Task.WhenAny(outputDrain, Task.Delay(TimeSpan.FromMilliseconds(250)));
-            Assert.NotSame(outputDrain, completedTask);
-        }
-        finally
-        {
-            if (File.Exists(pidFile)
-                && int.TryParse(File.ReadAllText(pidFile).Trim(), out var childProcessId))
-            {
-                try
-                {
-                    using var child = Process.GetProcessById(childProcessId);
-                    child.Kill(entireProcessTree: true);
-                    child.WaitForExit(5_000);
-                }
-                catch (ArgumentException)
-                {
-                    // The shell's child already exited.
-                }
-                catch (InvalidOperationException)
-                {
-                    // The shell's child already exited.
-                }
-                catch (System.ComponentModel.Win32Exception)
-                {
-                    // The shell's child already exited between lookup and termination.
-                }
-            }
-        }
+        Assert.Contains("supported on Windows only", exception.Message, StringComparison.Ordinal);
+        Assert.IsType<WindowsJobGitProcessLauncher>(GitProcessLaunchers.CreateDefault(isWindows: true));
     }
 
     [Fact]

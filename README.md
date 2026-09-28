@@ -9,6 +9,7 @@
 - [.NET 8.0 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) 이상 (실행 시)
 - 또는 [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (직접 빌드 시)
 - Git이 설치되어 있고 시스템 PATH에 등록되어 있어야 합니다.
+- CLI와 GUI는 Windows만 지원합니다. CLI는 비-Windows 환경에서 저장소를 스캔하거나 Git을 실행하기 전에 종료합니다.
 - GUI를 빌드하거나 실행하려면 Windows 10 1809 이상, .NET 8 SDK, Windows App SDK/WinUI 3 개발 환경이 필요합니다.
 
 ### 설치 및 실행

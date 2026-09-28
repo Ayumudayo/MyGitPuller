@@ -40,98 +40,27 @@ internal static class GitProcessLaunchers
 {
     public static IGitProcessLauncher CreateDefault()
     {
-        return OperatingSystem.IsWindows()
-            ? new WindowsJobGitProcessLauncher()
-            : new ManagedGitProcessLauncher();
+        return CreateDefault(OperatingSystem.IsWindows());
     }
-}
 
-internal sealed class ManagedGitProcessLauncher : IGitProcessLauncher
-{
-    public IGitProcessSession Start(ProcessStartInfo startInfo)
+    internal static IGitProcessLauncher CreateDefault(bool isWindows)
     {
-        ArgumentNullException.ThrowIfNull(startInfo);
-        var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("The Git process could not be started.");
-        return new ManagedGitProcessSession(process);
+        EnsureSupported(isWindows);
+        return new WindowsJobGitProcessLauncher();
     }
 
-    private sealed class ManagedGitProcessSession : IGitProcessSession
+    internal static void EnsureSupported()
     {
-        private readonly Process process;
-        private readonly Task<string> standardOutput;
-        private readonly Task<string> standardError;
-        private readonly IDisposable processRegistration;
-
-        public ManagedGitProcessSession(Process process)
-        {
-            this.process = process;
-            processRegistration = ActiveGitProcessRegistry.Register(process.StartInfo.WorkingDirectory, process.Id);
-            standardOutput = process.StandardOutput.ReadToEndAsync();
-            standardError = process.StandardError.ReadToEndAsync();
-        }
-
-        public Task<string> StandardOutput => standardOutput;
-        public Task<string> StandardError => standardError;
-        public int ExitCode => process.ExitCode;
-
-        public void WriteStandardInput(string value) => process.StandardInput.Write(value);
-        public void CloseStandardInput() => process.StandardInput.Close();
-        public bool WaitForExit(int timeoutMilliseconds) => process.WaitForExit(timeoutMilliseconds);
-
-        public bool WaitForTreeExit(TimeSpan timeout, out string? failureReason)
-        {
-            failureReason = "This platform has no validated full process-tree exit confirmation.";
-            return false;
-        }
-
-        public bool SupportsProcessTreeConfirmation => false;
-
-        public ProcessTerminationResult TerminateAndConfirm(TimeSpan waitTimeout)
-        {
-            var requested = false;
-            string? reason = null;
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                    requested = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                reason = $"Could not request process-tree termination: {ex.Message}";
-            }
-
-            var rootExited = false;
-            try
-            {
-                rootExited = process.HasExited || process.WaitForExit(ToWaitMilliseconds(waitTimeout));
-            }
-            catch (Exception ex)
-            {
-                reason = AppendReason(reason, $"Could not confirm root-process exit: {ex.Message}");
-            }
-
-            reason = AppendReason(reason, "This platform has no validated full process-tree exit confirmation.");
-            return new ProcessTerminationResult(requested, rootExited, ProcessTreeExitConfirmed: false, reason)
-            {
-                ConfirmationAttempted = true
-            };
-        }
-
-        public void Dispose()
-        {
-            process.Dispose();
-            processRegistration.Dispose();
-        }
+        EnsureSupported(OperatingSystem.IsWindows());
     }
 
-    private static int ToWaitMilliseconds(TimeSpan timeout) => (int)Math.Clamp(timeout.TotalMilliseconds, 0, int.MaxValue);
-
-    private static string AppendReason(string? current, string addition) =>
-        string.IsNullOrWhiteSpace(current) ? addition : $"{current} {addition}";
+    internal static void EnsureSupported(bool isWindows)
+    {
+        if (!isWindows)
+        {
+            throw new PlatformNotSupportedException("GitPuller CLI and Git process management are supported on Windows only.");
+        }
+    }
 }
 
 /// <summary>

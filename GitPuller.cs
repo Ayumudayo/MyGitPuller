@@ -40,6 +40,16 @@ namespace GitPuller
 
         private static int Main(string[] args)
         {
+            try
+            {
+                GitProcessLaunchers.EnsureSupported();
+            }
+            catch (PlatformNotSupportedException exception)
+            {
+                Console.Error.WriteLine(exception.Message);
+                return 1;
+            }
+
             Console.OutputEncoding = Encoding.UTF8;
             Console.InputEncoding = Encoding.UTF8;
 
