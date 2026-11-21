@@ -187,3 +187,46 @@ fn partial_retry_keeps_legacy_counts_and_filters_removed_rows() {
     );
     assert!(round[1].error.is_none());
 }
+
+#[test]
+fn unreadable_history_or_invalid_exclusions_never_replace_config() {
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let cancel = Cancellation::new().unwrap();
+    let mut config = LibraryConfig::load(root).unwrap();
+    assert_eq!(config.default_options.max_degree_of_parallelism, 6);
+    config.excluded_paths = vec!["protected".into()];
+    config.save(&cancel).unwrap();
+    let file = config::state_path(root, "config.json").unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let manifest = config::state_path(root, "rollback-exclusions-v1.json").unwrap();
+    let handle = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&manifest)
+        .unwrap();
+    config.excluded_paths.clear();
+    assert!(config.save(&cancel).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    drop(handle);
+    for invalid in [
+        "./",
+        "A/..",
+        "../../B",
+        "C:/repos",
+        "/drive",
+        "x/CON.log",
+        r"\\server\share",
+        "y/.. /x",
+        "repo:stream",
+        "folder/part.",
+    ] {
+        config.excluded_paths = vec![invalid.into()];
+        assert!(config.save(&cancel).is_err(), "{invalid}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    fs::write(&file, "[").unwrap();
+    let message = format!("{:#}", LibraryConfig::load(root).unwrap_err());
+    assert!(message.contains("config.json"));
+    assert_eq!(fs::read(&file).unwrap(), b"[");
+}

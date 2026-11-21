@@ -194,3 +194,48 @@ fn rejects_reserved_paths_and_masks_credentials() {
     let d = tempdir().unwrap();
     assert!(path::below(d.path(), Path::new("../other")).is_err());
 }
+
+#[test]
+fn abandoned_windows_mutex_is_recovered_once_and_released() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        ffi::OsStr,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{CreateMutexW, WaitForSingleObject},
+    };
+    let root = tempdir().unwrap();
+    let id = dunce::canonicalize(root.path())
+        .unwrap()
+        .to_string_lossy()
+        .to_uppercase();
+    let prefix = "MyGitPuller_Abandoned_Test_";
+    let name = format!("{prefix}{:X}", Sha256::digest(id.as_bytes()));
+    let wide: Vec<_> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    assert!(!raw.is_null());
+    let retained = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let handle = retained.as_raw_handle() as usize;
+    thread::spawn(move || {
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle as _, 1000) },
+            WAIT_OBJECT_0
+        )
+    })
+    .join()
+    .unwrap();
+    let c = Cancellation::new().unwrap();
+    let recovered = NamedMutex::acquire(prefix, root.path(), Duration::from_secs(1), &c).unwrap();
+    assert!(recovered.abandoned);
+    drop(recovered);
+    assert!(
+        !NamedMutex::acquire(prefix, &root.path().join("."), Duration::from_secs(1), &c)
+            .unwrap()
+            .abandoned
+    );
+}
