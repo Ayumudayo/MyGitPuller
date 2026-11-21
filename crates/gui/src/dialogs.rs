@@ -189,15 +189,13 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let FormAction { title, ok, danger } = action;
-        if self.modal_open {
+        if w.has_active_dialog(cx) {
             return;
         }
-        self.modal_open = true;
         let owner = cx.weak_entity();
         let locale = self.locale;
         let ok = ok.to_owned();
         let title = title.to_owned();
-        let watch = owner.clone();
         let content = cx.new(|cx: &mut Context<Draft>| {
             let fields = fields
                 .into_iter()
@@ -213,7 +211,7 @@ impl AppStore {
                 })
                 .collect();
             Draft {
-                owner: watch,
+                owner,
                 fields,
                 submit,
                 preview,
@@ -224,16 +222,9 @@ impl AppStore {
             }
         });
         w.open_dialog(cx, move |d, _, _| {
-            let owner = owner.clone();
             d.title(title.clone())
                 .width(px(550.))
                 .child(content.clone())
-                .on_close(move |_, _, cx| {
-                    let _ = owner.update(cx, |s, cx| {
-                        s.modal_open = false;
-                        cx.notify()
-                    });
-                })
         });
     }
     pub fn close_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -266,10 +257,9 @@ impl AppStore {
     }
     pub fn root_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let l = self.locale;
-        if self.modal_open {
+        if w.has_active_dialog(cx) {
             return;
         }
-        self.modal_open = true;
         let owner = cx.weak_entity();
         let recent = self.settings.recent_library_roots.clone();
         w.open_dialog(cx, move |d, _, _| {
@@ -287,44 +277,38 @@ impl AppStore {
                 )
             }
             let browse = owner.clone();
-            let close = owner.clone();
-            d.title(l.text(Text::ChooseRoot))
-                .child(list)
-                .child(
-                    Button::new("browse")
-                        .primary()
-                        .label(l.text(Text::ChooseRoot))
-                        .on_click(move |_, w, cx| {
-                            w.close_dialog(cx);
-                            let _ = browse.update(cx, |_, cx| {
-                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some(l.text(Text::ChooseRoot).into()),
-                                });
-                                cx.spawn_in(w, async move |view, cx| {
-                                    let choice = rx.await;
-                                    let _ = view.update_in(cx, |s, w, cx| match choice {
-                                        Ok(Ok(Some(v))) => {
-                                            if let Some(p) = v.into_iter().next() {
-                                                s.scan(p, w, cx)
-                                            }
-                                        }
-                                        Ok(Ok(None)) => (),
-                                        other => {
-                                            s.banner = Some(format!("{other:?}"));
-                                            cx.notify()
-                                        }
-                                    });
-                                })
-                                .detach();
+            d.title(l.text(Text::ChooseRoot)).child(list).child(
+                Button::new("browse")
+                    .primary()
+                    .label(l.text(Text::ChooseRoot))
+                    .on_click(move |_, w, cx| {
+                        w.close_dialog(cx);
+                        let _ = browse.update(cx, |_, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: Some(l.text(Text::ChooseRoot).into()),
                             });
-                        }),
-                )
-                .on_close(move |_, _, cx| {
-                    let _ = close.update(cx, |s, _| s.modal_open = false);
-                })
+                            cx.spawn_in(w, async move |view, cx| {
+                                let choice = rx.await;
+                                let _ = view.update_in(cx, |s, w, cx| match choice {
+                                    Ok(Ok(Some(v))) => {
+                                        if let Some(p) = v.into_iter().next() {
+                                            s.scan(p, w, cx)
+                                        }
+                                    }
+                                    Ok(Ok(None)) => (),
+                                    other => {
+                                        s.banner = Some(format!("{other:?}"));
+                                        cx.notify()
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    }),
+            )
         });
     }
     pub fn terminal_dialog(&mut self, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
@@ -876,11 +860,8 @@ impl AppStore {
                 } else if v[1] == ops[0] {
                     let text = mygitpuller_core::redact::redact(&std::fs::read_to_string(&path)?);
                     let title = v[0].clone();
-                    cx.defer_in(w, move |s, w, cx| {
-                        s.modal_open = true;
-                        let owner = cx.weak_entity();
+                    cx.defer_in(w, move |_, w, cx| {
                         w.open_dialog(cx, move |d, w, _| {
-                            let owner = owner.clone();
                             let document = gpui_kit::component::text::TextView::markdown(
                                 "report-markdown",
                                 text.clone(),
@@ -888,21 +869,13 @@ impl AppStore {
                             .selectable(true)
                             .link(|_, _| None)
                             .image_source(|_| "icons/file.svg".into());
-                            d.title(title.clone())
-                                .width(px(760.))
-                                .child(
-                                    div()
-                                        .id("report-scroll")
-                                        .max_h((w.viewport_size().height - px(180.)).max(px(120.)))
-                                        .overflow_y_scroll()
-                                        .child(document),
-                                )
-                                .on_close(move |_, _, cx| {
-                                    let _ = owner.update(cx, |s, cx| {
-                                        s.modal_open = false;
-                                        cx.notify()
-                                    });
-                                })
+                            d.title(title.clone()).width(px(760.)).child(
+                                div()
+                                    .id("report-scroll")
+                                    .max_h((w.viewport_size().height - px(180.)).max(px(120.)))
+                                    .overflow_y_scroll()
+                                    .child(document),
+                            )
                         });
                     });
                 } else {

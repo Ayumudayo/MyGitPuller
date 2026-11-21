@@ -8,7 +8,7 @@ mod theme;
 mod watcher;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName,
+    ActiveTheme, Disableable, Icon, IconName, WindowExt,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     resizable::{h_resizable, resizable_panel, v_resizable},
@@ -718,7 +718,7 @@ impl Render for AppStore {
             .child(main)
             .child(div().px_2().py_1().text_sm().child(footer))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if s.modal_open {
+                if w.has_active_dialog(cx) {
                     return;
                 }
                 let k = &e.keystroke;
@@ -806,7 +806,8 @@ fn main() {
             })
             .expect("MyGitPuller window");
             if check_startup {
-                cx.defer(|cx| cx.quit());
+                eprintln!("MyGitPuller window initialized");
+                cx.quit();
             }
             if let Some(e) = error {
                 view.update(cx, |s, cx| {

@@ -71,7 +71,6 @@ pub struct AppStore {
     pub pending_scan: bool,
     watcher: Option<InventoryWatcher>,
     pub last_report: Option<report::Report>,
-    pub modal_open: bool,
 }
 impl Drop for AppStore {
     fn drop(&mut self) {
@@ -160,7 +159,6 @@ impl AppStore {
                 pending_scan: false,
                 watcher: None,
                 last_report: None,
-                modal_open: false,
             }
         });
         let weak = store.downgrade();

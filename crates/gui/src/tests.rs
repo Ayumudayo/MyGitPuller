@@ -1,4 +1,5 @@
 use super::AppStore;
+use gpui_kit::component::WindowExt;
 use gpui_kit::{
     AppContext, ElementInputHandler, TestAppContext, WindowOptions, px, size,
     test::{TestInput, TestWindowExt},
@@ -155,7 +156,7 @@ fn cancel_discards_draft_and_submit_switches_language(cx: &mut TestAppContext) {
         .unwrap();
         cx.update_window(handle, |_, w, cx| {
             view.update(cx, |s, cx| {
-                assert!(!s.modal_open);
+                assert!(!w.has_active_dialog(cx));
                 if accept {
                     assert_eq!(s.locale, Locale::Ko);
                     assert_eq!(s.settings.language.as_deref(), Some("ko"))
