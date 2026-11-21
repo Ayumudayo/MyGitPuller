@@ -1,3 +1,36 @@
+mod catalog;
+mod diagnostic;
+pub use catalog::Text;
+pub use diagnostic::{Diagnostic, DiagnosticMessage};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LocalePreference {
+    #[default]
+    Auto,
+    Ko,
+    En,
+}
+impl std::str::FromStr for LocalePreference {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "ko" => Ok(Self::Ko),
+            "en" => Ok(Self::En),
+            _ => Err(format!("Unknown language {s} (auto, ko, en)")),
+        }
+    }
+}
+impl LocalePreference {
+    pub fn resolve(self) -> Locale {
+        match self {
+            Self::Auto => Locale::system(),
+            Self::En => Locale::En,
+            Self::Ko => Locale::Ko,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Locale {
     Ko,
@@ -42,13 +75,13 @@ pub struct Messages {
 const KO: Messages = Messages {
     library: "저장소 라이브러리",
     search_repositories: "저장소 검색",
-    cli_about: "MyGitPuller Rust 미리보기. 동기화는 기존 C# CLI를 사용하세요.",
+    cli_about: "Git 저장소 라이브러리를 스캔하고 동기화합니다.",
 };
 
 const EN: Messages = Messages {
     library: "Repository library",
     search_repositories: "Search repositories",
-    cli_about: "MyGitPuller Rust preview. Use the existing C# CLI to sync repositories.",
+    cli_about: "Scan and synchronize a local library of Git repositories.",
 };
 
 #[cfg(test)]
@@ -63,5 +96,12 @@ mod tests {
         for tag in ["en-US", "ja-JP", "kok-IN", ""] {
             assert_eq!(Locale::from_tag(tag), Locale::En);
         }
+    }
+    #[test]
+    fn repository_counts_follow_the_selected_language() {
+        assert_eq!(Locale::Ko.count(0), "저장소 0개");
+        assert_eq!(Locale::Ko.count(2), "저장소 2개");
+        assert_eq!(Locale::En.count(1), "1 repository");
+        assert_eq!(Locale::En.count(2), "2 repositories");
     }
 }
