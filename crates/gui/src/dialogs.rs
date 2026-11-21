@@ -556,7 +556,13 @@ impl AppStore {
                 danger: false,
             },
             fields,
-            None,
+            Some(Rc::new(move |v| {
+                if v.get(2).is_some_and(|s| s == "force-mirror") {
+                    l.text(Text::Force).into()
+                } else {
+                    String::new()
+                }
+            })),
             Rc::new(move |v, s, w, cx| {
                 let mut settings = s.settings.clone();
                 let file = s.settings_file.clone();

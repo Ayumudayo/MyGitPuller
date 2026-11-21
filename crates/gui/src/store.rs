@@ -62,6 +62,7 @@ pub struct AppStore {
     pub category: Option<String>,
     pub filter: Filter,
     pub tab: usize,
+    pub(super) log_filter: LogFilter,
     pub sidebar: bool,
     pub busy: BusyGate,
     pub banner: Option<String>,
@@ -150,6 +151,7 @@ impl AppStore {
                 category: None,
                 filter: Filter::All,
                 tab: 0,
+                log_filter: LogFilter::default(),
                 sidebar: true,
                 busy: BusyGate::Idle,
                 banner: None,
@@ -375,6 +377,8 @@ impl AppStore {
                         let root = data.inventory.root.clone();
                         let changed = s.root.as_ref() != Some(&root);
                         if changed {
+                            s.banner = None;
+                            s.log_filter = LogFilter::default();
                             s.selected = None;
                             s.checked.clear();
                             s.category = None;

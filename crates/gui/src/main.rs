@@ -85,6 +85,30 @@ enum Intent {
     Locks,
     ManageCategory,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LogFilter {
+    #[default]
+    All,
+    Commits,
+    Stdout,
+    Stderr,
+}
+impl LogFilter {
+    fn label(self, l: Locale) -> &'static str {
+        match self {
+            Self::All => l.text(Text::All),
+            Self::Commits => {
+                if l == Locale::Ko {
+                    "커밋"
+                } else {
+                    "Commits"
+                }
+            }
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
 impl AppStore {
     fn visible_retry(&self, cx: &App) -> BTreeSet<String> {
         self.table
@@ -267,18 +291,46 @@ impl AppStore {
                         r.error.as_deref().unwrap_or("")
                     ));
                     out.push_str(&r.messages.join("\n"));
+                    if r.error.is_some() {
+                        let policy = match (self.locale, r.diagnostic.retryable()) {
+                            (Locale::Ko, true) => "재시도 가능",
+                            (Locale::En, true) => "Retry available",
+                            (Locale::Ko, false) => "원인 해결 후 단일 동기화",
+                            (Locale::En, false) => "Resolve the issue, then sync this repository",
+                        };
+                        out.push_str(&format!("\n{policy}"));
+                        if let Some(op) =
+                            r.operations.iter().rev().find(|op| op.outcome != "success")
+                        {
+                            out.push_str(&format!("\n{}\n{}", op.command, op.stderr));
+                        }
+                    }
                 }
                 out
             }
             1 => result
                 .map(|r| {
-                    let mut parts = r.commits.clone();
-                    parts.extend(r.messages.clone());
-                    for o in &r.operations {
-                        parts.push(format!(
-                            "{}\nstdout\n{}\nstderr\n{}",
-                            o.command, o.stdout, o.stderr
-                        ))
+                    let mut parts = vec![];
+                    if matches!(self.log_filter, LogFilter::All | LogFilter::Commits) {
+                        parts.extend(r.commits.iter().cloned());
+                    }
+                    if self.log_filter == LogFilter::All {
+                        parts.extend(r.messages.iter().cloned());
+                    }
+                    for op in &r.operations {
+                        match self.log_filter {
+                            LogFilter::All => parts.push(format!(
+                                "{}\nstdout\n{}\nstderr\n{}",
+                                op.command, op.stdout, op.stderr
+                            )),
+                            LogFilter::Stdout if !op.stdout.is_empty() => {
+                                parts.push(format!("{}\n{}", op.command, op.stdout))
+                            }
+                            LogFilter::Stderr if !op.stderr.is_empty() => {
+                                parts.push(format!("{}\n{}", op.command, op.stderr))
+                            }
+                            _ => (),
+                        }
                     }
                     parts.join("\n")
                 })
@@ -325,6 +377,31 @@ impl AppStore {
                 btn.ghost()
             });
         }
+        let mut stream_filters = div().flex().flex_wrap().gap_1();
+        if self.tab == 1 {
+            for (i, filter) in [
+                LogFilter::All,
+                LogFilter::Commits,
+                LogFilter::Stdout,
+                LogFilter::Stderr,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let b = Button::new(("log-filter", i))
+                    .compact()
+                    .label(filter.label(l))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.log_filter = filter;
+                        cx.notify();
+                    }));
+                stream_filters = stream_filters.child(if filter == self.log_filter {
+                    b.secondary()
+                } else {
+                    b.ghost()
+                });
+            }
+        }
         let selected = self.selected_repo().is_some();
         tabs = tabs.child(self.btn("copy", l.text(Text::Copy), Intent::Copy, selected, cx));
         let actions = div()
@@ -367,6 +444,7 @@ impl AppStore {
             .gap_1()
             .p_2()
             .child(tabs)
+            .when(self.tab == 1, |panel| panel.child(stream_filters))
             .child(body)
             .child(actions);
         let mut list = div().size_full().flex().flex_col();
@@ -441,6 +519,11 @@ impl Render for AppStore {
             .flex_wrap()
             .gap_2()
             .p_2()
+            .child(
+                svg()
+                    .data(include_bytes!("../../../assets/icon.svg"))
+                    .size(px(24.)),
+            )
             .child(div().text_xl().child("MyGitPuller"))
             .child(self.btn("root", l.text(Text::ChooseRoot), Intent::Root, idle, cx))
             .child(
@@ -696,6 +779,19 @@ impl Render for AppStore {
             100. * self.progress.0 as f32 / self.progress.1 as f32
         };
         if !idle {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .child(gpui_kit::component::spinner::Spinner::new())
+                    .child(match (self.busy, l) {
+                        (BusyGate::Scanning | BusyGate::SwitchingRoot, _) => l.text(Text::Scan),
+                        (BusyGate::Managing, _) => l.text(Text::Manage),
+                        _ => l.text(Text::Running),
+                    }),
+            );
             root = root.child(
                 gpui_kit::component::progress::Progress::new("run-progress")
                     .accessibility_label(l.text(Text::Running))
