@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/i18n", "crates/core", "crates/cli", "crates/gui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.1"
+publish = false
+
+[workspace.dependencies]
+mygitpuller-i18n = { path = "crates/i18n" }
+winresource = "0.1.34"
+
+[profile.dev]
+debug = "line-tables-only"

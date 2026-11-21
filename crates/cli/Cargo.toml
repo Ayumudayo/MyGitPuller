@@ -1,0 +1,17 @@
+[package]
+name = "mygitpuller-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "GitPuller"
+path = "src/main.rs"
+
+[dependencies]
+clap = "4.5"
+mygitpuller-i18n.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

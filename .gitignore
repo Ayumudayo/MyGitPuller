@@ -2,25 +2,7 @@
 .vs/
 bin/
 obj/
-publish/
-*.user
-*.suo
-*.userosscache
-*.sln.docstates
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
-env/
-venv/
-# Visual Studio
-.vs/
-bin/
-obj/
-publish/
+[Pp]ublish/
 *.user
 *.suo
 *.userosscache
@@ -45,14 +27,11 @@ Thumbs.db
 
 # Build results
 artifacts/
-Publish/
+/target/
 .git_repo_cache.json
 .git_repo_cache.json.legacy-v1.*.bak
 git_update_report.md
 git_update_report-*.md
 
 # Etc
-.git_repo_cache.json
-git_update_report.md
-git_update_report-*.md
 docs/
