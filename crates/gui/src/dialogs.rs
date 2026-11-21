@@ -751,7 +751,11 @@ impl AppStore {
                         format!(
                             "{}\n{}",
                             r.original_path.display(),
-                            if r.original_path.exists() {
+                            if r.delete_pending {
+                                tr(l,"영구 삭제가 진행된 보관 항목입니다. 영구 삭제를 다시 실행해 마무리하세요.","Deletion has started. Choose permanent delete to finish.")
+                            } else if !r.removed_path.is_dir() {
+                                tr(l,"보관한 폴더를 찾을 수 없습니다.","The archived folder is missing.")
+                            } else if r.original_path.exists() {
                                 tr(
                                     l,
                                     "원래 경로가 사용 중입니다. 다른 위치를 선택하세요.",
@@ -771,6 +775,7 @@ impl AppStore {
                     .clone();
                 let p = v[0].clone();
                 if v[1] == ops[0] {
+                    ensure!(!r.delete_pending && r.removed_path.is_dir(), "{}",tr(l,"이 보관 항목은 복구할 수 없습니다.","This archive cannot be restored."));
                     let cat = v[2].clone();
                     let name = v[3].clone();
                     s.manage(w, cx, move |root, c| {
