@@ -15,6 +15,7 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel, v_resizable},
     table::{DataTable, TableEvent, TableState},
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mygitpuller_core::{
     SyncMode,
