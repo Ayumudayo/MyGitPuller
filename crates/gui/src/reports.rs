@@ -32,10 +32,9 @@ pub fn history(root: &Path) -> Result<Vec<PathBuf>> {
             && stamp
                 .chars()
                 .all(|c| c.is_ascii_digit() || "-_TZ.".contains(c))
+            && (ext == "md" || !records.contains_key(stamp))
         {
-            if ext == "md" || !records.contains_key(stamp) {
-                records.insert(stamp.into(), file);
-            }
+            records.insert(stamp.into(), file);
         }
     }
     if records.is_empty() {

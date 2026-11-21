@@ -155,15 +155,13 @@ pub fn reported_lock(stderr: &str, cwd: &Path) -> Option<PathBuf> {
             .trim()
             .strip_prefix("error: fetching ref refs/")
             .and_then(|s| s.strip_suffix(" failed: reference already exists"))
+            && !reference.is_empty()
+            && !reference.chars().any(char::is_whitespace)
+            && gix::validate::reference::name(format!("refs/{reference}").as_bytes().as_bstr())
+                .is_ok()
         {
-            if !reference.is_empty()
-                && !reference.chars().any(char::is_whitespace)
-                && gix::validate::reference::name(format!("refs/{reference}").as_bytes().as_bstr())
-                    .is_ok()
-            {
-                let git = gix::open(cwd).ok()?;
-                return Some(git.common_dir().join(format!("refs/{reference}.lock")));
-            }
+            let git = gix::open(cwd).ok()?;
+            return Some(git.common_dir().join(format!("refs/{reference}.lock")));
         }
         let Some(start) = lower.find("unable to create '") else {
             continue;
