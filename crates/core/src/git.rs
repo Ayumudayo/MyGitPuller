@@ -1,7 +1,7 @@
 use crate::{
     config::Options,
     locks,
-    platform::{Cancellation, ExitReason, GitExecutable, LockOutcome, ProcessLauncher},
+    platform::{Cancellation, ExitReason, LockOutcome, ProcessLauncher},
     redact::redact,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -37,7 +37,7 @@ pub struct Operation {
 static NUMBER: AtomicUsize = AtomicUsize::new(1);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub struct Git<'a> {
-    pub exe: &'a GitExecutable,
+    pub exe: &'a dyn ProcessLauncher,
     pub cwd: &'a Path,
     pub options: &'a Options,
     pub cancel: &'a Cancellation,
@@ -48,7 +48,7 @@ pub struct Git<'a> {
 }
 impl<'a> Git<'a> {
     pub fn new(
-        exe: &'a GitExecutable,
+        exe: &'a dyn ProcessLauncher,
         cwd: &'a Path,
         options: &'a Options,
         cancel: &'a Cancellation,
@@ -175,10 +175,25 @@ impl<'a> Git<'a> {
         self.removed_lock |= removed;
         Ok(removed)
     }
+    pub fn optional<T>(&mut self, attempt: Result<T>) -> Result<Option<T>> {
+        match attempt {
+            Ok(value) => Ok(Some(value)),
+            Err(e)
+                if !self.cancel.is_canceled()
+                    && self.operations.last().is_some_and(|o| o.tree_exited) =>
+            {
+                self.messages.push(format!("Warning: {e:#}"));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn retry(&mut self, dir: &Path, cat: &str, command: &[&str]) -> Result<String> {
         let args: Vec<String> = command.iter().map(|s| s.to_string()).collect();
         let mut selected = args.clone();
         let mut rewritten = false;
+        let fetch = matches!(cat, "fetch" | "submodule-fetch");
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
         for attempt in 1..=4 {
             let failure = match self.attempt(dir, cat, &selected, &[], id, attempt) {
@@ -192,11 +207,15 @@ impl<'a> Git<'a> {
             }
             let err = op.stderr.to_lowercase();
             if let Some(lock) = locks::reported_lock(&op.stderr, dir) {
-                if !self.clean_locks(&gix::open(dir)?, Some(&lock))? {
+                self.clean_locks(&gix::open(dir)?, Some(&lock))?;
+                if attempt >= 3 {
                     return Err(failure);
                 }
             } else if !rewritten
-                && (err.contains("publickey") || err.contains("ssh:") || err.contains("port 22"))
+                && (err.contains("publickey")
+                    || err.contains("ssh:")
+                    || err.contains("host key verification failed")
+                    || err.contains("port 22"))
             {
                 let remotes = self.command_at(dir, "ref-snapshot", &["remote", "-v"], &[])?;
                 let mut prefix = vec![];
@@ -220,18 +239,7 @@ impl<'a> Git<'a> {
                 prefix.extend(args.iter().cloned());
                 selected = prefix;
                 rewritten = true;
-            } else if !(attempt < 3
-                && (op.outcome == "timeout"
-                    || [
-                        "connection reset",
-                        "could not resolve host",
-                        "connection timed out",
-                        "http 503",
-                        "http 502",
-                    ]
-                    .iter()
-                    .any(|s| err.contains(s))))
-            {
+            } else if attempt >= 3 || !fetch || permanent_failure(&err) {
                 return Err(failure);
             }
             self.cancel
@@ -239,6 +247,37 @@ impl<'a> Git<'a> {
         }
         unreachable!()
     }
+}
+fn permanent_failure(error: &str) -> bool {
+    [
+        "not found",
+        "does not appear to be a git repository",
+        "could not read from remote repository",
+        "project you were looking for could not be found",
+        "authentication failed",
+        "invalid username",
+        "could not read username",
+        "publickey",
+        "host key",
+        "invalid refspec",
+        "bad config",
+        "invalid key:",
+        "no such remote",
+        "couldn't find remote ref",
+        "remote ref does not exist",
+        "ssl certificate",
+        "certificate verify",
+        "certificate verification failed",
+        "sec_e_untrusted_root",
+        "unable to get local issuer",
+        "self-signed certificate",
+        "certificate has expired",
+        "error: 401",
+        "error: 403",
+        "error: 404",
+    ]
+    .iter()
+    .any(|s| error.contains(s))
 }
 pub const FETCH: &[&str] = &[
     "fetch",
@@ -249,6 +288,74 @@ pub const FETCH: &[&str] = &[
     "--force",
     "--recurse-submodules=no",
 ];
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use crate::platform::ProcessOutput;
+    use std::{cell::RefCell, collections::VecDeque, time::Duration};
+    struct Stub(RefCell<VecDeque<(u32, &'static str, &'static str, bool)>>);
+    impl ProcessLauncher for Stub {
+        fn execute(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &[u8],
+            _: Duration,
+            _: &Cancellation,
+        ) -> Result<ProcessOutput> {
+            let (code, stdout, stderr, tree_exited) = self
+                .0
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected extra Git invocation");
+            Ok(ProcessOutput {
+                stdout: stdout.as_bytes().to_owned(),
+                stderr: stderr.as_bytes().to_owned(),
+                code,
+                reason: ExitReason::Completed,
+                tree_exited,
+            })
+        }
+    }
+    #[test]
+    fn final_ssh_failure_rewrites_every_ssh_remote_and_retries_once() {
+        let stub=Stub(RefCell::new([(1,"","network disruption",true),(1,"","unknown transport error",true),
+            (1,"","permission denied (publickey)",true),
+            (0,"origin\tgit@one.example:repo.git (fetch)\nbackup\tssh://git@two.example/repo.git (fetch)\n","",true),
+            (0,"success","",true)].into()));
+        let opts = Options::default();
+        let cancel = Cancellation::new().unwrap();
+        let mut git = Git::new(&stub, Path::new("."), &opts, &cancel);
+        assert_eq!(
+            git.retry(Path::new("."), "fetch", FETCH).unwrap(),
+            "success"
+        );
+        let fetch: Vec<_> = git
+            .operations
+            .iter()
+            .filter(|o| o.category == "fetch")
+            .collect();
+        assert_eq!(fetch.len(), 4);
+        assert!(
+            fetch
+                .iter()
+                .all(|o| o.logical_operation_id == fetch[0].logical_operation_id)
+        );
+        assert!(fetch[3].command.contains("https://one.example/"));
+        assert!(fetch[3].command.contains("https://two.example/"));
+    }
+    #[test]
+    fn permanent_failure_and_unconfirmed_tree_end_the_workflow() {
+        for (error, tree) in [("repository not found", true), ("ssh: interrupted", false)] {
+            let stub = Stub(RefCell::new([(1, "", error, tree)].into()));
+            let opts = Options::default();
+            let cancel = Cancellation::new().unwrap();
+            let mut git = Git::new(&stub, Path::new("."), &opts, &cancel);
+            assert!(git.retry(Path::new("."), "fetch", FETCH).is_err());
+            assert_eq!(git.operations.len(), 1);
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Branch {
     pub oid: String,

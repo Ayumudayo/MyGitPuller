@@ -378,3 +378,26 @@ fn invalid_default_target_precedes_cleanup_and_lock_messages_are_admin_scoped() 
         .is_some()
     );
 }
+
+#[test]
+fn new_remote_tips_share_one_log_and_keep_branch_order() {
+    let f = Fixture::new();
+    command(&f.seed, &["branch", "a-first"]);
+    f.advance();
+    command(&f.seed, &["branch", "z-last"]);
+    command(&f.seed, &["push", "origin", "a-first", "z-last"]);
+    let r = f.run(SyncMode::FetchOnly, false, false);
+    let result = &r.results[0];
+    assert_eq!(result.error, None);
+    assert_eq!(result.commits.len(), 2);
+    assert!(result.commits[0].contains("initial"));
+    assert!(result.commits[1].contains("changed"));
+    assert_eq!(
+        result
+            .operations
+            .iter()
+            .filter(|o| o.command.contains("--no-walk=unsorted"))
+            .count(),
+        1
+    );
+}

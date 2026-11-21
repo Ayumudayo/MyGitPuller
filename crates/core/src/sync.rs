@@ -109,31 +109,93 @@ fn default_branch(cwd: &Path) -> Result<String> {
     Ok(branch.to_string())
 }
 
+const COMMIT_FORMAT: &str = "--format=%H%x00%h %s (%an)";
+
+fn commit_records(text: &str) -> Option<Vec<(String, String)>> {
+    text.lines()
+        .map(|line| {
+            let (oid, display) = line.split_once('\0')?;
+            if !matches!(oid.len(), 40 | 64)
+                || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+                || display.is_empty()
+            {
+                return None;
+            }
+            Some((oid.into(), redact(display)))
+        })
+        .collect()
+}
+
 fn commits(
     git: &mut Git<'_>,
     before: &BTreeMap<String, Branch>,
     after: &BTreeMap<String, Branch>,
 ) -> Result<Vec<String>> {
-    let mut seen = BTreeMap::new();
+    let tips: BTreeSet<_> = after
+        .iter()
+        .filter(|(name, _)| !before.contains_key(*name))
+        .map(|(_, b)| b.oid.clone())
+        .collect();
+    let batch = if tips.is_empty() {
+        None
+    } else {
+        let mut stdin = tips.iter().cloned().collect::<Vec<_>>().join("\n");
+        stdin.push('\n');
+        let output = git.command_at(
+            git.cwd,
+            "commit-log",
+            &["log", "--no-walk=unsorted", COMMIT_FORMAT, "--stdin"],
+            stdin.as_bytes(),
+        );
+        git.optional(output)?
+            .and_then(|s| commit_records(&s))
+            .map(|v| v.into_iter().collect::<BTreeMap<_, _>>())
+            .filter(|m| m.len() == tips.len() && m.keys().all(|id| tips.contains(id)))
+    };
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut record = |id: &str, message: &str| {
+        if seen.insert(id.to_owned()) {
+            entries.push(message.to_owned());
+        }
+    };
     for (name, new) in after {
+        git.cancel.check()?;
         let old = before.get(name);
         if old.is_some_and(|o| o.oid == new.oid) {
             continue;
         }
-        let rev = old.map(|o| format!("{}..{}", o.oid, new.oid));
-        let mut cmd = vec!["log", "--format=%H%x00%h %s (%an)"];
-        if let Some(range) = &rev {
-            cmd.push(range)
-        } else {
-            cmd.extend(["-1", &new.oid])
+        if old.is_none()
+            && let Some(message) = batch.as_ref().and_then(|m| m.get(&new.oid))
+        {
+            record(&new.oid, message);
+            continue;
         }
-        cmd.push("--");
-        for line in git.command("commit-log", &cmd)?.lines() {
-            let (oid, entry) = line.split_once('\0').context("Invalid commit record")?;
-            seen.insert(oid.to_owned(), redact(entry));
+        let result = if let Some(old) = old {
+            git.command(
+                "commit-log",
+                &[
+                    "log",
+                    COMMIT_FORMAT,
+                    &format!("{}..{}", old.oid, new.oid),
+                    "--",
+                ],
+            )
+        } else {
+            git.command("commit-log", &["log", "-1", COMMIT_FORMAT, &new.oid, "--"])
+        };
+        if let Some(output) = git.optional(result)? {
+            if let Some(rows) = commit_records(&output) {
+                for (id, message) in rows {
+                    record(&id, &message)
+                }
+            } else {
+                git.messages
+                    .push(format!("Warning: invalid commit log for {name}"));
+            }
         }
     }
-    Ok(seen.into_values().collect())
+    Ok(entries)
 }
 fn edit(buf: &mut Vec<u8>, verb: &str, name: &str, oids: &[&str]) {
     buf.extend(format!("{verb} refs/heads/{name}\0").bytes());
@@ -231,7 +293,8 @@ fn submodules(git: &mut Git<'_>, mode: SyncMode) -> Result<()> {
     if !git.cwd.join(".gitmodules").try_exists()? {
         return Ok(());
     }
-    git.command("submodule-sync", &["submodule", "sync", "--recursive"])?;
+    let sync = git.command("submodule-sync", &["submodule", "sync", "--recursive"]);
+    git.optional(sync)?;
     let mut args = vec!["submodule", "update", "--recursive"];
     if git.options.init_missing_submodules {
         args.push("--init")
@@ -261,9 +324,19 @@ fn submodules(git: &mut Git<'_>, mode: SyncMode) -> Result<()> {
             "Invalid initialized submodule path: {}",
             dir.display()
         );
-        git.retry(&dir, "submodule-fetch", FETCH)?;
+        let fetched = git.retry(
+            &dir,
+            "submodule-fetch",
+            if mode == SyncMode::ForceMirror {
+                FETCH
+            } else {
+                &["fetch", "--all", "--recurse-submodules=no"]
+            },
+        );
+        git.optional(fetched)?;
         if git.options.clean_untracked && mode == SyncMode::ForceMirror {
-            git.command_at(&dir, "submodule-update", &["clean", "-fdx"], &[])?;
+            let cleaned = git.command_at(&dir, "submodule-update", &["clean", "-fdx"], &[]);
+            git.optional(cleaned)?;
         }
     }
     git.command("submodule-status", &["submodule", "status", "--recursive"])?;
