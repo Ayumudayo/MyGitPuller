@@ -401,3 +401,63 @@ fn new_remote_tips_share_one_log_and_keep_branch_order() {
         1
     );
 }
+
+#[test]
+fn inspect_covers_common_worktree_and_module_locks_without_following_junctions() {
+    use mygitpuller_core::{locks, platform::LockOutcome};
+    use std::{collections::BTreeSet, os::windows::process::CommandExt, time::Duration};
+    let f = Fixture::new();
+    let linked = f.root.join("linked");
+    command(
+        &f.repo,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let repo = gix::open(&linked).unwrap();
+    let admin = dunce::canonicalize(repo.git_dir()).unwrap();
+    let common = dunce::canonicalize(repo.common_dir()).unwrap();
+    let locks = [
+        admin.join("index.lock"),
+        common.join("objects/info/packs.lock"),
+        common.join("reftable/tables.list.lock"),
+        common.join("modules/group/child/refs/heads/topic.lock"),
+    ];
+    fs::create_dir_all(common.join("modules/group/child")).unwrap();
+    fs::write(
+        common.join("modules/group/child/HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .unwrap();
+    for file in &locks {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"test").unwrap();
+    }
+    let outside = f._temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let precious = outside.join("retain.lock");
+    fs::write(&precious, b"retain").unwrap();
+    let junction = common.join("refs/fixture-junction");
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let result=Command::new(powershell).env("MGP_TEST_JUNCTION",&junction).env("MGP_TEST_TARGET",&outside)
+        .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:MGP_TEST_JUNCTION -Target $env:MGP_TEST_TARGET | Out-Null"])
+        .creation_flags(0x08000000).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let events = locks::inspect(&repo, Duration::ZERO, false, &f.cancel).unwrap();
+    let found: BTreeSet<_> = events
+        .iter()
+        .filter(|e| e.outcome == LockOutcome::Candidate)
+        .map(|e| e.path.clone())
+        .collect();
+    assert_eq!(found, locks.into());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.path == junction && e.outcome == LockOutcome::RetainedUnknownOwner)
+    );
+    assert_eq!(fs::read(&precious).unwrap(), b"retain");
+    fs::remove_dir(&junction).unwrap();
+}

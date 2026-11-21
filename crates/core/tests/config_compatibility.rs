@@ -146,3 +146,44 @@ fn contended_manifest_file_and_coordination_mutex_can_be_canceled() {
         assert!(!dir.join("rollback-exclusions-v1.json").exists())
     }
 }
+
+#[test]
+fn partial_retry_keeps_legacy_counts_and_filters_removed_rows() {
+    use mygitpuller_core::{inventory::Repository, report, sync::Diagnostic};
+    let d = tempdir().unwrap();
+    let root = d.path();
+    let a = Repository {
+        path: root.join("A"),
+        name: "A".into(),
+        ..Default::default()
+    };
+    let b = Repository {
+        path: root.join("B"),
+        name: "B".into(),
+        ..Default::default()
+    };
+    let file = config::state_path(root, "run-state.json").unwrap();
+    config::save_json(&file,&serde_json::json!({"repositoryResults":[
+        {"path":a.path,"status":"updated","newCommitsCount":11,"completedAt":"2026-01-03T12:00:00Z"},
+        {"path":b.path,"status":"failed","diagnostic":{"category":"networkTimeout","title":"timeout"}},
+        {"path":root.join("archived"),"status":"failed"}
+    ]})).unwrap();
+    let repos = [a, b];
+    let mut rows = report::state_history(root, &repos).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].new_commits_count(), 11);
+    assert_eq!(rows[1].diagnostic, Diagnostic::NetworkTimeout);
+    rows[1].error = None;
+    rows[1].diagnostic = Diagnostic::Clean;
+    report::save_state(root, 2, &rows, "completed", chrono::Utc::now(), None).unwrap();
+    let doc: serde_json::Value = config::read_json(&file).unwrap().unwrap();
+    assert_eq!(doc["completedRepositories"], 2);
+    assert_eq!(doc["totalRepositories"], 2);
+    assert_eq!(doc["repositoryResults"][0]["newCommitsCount"], 11);
+    let round = report::state_history(root, &repos).unwrap();
+    assert_eq!(
+        round[0].completed_at.to_rfc3339(),
+        "2026-01-03T12:00:00+00:00"
+    );
+    assert!(round[1].error.is_none());
+}
