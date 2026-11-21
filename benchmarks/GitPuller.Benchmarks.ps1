@@ -1612,12 +1612,12 @@ function Invoke-BenchmarkExecutable {
     if ($Cell.Scenario -eq 'F1') {
         Assert-BenchmarkCondition (-not [string]::IsNullOrWhiteSpace($script:HelperDirectory)) 'F1 requires the built git-remote-bench helper.'
         $environment['PATH'] = "$($script:HelperDirectory);$([Environment]::GetEnvironmentVariable('PATH', 'Process'))"
-        $environment['GIT_REMOTE_BENCH_MODE'] = 'hang'
-        $environment['GIT_REMOTE_BENCH_DELAY_MS'] = [string](($BenchmarkTimeoutSeconds + 30) * 1000)
-        $environment['GIT_REMOTE_BENCH_EXIT_CODE'] = '29'
-        $environment['GIT_REMOTE_BENCH_SPAWN_CHILD'] = '1'
-        $environment['GIT_REMOTE_BENCH_PID_DIRECTORY'] = $Fixture.HelperPidDirectory
-        $environment['GIT_REMOTE_BENCH_STDERR'] = "controlled helper stderr token=$($script:FixtureSentinel)"
+        $environment['MYGITPULLER_BENCH_HELPER_MODE'] = 'hang'
+        $environment['MYGITPULLER_BENCH_HELPER_DELAY_MS'] = [string](($BenchmarkTimeoutSeconds + 30) * 1000)
+        $environment['MYGITPULLER_BENCH_HELPER_EXIT_CODE'] = '29'
+        $environment['MYGITPULLER_BENCH_HELPER_SPAWN_CHILD'] = '1'
+        $environment['MYGITPULLER_BENCH_HELPER_PID_DIRECTORY'] = $Fixture.HelperPidDirectory
+        $environment['MYGITPULLER_BENCH_HELPER_STDERR'] = "controlled helper stderr token=$($script:FixtureSentinel)"
     }
 
     $arguments = @('--root', $Fixture.ScanRoot, '--rescan', '-w', [string]$Cell.Workers, '-t', [string]$BenchmarkTimeoutSeconds, '--verbose-report')

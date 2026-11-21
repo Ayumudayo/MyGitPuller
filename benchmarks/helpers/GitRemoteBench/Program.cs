@@ -9,10 +9,10 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        var delayMilliseconds = ReadNonNegativeInt("GIT_REMOTE_BENCH_DELAY_MS", 60_000);
-        var exitCode = ReadNonNegativeInt("GIT_REMOTE_BENCH_EXIT_CODE", 1);
-        var mode = Environment.GetEnvironmentVariable("GIT_REMOTE_BENCH_MODE")?.Trim().ToLowerInvariant() ?? "hang";
-        var pidDirectory = Environment.GetEnvironmentVariable("GIT_REMOTE_BENCH_PID_DIRECTORY");
+        var delayMilliseconds = ReadNonNegativeInt("MYGITPULLER_BENCH_HELPER_DELAY_MS", 60_000);
+        var exitCode = ReadNonNegativeInt("MYGITPULLER_BENCH_HELPER_EXIT_CODE", 1);
+        var mode = Environment.GetEnvironmentVariable("MYGITPULLER_BENCH_HELPER_MODE")?.Trim().ToLowerInvariant() ?? "hang";
+        var pidDirectory = Environment.GetEnvironmentVariable("MYGITPULLER_BENCH_HELPER_PID_DIRECTORY");
 
         if (args.Contains(ChildArgument, StringComparer.Ordinal))
         {
@@ -22,7 +22,7 @@ internal static class Program
         }
 
         WritePid(pidDirectory, $"helper-{Environment.ProcessId}.pid");
-        var controlledError = Environment.GetEnvironmentVariable("GIT_REMOTE_BENCH_STDERR");
+        var controlledError = Environment.GetEnvironmentVariable("MYGITPULLER_BENCH_HELPER_STDERR");
         if (!string.IsNullOrEmpty(controlledError))
         {
             Console.Error.WriteLine(controlledError);
@@ -30,7 +30,7 @@ internal static class Program
         }
 
         Process? child = null;
-        if (ReadBoolean("GIT_REMOTE_BENCH_SPAWN_CHILD"))
+        if (ReadBoolean("MYGITPULLER_BENCH_HELPER_SPAWN_CHILD"))
         {
             child = SpawnBlockingChild(delayMilliseconds, exitCode, pidDirectory);
         }
@@ -43,7 +43,7 @@ internal static class Program
                 "protocol" => ServeMinimalRemoteHelperProtocol(delayMilliseconds, exitCode),
                 "hang" => Hang(delayMilliseconds, exitCode),
                 _ => throw new ArgumentException(
-                    $"Unknown GIT_REMOTE_BENCH_MODE '{mode}'. Expected hang, exit, or protocol.")
+                    $"Unknown MYGITPULLER_BENCH_HELPER_MODE '{mode}'. Expected hang, exit, or protocol.")
             };
         }
         finally
@@ -77,10 +77,10 @@ internal static class Program
             CreateNoWindow = true
         };
         startInfo.ArgumentList.Add(ChildArgument);
-        startInfo.Environment["GIT_REMOTE_BENCH_DELAY_MS"] = delayMilliseconds.ToString(CultureInfo.InvariantCulture);
-        startInfo.Environment["GIT_REMOTE_BENCH_EXIT_CODE"] = exitCode.ToString(CultureInfo.InvariantCulture);
-        startInfo.Environment["GIT_REMOTE_BENCH_PID_DIRECTORY"] = pidDirectory ?? string.Empty;
-        startInfo.Environment["GIT_REMOTE_BENCH_SPAWN_CHILD"] = "0";
+        startInfo.Environment["MYGITPULLER_BENCH_HELPER_DELAY_MS"] = delayMilliseconds.ToString(CultureInfo.InvariantCulture);
+        startInfo.Environment["MYGITPULLER_BENCH_HELPER_EXIT_CODE"] = exitCode.ToString(CultureInfo.InvariantCulture);
+        startInfo.Environment["MYGITPULLER_BENCH_HELPER_PID_DIRECTORY"] = pidDirectory ?? string.Empty;
+        startInfo.Environment["MYGITPULLER_BENCH_HELPER_SPAWN_CHILD"] = "0";
         return Process.Start(startInfo)
             ?? throw new InvalidOperationException("Could not start the blocking helper child.");
     }
