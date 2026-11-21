@@ -555,7 +555,8 @@ function New-RepositoryFixture {
         [int]$Branches = 1,
         [bool]$CreateLocalBranches = $true,
         [bool]$RemoteAhead = $false,
-        [string]$Category = 'repos'
+        [string]$Category = 'repos',
+        [string]$SeparateGitDirectory = ''
     )
 
     $remote = Join-Path $Fixture.Remotes "$Name.git"
@@ -577,13 +578,16 @@ function New-RepositoryFixture {
     $branchNames = @(for ($i = 1; $i -lt $Branches; $i++) { 'bench/{0:D4}' -f $i })
     Set-FixtureBranches $remote $branchNames $mainSha $Fixture.Environment
 
-    Invoke-FixtureGit $Fixture.Root @('clone', '--no-local', '--branch', 'main', $url, $repoDirectory) $Fixture.Environment | Out-Null
+    $cloneArgs = @('clone', '--no-local', '--branch', 'main')
+    if ($SeparateGitDirectory) { $cloneArgs += @('--separate-git-dir', $SeparateGitDirectory) }
+    Invoke-FixtureGit $Fixture.Root ($cloneArgs + @($url, $repoDirectory)) $Fixture.Environment | Out-Null
     if ($CreateLocalBranches -and $branchNames.Count) {
         Set-FixtureBranches $repoDirectory $branchNames $mainSha $Fixture.Environment
         $tracking = foreach ($branch in $branchNames) {
             "[branch `"$branch`"]`n`tremote = origin`n`tmerge = refs/heads/$branch`n"
         }
-        [IO.File]::AppendAllText((Join-Path $repoDirectory '.git/config'), ($tracking -join ''), [Text.UTF8Encoding]::new($false))
+        $admin = if ($SeparateGitDirectory) { $SeparateGitDirectory } else { Join-Path $repoDirectory '.git' }
+        [IO.File]::AppendAllText((Join-Path $admin 'config'), ($tracking -join ''), [Text.UTF8Encoding]::new($false))
     }
 
     if ($RemoteAhead) {
@@ -647,11 +651,9 @@ function New-ScannerFixture {
             Invoke-FixtureGit $Fixture.ScanRoot @('init') $Fixture.Environment | Out-Null
 
             $normal = New-RepositoryFixture $Fixture 'normal' 1 $true $false 'category-a'
-            $separate = New-RepositoryFixture $Fixture 'separate-git-dir' 1 $true $false 'category-b'
             $externalGitDirectory = Join-Path $Fixture.Root 'separate-git-dirs\separate-git-dir.git'
             New-Item -ItemType Directory -Path (Split-Path -Parent $externalGitDirectory) -Force | Out-Null
-            Move-Item -LiteralPath (Join-Path $separate.Repository '.git') -Destination $externalGitDirectory
-            Write-Utf8NoBom (Join-Path $separate.Repository '.git') ("gitdir: {0}`n" -f $externalGitDirectory.Replace('\', '/'))
+            New-RepositoryFixture $Fixture 'separate-git-dir' 1 $true $false 'category-b' -SeparateGitDirectory $externalGitDirectory | Out-Null
 
             # Create a real linked worktree whose administrative directory is outside the scan root.
             $worktreeSource = New-RepositoryFixture $Fixture 'worktree-source' 1 $true $false 'temporary'
