@@ -858,7 +858,7 @@ impl AppStore {
                 if v[1] == ops[3] {
                     cx.open_with_system(&path);
                 } else if v[1] == ops[0] {
-                    let text = mygitpuller_core::redact::redact(&std::fs::read_to_string(&path)?);
+                    let text = crate::reports::preview(&path)?;
                     let title = v[0].clone();
                     cx.defer_in(w, move |_, w, cx| {
                         w.open_dialog(cx, move |d, w, _| {
@@ -879,19 +879,7 @@ impl AppStore {
                         });
                     });
                 } else {
-                    let p = path.with_extension("json");
-                    let r: report::Report = config::read_json(&p)?
-                        .context("No structured data for this legacy report")?;
-                    let target = if v[1] == "CSV" {
-                        path.with_extension("csv")
-                    } else {
-                        path.with_extension("export.json")
-                    };
-                    if v[1] == "CSV" {
-                        config::atomic(&target, report::csv(&r).as_bytes())?
-                    } else {
-                        config::save_json(&target, &r)?
-                    }
+                    let target = crate::reports::export(&path, v[1] == "CSV")?;
                     s.banner = Some(target.display().to_string())
                 }
                 Ok(())

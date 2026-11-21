@@ -33,7 +33,7 @@ impl Loaded {
                 inventory.warnings.push(e.to_string());
                 Vec::new()
             });
-        let reports = report::history(&inventory.root)?;
+        let reports = crate::reports::history(&inventory.root)?;
         Ok(Self {
             config,
             inventory,

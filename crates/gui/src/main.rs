@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod dialogs;
+mod reports;
 mod store;
 mod table;
 #[cfg(test)]
