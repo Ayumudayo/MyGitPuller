@@ -28,6 +28,20 @@ internal static class GitProcessOutputDrain
 {
     public static readonly TimeSpan PostExitGracePeriod = TimeSpan.FromSeconds(2);
 
+    public static Task<string> StartReader(StreamReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        // CreatePipe produces synchronous handles. ReadToEndAsync therefore queues blocking
+        // reads on the ThreadPool, where repository workers also block waiting for Git.
+        // Give each pipe its own reader so stdout/stderr and EOF can progress independently
+        // of those workers. There are only two readers per active process session.
+        return Task.Factory.StartNew(
+            reader.ReadToEnd,
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+            TaskScheduler.Default);
+    }
+
     public static bool WaitForCompletion(Task<string> standardOutput, Task<string> standardError)
     {
         ArgumentNullException.ThrowIfNull(standardOutput);
@@ -510,8 +524,8 @@ internal sealed class WindowsJobGitProcessLauncher : IGitProcessLauncher
             this.stderrReader = stderrReader;
             this.stdinWriter = stdinWriter;
             processRegistration = ActiveGitProcessRegistry.Register(workingDirectory, unchecked((int)processId));
-            StandardOutput = stdoutReader.ReadToEndAsync();
-            StandardError = stderrReader.ReadToEndAsync();
+            StandardOutput = GitProcessOutputDrain.StartReader(stdoutReader);
+            StandardError = GitProcessOutputDrain.StartReader(stderrReader);
         }
 
         public Task<string> StandardOutput { get; }

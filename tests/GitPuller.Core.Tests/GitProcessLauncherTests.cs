@@ -74,6 +74,95 @@ public sealed class GitProcessLauncherTests : IDisposable
     }
 
     [Fact]
+    public async Task OutputReaders_RunOnDedicatedThreadsOutsideTheCallingScheduler()
+    {
+        using var readersStarted = new CountdownEvent(2);
+        using var releaseReaders = new ManualResetEventSlim();
+        using var stdout = new BlockingOutputReader("stdout", readersStarted, releaseReaders);
+        using var stderr = new BlockingOutputReader("stderr", readersStarted, releaseReaders);
+        Task<string>? standardOutput = null;
+        Task<string>? standardError = null;
+        var startReaders = new Task(() =>
+        {
+            standardOutput = GitProcessOutputDrain.StartReader(stdout);
+            standardError = GitProcessOutputDrain.StartReader(stderr);
+        });
+        startReaders.RunSynchronously(new InlineOnlyTaskScheduler());
+
+        try
+        {
+            Assert.True(readersStarted.Wait(TimeSpan.FromSeconds(5)), "Both readers must progress while the caller is blocked.");
+            Assert.False(stdout.IsThreadPoolThread);
+            Assert.False(stderr.IsThreadPoolThread);
+            Assert.NotEqual(stdout.ThreadId, stderr.ThreadId);
+            Assert.Same(TaskScheduler.Default, stdout.Scheduler);
+            Assert.Same(TaskScheduler.Default, stderr.Scheduler);
+        }
+        finally
+        {
+            releaseReaders.Set();
+            await Task.WhenAll(standardOutput!, standardError!).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.True(GitProcessOutputDrain.WaitForCompletion(standardOutput!, standardError!));
+        Assert.Equal("stdout", await standardOutput!);
+        Assert.Equal("stderr", await standardError!);
+    }
+
+    [Fact]
+    public async Task OutputReaders_PropagateReadFailureWithoutBlockingTheOtherPipe()
+    {
+        using var failingReader = new FailingOutputReader();
+        using var successfulReader = new StreamReader(new MemoryStream(Encoding.UTF8.GetBytes("complete stderr")));
+        var standardOutput = GitProcessOutputDrain.StartReader(failingReader);
+        var standardError = GitProcessOutputDrain.StartReader(successfulReader);
+
+        var exception = await Assert.ThrowsAsync<IOException>(() => standardOutput.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("simulated pipe read failure", exception.Message);
+        Assert.Equal("complete stderr", await standardError.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Throws<AggregateException>(() => GitProcessOutputDrain.WaitForCompletion(standardOutput, standardError));
+    }
+
+    [Fact]
+    public async Task WindowsJobLauncher_DrainsLargeMixedOutputAndPreservesStandardInput()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
+            WorkingDirectory = tempRoot,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        startInfo.ArgumentList.Add("-NoProfile");
+        startInfo.ArgumentList.Add("-NonInteractive");
+        startInfo.ArgumentList.Add("-Command");
+        startInfo.ArgumentList.Add("[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $value = [Console]::ReadLine(); 1..1200 | ForEach-Object { [Console]::Out.WriteLine('out-' + $_ + '-' + $value); [Console]::Error.WriteLine('err-' + $_ + '-' + $value) }");
+
+        using var process = new WindowsJobGitProcessLauncher().Start(startInfo);
+        process.WriteStandardInput("입력 테스트\n");
+        process.CloseStandardInput();
+
+        Assert.True(process.WaitForExit(10_000));
+        Assert.True(process.WaitForTreeExit(TimeSpan.FromSeconds(5), out var reason), reason);
+        Assert.True(GitProcessOutputDrain.WaitForCompletion(process.StandardOutput, process.StandardError));
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal(string.Concat(Enumerable.Range(1, 1200).Select(index => $"out-{index}-입력 테스트{Environment.NewLine}")), await process.StandardOutput);
+        Assert.Equal(string.Concat(Enumerable.Range(1, 1200).Select(index => $"err-{index}-입력 테스트{Environment.NewLine}")), await process.StandardError);
+    }
+
+    [Fact]
     public void DefaultProcessLauncher_FailsFastOutsideWindows()
     {
         var exception = Assert.Throws<PlatformNotSupportedException>(
@@ -334,6 +423,38 @@ public sealed class GitProcessLauncherTests : IDisposable
     {
         ConfirmationAttempted = true
     };
+
+    private sealed class BlockingOutputReader(string output, CountdownEvent readersStarted, ManualResetEventSlim releaseReaders)
+        : StreamReader(Stream.Null)
+    {
+        public bool IsThreadPoolThread { get; private set; }
+        public int ThreadId { get; private set; }
+        public TaskScheduler? Scheduler { get; private set; }
+
+        public override string ReadToEnd()
+        {
+            IsThreadPoolThread = Thread.CurrentThread.IsThreadPoolThread;
+            ThreadId = Environment.CurrentManagedThreadId;
+            Scheduler = TaskScheduler.Current;
+            readersStarted.Signal();
+            releaseReaders.Wait();
+            return output;
+        }
+
+        public override Task<string> ReadToEndAsync() => throw new InvalidOperationException("Synchronous pipe readers must not use ThreadPool-backed async reads.");
+    }
+
+    private sealed class FailingOutputReader() : StreamReader(Stream.Null)
+    {
+        public override string ReadToEnd() => throw new IOException("simulated pipe read failure");
+    }
+
+    private sealed class InlineOnlyTaskScheduler : TaskScheduler
+    {
+        protected override IEnumerable<Task>? GetScheduledTasks() => [];
+        protected override void QueueTask(Task task) => throw new InvalidOperationException("Output readers must not inherit the caller's scheduler.");
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => TryExecuteTask(task);
+    }
 
     private sealed class OneShotTimeoutExecutor : IGitCommandExecutor
     {
