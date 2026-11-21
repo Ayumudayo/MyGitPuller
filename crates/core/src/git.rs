@@ -155,7 +155,16 @@ impl<'a> Git<'a> {
             return Ok(false);
         }
         let mut removed = false;
-        for event in locks::recover(repo, self.options.lock_age()?, observed, self.cancel)? {
+        let age = if self.operations.last().is_some_and(|op| {
+            op.outcome == "timeout"
+                && op.tree_exited
+                && repo.workdir() == Some(op.working_directory.as_path())
+        }) {
+            std::time::Duration::ZERO
+        } else {
+            self.options.lock_age()?
+        };
+        for event in locks::recover(repo, age, observed, self.cancel)? {
             if event.outcome == LockOutcome::Removed {
                 self.messages.push(format!(
                     "Removed stale Git lock file: {}",
@@ -206,7 +215,14 @@ impl<'a> Git<'a> {
                 return Err(failure);
             }
             let err = op.stderr.to_lowercase();
-            if let Some(lock) = locks::reported_lock(&op.stderr, dir) {
+            let lock = locks::reported_lock(&op.stderr, dir);
+            if op.outcome == "timeout"
+                && self.options.stale_git_lock_cleanup
+                && self.options.sync_mode() == crate::SyncMode::ForceMirror
+            {
+                self.clean_locks(&gix::open(dir)?, None)?;
+            }
+            if let Some(lock) = lock {
                 self.clean_locks(&gix::open(dir)?, Some(&lock))?;
                 if attempt >= 3 {
                     return Err(failure);

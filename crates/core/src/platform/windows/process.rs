@@ -356,8 +356,10 @@ pub fn run_process(
         drop(registration);
         drop(job);
         let until = Instant::now() + Duration::from_secs(2);
+        let mut drained = true;
         while !(out.is_finished() && err.is_finished() && writer.is_finished()) {
             if Instant::now() >= until {
+                drained = false;
                 for handle in [
                     out.as_raw_handle(),
                     err.as_raw_handle(),
@@ -384,7 +386,7 @@ pub fn run_process(
             stderr,
             code,
             reason,
-            tree_exited,
+            tree_exited: tree_exited && drained,
         })
     }
 }

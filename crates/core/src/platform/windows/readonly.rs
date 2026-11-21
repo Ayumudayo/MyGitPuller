@@ -75,6 +75,58 @@ fn permitted(command: &str) -> bool {
     args == DIFF
 }
 
+fn git_version_resource(image: &Path) -> anyhow::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let path = wide(image.as_os_str())?;
+    let mut ignored = 0;
+    let bytes = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), &mut ignored) };
+    if bytes == 0 {
+        return Ok(false);
+    }
+    let mut data = vec![0u32; (bytes as usize).div_ceil(4)];
+    super::check(unsafe {
+        GetFileVersionInfoW(path.as_ptr(), 0, bytes, data.as_mut_ptr().cast())
+    })?;
+    let query = |name: &str| -> Option<(*const u16, u32)> {
+        let key = wide(OsStr::new(name)).ok()?;
+        let mut result = std::ptr::null_mut();
+        let mut len = 0;
+        let ok =
+            unsafe { VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut result, &mut len) };
+        (ok != 0 && !result.is_null() && len > 0).then_some((result.cast(), len))
+    };
+    let Some((languages, length)) = query(r"\VarFileInfo\Translation") else {
+        return Ok(false);
+    };
+    // Translation entries are pairs of a language id and a code page (both WORD).
+    for language in
+        unsafe { std::slice::from_raw_parts(languages, length as usize / 2) }.chunks_exact(2)
+    {
+        let matches = [
+            ("ProductName", "Git"),
+            ("FileDescription", "Git for Windows"),
+            ("CompanyName", "The Git Development Community"),
+        ]
+        .iter()
+        .all(|(key, expected)| {
+            let name = format!(
+                r"\StringFileInfo\{:04x}{:04x}\{key}",
+                language[0], language[1]
+            );
+            query(&name).is_some_and(|(s, len)| {
+                let value = unsafe { std::slice::from_raw_parts(s, len as usize) };
+                String::from_utf16_lossy(value).trim_end_matches('\0') == *expected
+            })
+        });
+        if matches {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Called with the process identity handle held. Query only the identified git.exe.
 pub(super) fn known_diff(
     pid: u32,
@@ -110,7 +162,7 @@ pub(super) fn known_diff(
         dunce::canonicalize(p)
             .is_ok_and(|p| crate::path::identity(&p) == crate::path::identity(&image))
     };
-    if !trusted.iter().any(|p| same_path(p)) {
+    if !trusted.iter().any(|p| same_path(p)) || !git_version_resource(&image)? {
         return Ok(false);
     }
     #[derive(Deserialize)]

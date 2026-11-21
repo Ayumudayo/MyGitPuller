@@ -3,6 +3,7 @@ use crate::{
     platform::{self, Cancellation, LockOutcome},
 };
 use anyhow::{Context, Result};
+use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -150,12 +151,30 @@ fn scan(
 pub fn reported_lock(stderr: &str, cwd: &Path) -> Option<PathBuf> {
     for line in stderr.lines() {
         let lower = line.to_ascii_lowercase();
-        if !lower.contains("unable to create") || !lower.contains("file exists") {
-            continue;
+        if let Some(reference) = line
+            .trim()
+            .strip_prefix("error: fetching ref refs/")
+            .and_then(|s| s.strip_suffix(" failed: reference already exists"))
+        {
+            if !reference.is_empty()
+                && !reference.chars().any(char::is_whitespace)
+                && gix::validate::reference::name(format!("refs/{reference}").as_bytes().as_bstr())
+                    .is_ok()
+            {
+                let git = gix::open(cwd).ok()?;
+                return Some(git.common_dir().join(format!("refs/{reference}.lock")));
+            }
         }
-        let start = line.find('\'')? + 1;
-        let end = line[start..].find('\'')? + start;
-        let file = PathBuf::from(&line[start..end]);
+        let Some(start) = lower.find("unable to create '") else {
+            continue;
+        };
+        let Some(end) = lower.rfind("': file exists") else {
+            continue;
+        };
+        let Some(name) = line.get(start + "unable to create '".len()..end) else {
+            continue;
+        };
+        let file = PathBuf::from(name);
         if file.extension().is_some_and(|e| e == "lock") {
             let repo = gix::open(cwd).ok()?;
             let full = cwd.join(file);
