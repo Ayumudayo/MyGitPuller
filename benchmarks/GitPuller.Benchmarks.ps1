@@ -30,6 +30,8 @@ param(
 
     [switch]$KeepTemp,
 
+    [switch]$SnapshotTimingFixtures,
+
     [switch]$TraceCommands,
 
     [switch]$DryRun,
@@ -256,8 +258,7 @@ function New-IsolatedGitEnvironment {
     $hooks = Join-Path $configRoot 'hooks'
     $templates = Join-Path $configRoot 'templates'
     New-Item -ItemType Directory -Path $homeDirectory, $xdg, $hooks, $templates -Force | Out-Null
-    $globalConfig = Join-Path $configRoot 'global.gitconfig'
-    Write-Utf8NoBom $globalConfig ''
+    $globalConfig = Join-Path $homeDirectory '.gitconfig'
 
     $settings = [ordered]@{
         'protocol.file.allow' = 'always'
@@ -271,7 +272,19 @@ function New-IsolatedGitEnvironment {
         'init.templateDir' = $templates
     }
 
+    # The application strips process-level Git config overrides. Keep fixture
+    # policy in its isolated global file so child Git and submodules see it.
+    $configLines = foreach ($entry in $settings.GetEnumerator()) {
+        $section, $key = $entry.Key.Split('.', 2)
+        if ($key.Contains('.')) {
+            $subsection, $key = $key.Split('.', 2)
+            "[$section ""$subsection""]"
+        } else { "[$section]" }
+        "$key = ""$($entry.Value.Replace('\', '/').Replace('"', '\"'))"""
+    }
+    Write-Utf8NoBom $globalConfig ($configLines -join [Environment]::NewLine)
     $environment = @{
+        MYGITPULLER_LANG = 'en'
         HOME = $homeDirectory
         USERPROFILE = $homeDirectory
         XDG_CONFIG_HOME = $xdg
@@ -510,6 +523,31 @@ function Show-ResolvedPlan {
     return $total
 }
 
+function Set-FixtureBranches {
+    param([string]$Directory, [string[]]$Branches, [string]$Commit, [hashtable]$Environment)
+    if ($Branches.Count -eq 0) { return }
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+    $start.Arguments = 'update-ref --stdin'
+    $start.WorkingDirectory = $Directory
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.CreateNoWindow = $true
+    foreach ($key in $Environment.Keys) {
+        if ($null -eq $Environment[$key]) { $start.EnvironmentVariables.Remove($key) }
+        else { $start.EnvironmentVariables[$key] = $Environment[$key] }
+    }
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        foreach ($branch in $Branches) {
+            $proc.StandardInput.Write("create refs/heads/$branch $Commit`n")
+        }
+        $proc.StandardInput.Close()
+        $proc.WaitForExit()
+        if ($proc.ExitCode) { throw "Could not create benchmark fixture refs ($($proc.ExitCode))" }
+    } finally { $proc.Dispose() }
+}
+
 function New-RepositoryFixture {
     param(
         [object]$Fixture,
@@ -536,19 +574,16 @@ function New-RepositoryFixture {
     Invoke-FixtureGit $remote @('symbolic-ref', 'HEAD', 'refs/heads/main') $Fixture.Environment | Out-Null
     $mainSha = (Invoke-FixtureGit $seed @('rev-parse', 'HEAD') $Fixture.Environment).Trim()
 
-    for ($branchIndex = 1; $branchIndex -lt $Branches; $branchIndex++) {
-        $branchName = 'bench/{0:D4}' -f $branchIndex
-        Invoke-FixtureGit $remote @('update-ref', "refs/heads/$branchName", $mainSha) $Fixture.Environment | Out-Null
-    }
+    $branchNames = @(for ($i = 1; $i -lt $Branches; $i++) { 'bench/{0:D4}' -f $i })
+    Set-FixtureBranches $remote $branchNames $mainSha $Fixture.Environment
 
     Invoke-FixtureGit $Fixture.Root @('clone', '--no-local', '--branch', 'main', $url, $repoDirectory) $Fixture.Environment | Out-Null
-    if ($CreateLocalBranches) {
-        for ($branchIndex = 1; $branchIndex -lt $Branches; $branchIndex++) {
-            $branchName = 'bench/{0:D4}' -f $branchIndex
-            Invoke-FixtureGit $repoDirectory @('update-ref', "refs/heads/$branchName", "refs/remotes/origin/$branchName") $Fixture.Environment | Out-Null
-            Invoke-FixtureGit $repoDirectory @('config', "branch.$branchName.remote", 'origin') $Fixture.Environment | Out-Null
-            Invoke-FixtureGit $repoDirectory @('config', "branch.$branchName.merge", "refs/heads/$branchName") $Fixture.Environment | Out-Null
+    if ($CreateLocalBranches -and $branchNames.Count) {
+        Set-FixtureBranches $repoDirectory $branchNames $mainSha $Fixture.Environment
+        $tracking = foreach ($branch in $branchNames) {
+            "[branch `"$branch`"]`n`tremote = origin`n`tmerge = refs/heads/$branch`n"
         }
+        [IO.File]::AppendAllText((Join-Path $repoDirectory '.git/config'), ($tracking -join ''), [Text.UTF8Encoding]::new($false))
     }
 
     if ($RemoteAhead) {
@@ -851,7 +886,7 @@ function Get-RepositoryPrecondition {
     $status = @((Invoke-GitOrMarker $Repository @('status', '--porcelain=v1', '--ignored', '--untracked-files=all') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object)
     $head = Invoke-GitOrMarker $Repository @('symbolic-ref', '-q', 'HEAD') $Fixture.Environment
     $upstream = Invoke-GitOrMarker $Repository @('rev-parse', '--symbolic-full-name', '@{upstream}') $Fixture.Environment
-    $submodules = @((Invoke-GitOrMarker $Repository @('submodule', 'status', '--recursive') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object)
+    $submodules = @(Get-SubmoduleStatus $Fixture $Repository)
 
     $locks = New-Object System.Collections.Generic.List[object]
     $gitDirectoryRaw = Invoke-GitOrMarker $Repository @('rev-parse', '--absolute-git-dir') $Fixture.Environment
@@ -1143,6 +1178,18 @@ function Get-ReportContract {
     return [pscustomobject]@{ Hash = ConvertTo-Sha256 $canonical; Manifest = $contract }
 }
 
+function Get-SubmoduleStatus {
+    param([object]$Fixture, [string]$Repository, [string[]]$IndexEntries)
+    # Plain timing fixtures have no gitlinks. Check the actual index even if .gitmodules is missing.
+    if ($SnapshotTimingFixtures -and -not (Test-Path -LiteralPath (Join-Path $Repository '.gitmodules'))) {
+        if (-not $PSBoundParameters.ContainsKey('IndexEntries')) {
+            $IndexEntries = (Invoke-GitOrMarker $Repository @('ls-files','--stage') $Fixture.Environment) -split "`r?`n"
+        }
+        if (-not ($IndexEntries -match '^(160000 |<git-error:)')) { return }
+    }
+    (Invoke-GitOrMarker $Repository @('submodule','status','--recursive') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object
+}
+
 function Get-CanonicalRepositoryState {
     param([object]$Fixture, [string]$Repository)
 
@@ -1178,7 +1225,7 @@ function Get-CanonicalRepositoryState {
 
     $untracked = @((Invoke-GitOrMarker $Repository @('ls-files', '--others', '--exclude-standard') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object)
     $ignored = @((Invoke-GitOrMarker $Repository @('ls-files', '--others', '--ignored', '--exclude-standard') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object)
-    $submoduleStatus = @((Invoke-GitOrMarker $Repository @('submodule', 'status', '--recursive') $Fixture.Environment) -split "`r?`n" | Where-Object { $_ } | Sort-Object)
+    $submoduleStatus = @(Get-SubmoduleStatus $Fixture $Repository $indexEntries)
     $submodules = New-Object System.Collections.Generic.List[object]
     foreach ($statusLine in $submoduleStatus) {
         $statusMatch = [regex]::Match($statusLine, '^\s*([-+U]?)([0-9a-fA-F]{40})\s+([^\s]+)(?:\s+\((.*?)\))?\s*$')
@@ -2065,14 +2112,23 @@ function Invoke-OneBenchmarkSample {
         [string]$SampleId,
         [string]$Phase,
         [int]$PairIndex,
-        [int]$OrderIndex
+        [int]$OrderIndex,
+        [object]$Snapshot
     )
 
     $fixtureKey = (ConvertTo-Sha256 "$($Cell.Key)|$SampleId").Substring(0, 12)
     $fixtureRoot = Join-Path (Join-Path $script:RunRoot 's') $fixtureKey
     $fixture = $null
     try {
-        $fixture = New-ScenarioFixture $Cell $fixtureRoot
+        if ($Snapshot) {
+            # The archived configs contain absolute file:// URLs. Restore at the exact golden path.
+            $fixture = $Snapshot.Fixture
+            $fixtureRoot = $fixture.Root
+            Assert-BenchmarkCondition (-not (Test-Path -LiteralPath $fixtureRoot)) 'Timing fixture was not released'
+            $null = [IO.Directory]::CreateDirectory($fixtureRoot)
+            Invoke-NativeChecked $Snapshot.Tar @('-xf', $Snapshot.Archive, '-C', $fixtureRoot) $script:RunRoot | Out-Null
+        }
+        else { $fixture = New-ScenarioFixture $Cell $fixtureRoot }
         $precondition = Get-FixturePrecondition $fixture $Cell
         if ($precondition.PreconditionHash -ne $Golden.PreconditionHash) {
             $mismatchOutput = Join-Path (Join-Path (Join-Path $script:OutputRoot 'cells') $Cell.Key) "samples\$SampleId"
@@ -2430,6 +2486,14 @@ function Invoke-BenchmarkCell {
     }) $goldenFixture.Root
 
     $slots = @(Get-ExecutionSlots $Cell $ResolvedExecutables)
+    $snapshot = $null
+    if ($SnapshotTimingFixtures -and -not $KeepTemp -and $Cell.Tier -in @('median','calibration','tail')) {
+        $tar = (Get-Command tar.exe -CommandType Application | Select-Object -First 1).Source
+        $archive = Join-Path $script:RunRoot "$goldenKey.tar"
+        Invoke-NativeChecked $tar @('-cf', $archive, '-C', $goldenRoot, '.') $script:RunRoot | Out-Null
+        $snapshot = [pscustomobject]@{ Fixture = $goldenFixture; Archive = $archive; Tar = $tar }
+        Remove-SafeBenchmarkChild $goldenRoot
+    }
     $samples = New-Object System.Collections.Generic.List[object]
     $cellSeed = $RandomSeed
     foreach ($character in $Cell.Key.ToCharArray()) { $cellSeed = (($cellSeed * 31) + [int]$character) -band 0x7fffffff }
@@ -2445,7 +2509,7 @@ function Invoke-BenchmarkCell {
             $slot = $order[$orderIndex]
             $sampleId = '{0}-p{1:D3}-o{2}-{3}' -f $phase, $pairIndex, $orderIndex, $slot.Role
             Write-Host "  Running $sampleId ($($slot.Label))"
-            $sample = Invoke-OneBenchmarkSample $Cell $slot $golden $sampleId $phase $pairIndex $orderIndex
+            $sample = Invoke-OneBenchmarkSample $Cell $slot $golden $sampleId $phase $pairIndex $orderIndex $snapshot
             $samples.Add($sample)
             $pairSamples.Add($sample)
         }
@@ -2465,6 +2529,7 @@ function Invoke-BenchmarkCell {
         Statistics = $statistics
     }) $goldenFixture.Root
     Assert-NoSentinelArtifact $cellOutput
+    if ($snapshot) { Remove-Item -LiteralPath $snapshot.Archive }
     if (-not $KeepTemp) { Remove-SafeBenchmarkChild $goldenRoot }
     return [pscustomobject]@{ CellKey = $Cell.Key; Statistics = $statistics; SampleCount = $samples.Count; PairParityRequired = $slots.Count -eq 2; PairParityArtifactCount = if ($slots.Count -eq 2) { $totalPairs } else { 0 } }
 }
@@ -2564,6 +2629,7 @@ try {
         PlannedCliProcessRunCount = $plannedRuns
         HostileInheritedEnvironmentSelfTestPassed = $script:HostileEnvironmentSelfTestPassed
         TraceCommands = [bool]$TraceCommands
+        SnapshotTimingFixtures = [bool]$SnapshotTimingFixtures
         DetailedTracePolicy = 'automatic for correctness/custom; opt-in elsewhere'
         CanonicalPostStateParityRequiredForPairs = $true
         Thresholds = [ordered]@{
