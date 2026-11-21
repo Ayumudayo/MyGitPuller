@@ -170,3 +170,53 @@ fn cancel_discards_draft_and_submit_switches_language(cx: &mut TestAppContext) {
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn close_confirmation_cancels_only_after_confirmation(cx: &mut TestAppContext) {
+    use crate::{BusyGate, Cancellation};
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    let token = Cancellation::new().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.busy = BusyGate::Syncing;
+            s.token = Some(token.clone());
+            s.work(BusyGate::Managing, None, w, cx, |_, _| {
+                panic!("busy operation accepted")
+            });
+            assert_eq!(s.busy, BusyGate::Syncing);
+            s.close_prompt(w, cx);
+        })
+    })
+    .unwrap();
+    for accept in [false, true] {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(
+                if accept {
+                    "commit-draft"
+                } else {
+                    "cancel-draft"
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        cx.update_window(handle, |_, w, cx| {
+            view.update(cx, |s, cx| {
+                assert_eq!(token.is_canceled(), accept);
+                assert_eq!(s.close_after, accept);
+                assert_eq!(s.busy, BusyGate::Syncing);
+                if !accept {
+                    s.close_prompt(w, cx);
+                }
+            })
+        })
+        .unwrap();
+    }
+}

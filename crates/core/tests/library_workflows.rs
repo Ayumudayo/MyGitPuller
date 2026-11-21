@@ -461,3 +461,33 @@ fn inspect_covers_common_worktree_and_module_locks_without_following_junctions()
     assert_eq!(fs::read(&precious).unwrap(), b"retain");
     fs::remove_dir(&junction).unwrap();
 }
+
+#[test]
+fn scan_reads_index_worktree_and_divergent_upstream_without_network() {
+    let f = Fixture::new();
+    let snapshot = || {
+        Inventory::scan(&f.root, &[], true, &f.cancel)
+            .unwrap()
+            .repos
+            .remove(0)
+    };
+    let initial = snapshot();
+    assert_eq!(initial.dirty, Some(false));
+    assert_eq!(initial.ahead, Some(0));
+    assert_eq!(initial.behind, Some(0));
+    fs::write(f.repo.join("untracked"), "mine").unwrap();
+    assert_eq!(snapshot().dirty, Some(true));
+    command(&f.repo, &["add", "untracked"]);
+    assert_eq!(snapshot().dirty, Some(true));
+    command(&f.repo, &["commit", "-m", "local"]);
+    f.advance();
+    command(&f.repo, &["fetch", "origin"]);
+    let divergent = snapshot();
+    assert_eq!(divergent.dirty, Some(false));
+    assert_eq!((divergent.ahead, divergent.behind), (Some(1), Some(1)));
+    assert_eq!(divergent.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(
+        divergent.head.as_deref(),
+        Some(&command(&f.repo, &["rev-parse", "HEAD"])[..7])
+    );
+}
