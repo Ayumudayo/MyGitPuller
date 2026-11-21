@@ -6,8 +6,10 @@ if (-not $OutputDirectory) { $OutputDirectory = Join-Path $project 'artifacts\re
 $destination = [IO.Path]::GetFullPath($OutputDirectory)
 Push-Location -LiteralPath $project
 try {
-    & cargo build --release --locked --workspace -j $Jobs
-    if ($LASTEXITCODE) { throw "Cargo build failed ($LASTEXITCODE)" }
+    foreach ($package in @('mygitpuller-cli', 'mygitpuller-gui')) {
+        & cargo build --release --locked -p $package -j $Jobs
+        if ($LASTEXITCODE) { throw "Cargo build failed for $package ($LASTEXITCODE)" }
+    }
     $metadata = (& cargo metadata --locked --format-version 1 --no-deps) | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
     $null = [IO.Directory]::CreateDirectory($destination)
