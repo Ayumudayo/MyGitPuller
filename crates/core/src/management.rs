@@ -63,10 +63,29 @@ fn relative_category(root: &Path, path: &Path) -> Result<String> {
 fn mutex(root: &Path, cancel: &Cancellation) -> Result<NamedMutex> {
     NamedMutex::acquire("MyGitPuller_Root_", root, Duration::from_secs(60), cancel)
 }
+fn retry_sharing(
+    cancel: &Cancellation,
+    mut action: impl FnMut() -> std::io::Result<()>,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        cancel.check()?;
+        match action() {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145))
+                    && start.elapsed() < Duration::from_secs(1) =>
+            {
+                cancel.wait(Duration::from_millis(40));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
 fn move_commit(from: &Path, to: &Path, c: &LibraryConfig, cancel: &Cancellation) -> Result<()> {
     available(to)?;
     fs::create_dir_all(to.parent().context("Missing parent")?)?;
-    fs::rename(from, to)?;
+    retry_sharing(cancel, || fs::rename(from, to))
+        .with_context(|| format!("Moving {} to {}", from.display(), to.display()))?;
     if let Err(e) = c.save(cancel) {
         fs::rename(to, from).with_context(|| {
             format!(
@@ -387,12 +406,15 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
     if dest.try_exists()? {
         remove_tree(&dest).with_context(|| format!("Finishing deletion: {}", dest.display()))?;
     }
-    c.removed_repositories.retain(|r| r.removed_path != dest);
-    c.save(cancel)?;
-    if dest.parent().is_some_and(Path::is_dir) {
-        fs::remove_dir(dest.parent().unwrap())?;
+    let staging = dest
+        .parent()
+        .context("Missing deletion staging directory")?;
+    if staging.try_exists()? {
+        retry_sharing(cancel, || fs::remove_dir(staging))
+            .with_context(|| format!("Removing empty directory {}", staging.display()))?;
     }
-    Ok(())
+    c.removed_repositories.retain(|r| r.removed_path != dest);
+    c.save(cancel)
 }
 pub fn create_category(root: &Path, cat: &str, cancel: &Cancellation) -> Result<()> {
     let root = dunce::canonicalize(root)?;

@@ -491,3 +491,31 @@ fn scan_reads_index_worktree_and_divergent_upstream_without_network() {
         Some(&command(&f.repo, &["rev-parse", "HEAD"])[..7])
     );
 }
+
+#[test]
+fn purge_preserves_a_recoverable_record_while_windows_holds_the_archive() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    let f = Fixture::new();
+    let archive = management::remove(&f.root, "checkout", &f.cancel).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(archive.join("tracked"))
+        .unwrap();
+    assert!(management::purge(&f.root, "checkout", &f.cancel).is_err());
+    assert_eq!(
+        LibraryConfig::load(&f.root)
+            .unwrap()
+            .removed_repositories
+            .len(),
+        1
+    );
+    drop(held);
+    management::purge(&f.root, "checkout", &f.cancel).unwrap();
+    assert!(
+        LibraryConfig::load(&f.root)
+            .unwrap()
+            .removed_repositories
+            .is_empty()
+    );
+}
