@@ -179,6 +179,9 @@ type TabNote = Rc<dyn Fn(usize) -> Option<String>>;
 
 struct Draft {
     owner: WeakEntity<AppStore>,
+    /// Holds the focus when a tab switch hides the focused input, so Escape
+    /// still reaches the dialog.
+    nav_focus: FocusHandle,
     fields: Vec<(Field, Entity<InputState>)>,
     tabs: Vec<FormTab>,
     active_tab: usize,
@@ -201,6 +204,29 @@ impl Draft {
                 _ => f.value.clone(),
             })
             .collect()
+    }
+
+    /// Applies the form; `true` when the dialog should close.
+    fn commit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let values = self.values(cx);
+        let apply = self.submit.clone();
+        let result = self
+            .owner
+            .update(cx, |owner, cx| apply(values, owner, w, cx));
+        match result {
+            Ok(Err(e)) => {
+                self.error = redact(&e.to_string());
+                cx.notify();
+                false
+            }
+            Ok(Ok(())) | Err(_) => true,
+        }
+    }
+
+    /// Enter submits short forms. Destructive prompts and the tabbed settings
+    /// need their button, so there it does nothing.
+    fn commit_with_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.danger && self.tabs.is_empty() && self.commit(w, cx)
     }
 
     fn recompute_preview(&mut self, cx: &App) {
@@ -362,7 +388,7 @@ impl Draft {
                     opts = opts.child(if value == &f.value {
                         b.primary()
                     } else {
-                        b.ghost()
+                        b.outline()
                     });
                 }
                 field = field.child(opts);
@@ -476,7 +502,10 @@ impl Render for Draft {
             if !self.preview_text.is_empty() {
                 body = body.child(
                     div()
+                        .id("draft-preview-box")
+                        .test_support()
                         .p_2()
+                        .text_sm()
                         .rounded_md()
                         .bg(cx.theme().secondary)
                         .text_color(cx.theme().secondary_foreground)
@@ -490,6 +519,7 @@ impl Render for Draft {
         } else {
             let p = crate::theme::palette(cx.theme().is_dark(), false);
             let mut nav = div()
+                .track_focus(&self.nav_focus)
                 .w(px(196.))
                 .flex_shrink_0()
                 .p_2()
@@ -543,8 +573,9 @@ impl Render for Draft {
                         })
                         .child(Icon::new(tab.icon).small())
                         .child(div().truncate().child(tab.label.clone()))
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                        .on_click(cx.listener(move |s, _, w, cx| {
                             s.active_tab = idx;
+                            w.focus(&s.nav_focus, cx);
                             cx.notify();
                         })),
                 );
@@ -554,7 +585,8 @@ impl Render for Draft {
                 .id("form-body")
                 .flex_1()
                 .min_w_0()
-                .min_h(px(360.).min(max_body_h))
+                // Fixed so switching tabs does not resize the dialog.
+                .min_h(px(640.).min(max_body_h))
                 .max_h(max_body_h)
                 .overflow_y_scrollbar()
                 .pr_2()
@@ -631,7 +663,10 @@ impl Render for Draft {
             if !self.preview_text.is_empty() {
                 pane = pane.child(
                     div()
+                        .id("draft-preview-box")
+                        .test_support()
                         .p_2()
+                        .text_sm()
                         .rounded_md()
                         .bg(cx.theme().secondary)
                         .text_color(cx.theme().secondary_foreground)
@@ -652,22 +687,16 @@ impl Render for Draft {
         let ok = Button::new("commit-draft")
             .label(self.ok.clone())
             .on_click(cx.listener(|s, _, w, cx| {
-                let values = s.values(cx);
-                let apply = s.submit.clone();
-                let result = s.owner.update(cx, |owner, cx| apply(values, owner, w, cx));
-                match result {
-                    Ok(Ok(())) => w.close_dialog(cx),
-                    Ok(Err(e)) => {
-                        s.error = redact(&e.to_string());
-                        cx.notify()
-                    }
-                    Err(_) => w.close_dialog(cx),
+                if s.commit(w, cx) {
+                    w.close_dialog(cx);
                 }
             }));
         let mut root = div().flex().flex_col().gap_3().child(main_content);
         if !self.error.is_empty() {
             root = root.child(
                 div()
+                    .id("form-error-box")
+                    .test_support()
                     .p_2()
                     .rounded_md()
                     .border_1()
@@ -863,28 +892,29 @@ impl AppStore {
         let title = title.to_owned();
         let first_text_input = std::cell::RefCell::new(None);
         let content = cx.new(|cx: &mut Context<Draft>| {
-            let weak_draft = cx.weak_entity();
             let fields: Vec<_> = fields
                 .into_iter()
                 .map(|f| {
                     let input = cx.new(|cx| {
                         InputState::new(w, cx)
-                            .placeholder(f.label.clone())
+                            .placeholder(if f.compact_input {
+                                String::new()
+                            } else {
+                                f.label.clone()
+                            })
                             .default_value(f.value.clone())
                     });
                     if matches!(f.kind, FieldKind::Text)
-                        && (tabs.is_empty() || f.tab == Some(0))
+                        && tabs.is_empty()
                         && first_text_input.borrow().is_none()
                     {
                         *first_text_input.borrow_mut() = Some(input.focus_handle(cx));
                     }
-                    let d = weak_draft.clone();
-                    cx.subscribe(&input, move |draft, _, e: &InputEvent, cx| {
+                    cx.subscribe(&input, |draft, _, e: &InputEvent, cx| {
                         if matches!(e, InputEvent::Change) {
                             draft.recompute_preview(cx);
                             cx.notify();
                         }
-                        let _ = d;
                     })
                     .detach();
                     (f, input)
@@ -892,6 +922,7 @@ impl AppStore {
                 .collect();
             let mut draft = Draft {
                 owner,
+                nav_focus: cx.focus_handle(),
                 fields,
                 tabs,
                 active_tab: 0,
@@ -907,9 +938,6 @@ impl AppStore {
             draft.recompute_preview(cx);
             draft
         });
-        if let Some(focus) = first_text_input.into_inner() {
-            w.focus(&focus, cx);
-        }
         w.open_dialog(cx, move |d, w, _| {
             let width = match preferred_width {
                 Some(pref) => (w.viewport_size().width - px(64.))
@@ -917,8 +945,17 @@ impl AppStore {
                     .max(px(560.)),
                 None => px(560.),
             };
-            d.title(title.clone()).width(width).child(content.clone())
+            let form = content.clone();
+            d.title(title.clone())
+                .width(width)
+                .child(content.clone())
+                // Without this the dialog's own Enter closes it and drops the input.
+                .on_ok(move |_, w, cx| form.update(cx, |d, cx| d.commit_with_enter(w, cx)))
         });
+        // Opening the dialog moves the focus to its frame, so this comes after.
+        if let Some(focus) = first_text_input.into_inner() {
+            w.focus(&focus, cx);
+        }
     }
 
     pub fn close_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {

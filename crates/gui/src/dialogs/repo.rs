@@ -4,7 +4,7 @@ use crate::*;
 use anyhow::ensure;
 use gpui_kit::component::WindowExt;
 use mygitpuller_core::config::RemovedRecord;
-use mygitpuller_core::{management, path as libpath, platform::NamedMutex, redact::redact};
+use mygitpuller_core::{management, path as libpath, platform::NamedMutex};
 use std::rc::Rc;
 
 impl AppStore {
@@ -32,6 +32,8 @@ impl AppStore {
             l.text(Text::Remove).to_owned()
         } else {
             l.remove_selected(repos.len())
+                .trim_end_matches('…')
+                .to_owned()
         };
         self.form(
             FormAction {
@@ -40,7 +42,9 @@ impl AppStore {
                 danger: true,
             },
             vec![],
-            Some(Rc::new(move |_| preview.clone())),
+            Some(Rc::new(move |_| {
+                format!("{}\n\n{preview}", l.text(Text::RemoveNote))
+            })),
             Rc::new(move |_, s, w, cx| {
                 s.remove_repos(paths.clone(), w, cx);
                 Ok(())
@@ -84,8 +88,8 @@ impl AppStore {
         let title = l.move_selected(repos.len());
         self.form(
             FormAction {
-                title: &title,
-                ok: l.text(Text::Save),
+                title: title.trim_end_matches('…'),
+                ok: l.text(Text::Move),
                 danger: false,
             },
             vec![Field::text(l.text(Text::Category), initial).suggest(categories)],
@@ -186,35 +190,41 @@ impl AppStore {
         } else {
             None
         };
-        let title = if intent == Intent::Move {
-            l.text(Text::Category)
+        let (title, ok) = if intent == Intent::Move {
+            (l.text(Text::MoveCategoryTitle), l.text(Text::Move))
         } else {
-            l.text(Text::Add)
+            (l.text(Text::Add), l.text(Text::Add))
         };
-        let mut fields = vec![Field::text(l.text(Text::Category), current).suggest(categories)];
-        if intent == Intent::Add {
-            fields.push(Field::text("URL", ""));
-            fields.push(Field::text(l.text(Text::FolderNameOptional), ""));
-        }
+        // The URL comes first and takes the focus: it is the only required field.
+        let fields = match &selected {
+            Some(repo) => {
+                vec![Field::text(l.text(Text::Category), &repo.category).suggest(categories)]
+            }
+            None => vec![
+                Field::text("URL", ""),
+                Field::text(l.text(Text::Category), current).suggest(categories),
+                Field::text(l.text(Text::FolderNameOptional), "").help(l.text(Text::OptionalBadge)),
+            ],
+        };
         let excluded_paths = self
             .loaded
             .as_ref()
             .map(|d| d.config.excluded_paths.clone())
             .unwrap_or_default();
         let prev = selected.clone();
-        let opt_hint = l.text(Text::OptionalBadge);
         self.form(
             FormAction {
                 title,
-                ok: title,
+                ok,
                 danger: false,
             },
             fields,
             Some(Rc::new(move |v| {
+                let cat = if prev.is_some() { &v[0] } else { &v[1] };
                 let name = if let Some(r) = &prev {
                     &r.name
                 } else if v[2].trim().is_empty() {
-                    v[1].trim()
+                    v[0].trim()
                         .trim_end_matches(['\\', '/'])
                         .rsplit(['/', ':', '\\'])
                         .next()
@@ -224,13 +234,9 @@ impl AppStore {
                     v[2].trim()
                 };
                 if name.is_empty() {
-                    return if prev.is_none() {
-                        opt_hint.to_owned()
-                    } else {
-                        String::new()
-                    };
+                    return String::new();
                 }
-                match management::target(&root, &v[0], name) {
+                match management::target(&root, cat, name) {
                     Ok(p) => {
                         let pid = libpath::identity(&p);
                         let is_excluded = excluded_paths.iter().any(|x| {
@@ -251,14 +257,15 @@ impl AppStore {
                 }
             })),
             Rc::new(move |v, s, w, cx| {
-                let cat = v[0].clone();
                 if let Some(r) = &selected {
+                    let cat = v[0].clone();
                     let p = r.path.display().to_string();
                     s.manage(w, cx, move |root, c| {
                         management::move_repository(root, &p, &cat, c).map(drop)
                     })
                 } else {
-                    let url = v[1].trim().to_owned();
+                    let cat = v[1].clone();
+                    let url = v[0].trim().to_owned();
                     ensure!(!url.is_empty(), "{}", l.text(Text::UrlRequired));
                     let name = v[2].trim().to_owned();
                     s.manage(w, cx, move |root, c| {
@@ -452,7 +459,7 @@ impl AppStore {
         let l = self.locale;
         let root = data.inventory.root.clone();
         if data.reports.is_empty() {
-            self.banner = Some(l.text(Text::NoReportsSaved).into());
+            self.show_info(self.locale.text(Text::NoReportsSaved));
             cx.notify();
             return;
         }
@@ -506,7 +513,7 @@ impl AppStore {
                                 }
                                 Err(e) => {
                                     let _ = weak.update(cx, |s, cx| {
-                                        s.banner = Some(redact(&e.to_string()));
+                                        s.show_error(&e);
                                         cx.notify();
                                     });
                                 }

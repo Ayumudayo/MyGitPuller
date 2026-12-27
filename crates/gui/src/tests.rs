@@ -1257,7 +1257,7 @@ fn remove_repos_updates_inventory_in_place_and_surfaces_error_banner_on_lock(
         view.update(cx, |s, _| {
             assert!(!drop_me.exists());
             assert_eq!(s.filter_counts[0], 1);
-            assert!(!s.banner_is_error);
+            assert!(!s.active_banner().unwrap().error);
         });
         w.render_frame(cx);
     })
@@ -1297,8 +1297,9 @@ fn remove_repos_updates_inventory_in_place_and_surfaces_error_banner_on_lock(
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |s, _| {
             assert!(keep.exists());
-            assert!(s.banner_is_error);
-            let banner = s.banner.as_deref().unwrap_or("");
+            let banner = s.active_banner().unwrap();
+            assert!(banner.error);
+            let banner = banner.text;
             assert!(
                 banner.contains("locked by:"),
                 "expected locked-by hint in banner, got: {banner}"
@@ -1619,4 +1620,216 @@ fn add_button_is_visible_and_archive_opens_as_a_table_view(cx: &mut TestAppConte
         assert!(table.rows.iter().all(|r| r.archive.is_none()));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_clears_search_or_closes_menus_before_canceling(cx: &mut TestAppContext) {
+    use crate::{BusyGate, Cancellation};
+    use gpui_kit::Focusable;
+    let (handle, view, _) = open_loaded_store(cx, 3);
+    let token = Cancellation::new().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.busy = BusyGate::Syncing;
+            s.token = Some(token.clone());
+            s.search.update(cx, |i, cx| i.set_value("repo-001", w, cx));
+            s.refresh_rows(cx);
+            let focus = s.search.focus_handle(cx);
+            w.focus(&focus, cx);
+        });
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(
+            !token.is_canceled(),
+            "the first Escape only clears the text"
+        );
+        let s = view.read(cx);
+        assert_eq!(s.search.read(cx).value().as_ref(), "");
+        assert_eq!(s.table.read(cx).delegate().rows.len(), 3);
+
+        w.click("root", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!token.is_canceled(), "Escape closes the open menu instead");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    assert!(token.is_canceled(), "an unclaimed Escape stops the run");
+}
+
+#[gpui_kit::test]
+fn sync_scope_follows_the_category_and_ignores_the_search(cx: &mut TestAppContext) {
+    let (handle, view, paths) = open_loaded_store(cx, 5);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            assert_eq!(s.sync_scope_count(), 5);
+            s.search.update(cx, |i, cx| i.set_value("repo-001", w, cx));
+            s.refresh_rows(cx);
+            assert_eq!(s.sync_scope_count(), 5);
+            assert_eq!(
+                s.visible_sync(cx).into_iter().collect::<Vec<_>>(),
+                vec![paths[1].display().to_string()]
+            );
+            s.search.update(cx, |i, cx| i.set_value("", w, cx));
+            s.category = Some("even".into());
+            s.refresh_rows(cx);
+            assert_eq!(s.sync_scope_count(), 3);
+            assert_eq!(s.visible_sync(cx).len(), 3);
+            // The archive lists nothing that can be synchronized.
+            s.show_archive(cx);
+            assert_eq!(s.sync_scope_count(), 5);
+            assert!(s.visible_sync(cx).is_empty());
+        });
+    })
+    .unwrap();
+}
+
+#[test]
+fn bulk_restore_picks_the_newest_archive_of_each_location() {
+    use crate::archive::plan_restore;
+    use crate::table::ArchiveState::{Missing, OriginalInUse, Restorable};
+    let at = |day: u32| {
+        chrono::NaiveDate::from_ymd_opt(2026, 9, day)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|t| t.and_utc())
+    };
+    let plan = plan_restore(&[
+        (r"C:\lib\Plugins\Avarice".into(), at(1), Restorable),
+        (r"C:\lib\plugins\avarice".into(), at(9), Restorable),
+        (r"C:\lib\Plugins\Used".into(), at(5), OriginalInUse),
+        (r"C:\lib\Plugins\Gone".into(), at(6), Missing),
+        (r"C:\lib\Plugins\Other".into(), None, Restorable),
+    ]);
+    assert_eq!(plan.picks, vec![1, 4]);
+    assert_eq!(plan.blocked, 2);
+    assert_eq!(plan.superseded, 1);
+}
+
+#[gpui_kit::test]
+fn bulk_restore_continues_past_a_failure_and_reports_it(cx: &mut TestAppContext) {
+    use crate::{archive::restore_all, store::Outcome};
+    use mygitpuller_core::{config::LibraryConfig, management, path::CanonicalPath};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CanonicalPath::existing(dir.path())
+        .unwrap()
+        .as_path()
+        .to_owned();
+    let cancel = crate::Cancellation::new().unwrap();
+    let repo = root.join("Plugins").join("Works");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    management::remove(&root, &repo.display().to_string(), &cancel).unwrap();
+    assert!(!repo.exists());
+    let archived = LibraryConfig::load(&root).unwrap().removed_repositories[0]
+        .removed_path
+        .display()
+        .to_string();
+    let missing = root.join("no-such-archive").display().to_string();
+
+    let outcome = restore_all(
+        &root,
+        vec![("Broken".into(), missing), ("Works".into(), archived)],
+        &cancel,
+    );
+    let Outcome::Restored {
+        done,
+        failed,
+        canceled,
+    } = outcome
+    else {
+        panic!("unexpected outcome");
+    };
+    assert_eq!((done, failed.len(), canceled), (1, 1, false));
+    assert!(repo.join(".git").exists());
+
+    let (handle, view, _) = open_loaded_store(cx, 1);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |s, _| {
+            s.finish_restore(done, failed, canceled);
+            let banner = s.active_banner().unwrap();
+            assert!(banner.error);
+            assert!(
+                banner.text.contains("Restored 1, 1 failed"),
+                "{}",
+                banner.text
+            );
+            assert!(banner.text.contains("Broken"));
+            assert_eq!(s.notices.len(), 1);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn enter_submits_a_short_form_from_its_first_field(cx: &mut TestAppContext) {
+    use crate::Intent;
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.act(Intent::Add, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("form-error-box").is_none());
+        w.press("enter", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        // An empty URL is refused in place: Enter reached the form and the
+        // dialog neither closed nor dropped the input.
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find("form-error-box").is_some());
+        // The URL field has the focus: typing there previews the target folder.
+        assert!(w.try_find("draft-preview-box").is_none());
+        w.input("https://example.invalid/sample.git", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("draft-preview-box").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn escape_closes_settings_after_switching_away_from_a_focused_input(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.settings_dialog(w, cx));
+        w.render_frame(cx);
+        w.click(("draft-field", 4usize), cx);
+        w.render_frame(cx);
+        w.click(("settings-tab", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| assert!(!w.has_active_dialog(cx)))
+        .unwrap();
 }

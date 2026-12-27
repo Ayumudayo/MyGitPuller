@@ -137,7 +137,7 @@ impl AppStore {
             .gap_1()
             .child(row_btn(
                 "row-sync",
-                l.text(Text::Sync),
+                l.text(Text::SyncThisRepository),
                 IconName::Play,
                 Intent::Single,
                 idle && selected,
@@ -181,6 +181,7 @@ impl AppStore {
                 selected,
             ));
         let archive = self.filter == Filter::Archive;
+        let single_selected = selected && self.selected_paths.len() <= 1;
         let header = div()
             .flex()
             .flex_wrap()
@@ -193,7 +194,8 @@ impl AppStore {
             .border_b_1()
             .border_color(cx.theme().border)
             .when(archive, |h| h.child(self.archive_header(cx)))
-            .when(!archive, |h| h.child(tabs).child(actions));
+            .when(!archive, |h| h.child(tabs))
+            .when(!archive && single_selected, |h| h.child(actions));
         let body = div()
             .id("detail-body")
             .test_support()
@@ -208,7 +210,6 @@ impl AppStore {
                     .overflow_y_scrollbar()
                     .id("detail-scroll"),
             );
-        let single_selected = selected && self.selected_paths.len() <= 1;
         let detail = div()
             .size_full()
             .min_h_0()
@@ -312,6 +313,13 @@ impl AppStore {
         );
 
         let menu_view = cx.weak_entity();
+        let scope_count = self.sync_scope_count();
+        let visible_count = self.visible_sync(cx).len();
+        let sync_label = if loaded {
+            l.sync_scope(self.category.as_deref(), scope_count)
+        } else {
+            l.text(Text::Sync).into()
+        };
         let sync = DropdownButton::new("sync-split")
             .button(
                 self.btn(
@@ -322,7 +330,12 @@ impl AppStore {
                     idle && loaded,
                     cx,
                 )
-                .tooltip(l.text(Text::SyncShortcut)),
+                .label(sync_label)
+                .tooltip(if loaded {
+                    l.sync_scope_tip(self.category.as_deref(), scope_count)
+                } else {
+                    l.text(Text::SyncShortcut).into()
+                }),
             )
             .primary()
             .disabled(!idle || !loaded)
@@ -330,6 +343,20 @@ impl AppStore {
             .dropdown_menu(move |menu, _, _| {
                 let preview_view = menu_view.clone();
                 let retry_view = menu_view.clone();
+                let visible_view = menu_view.clone();
+                // Only offered when the search or a filter narrows the list.
+                let menu = if visible_count > 0 && visible_count < scope_count {
+                    menu.item(
+                        PopupMenuItem::new(l.sync_visible(visible_count))
+                            .icon(IconName::Play)
+                            .on_click(move |_, w, cx| {
+                                let _ = visible_view
+                                    .update(cx, |s, cx| s.act(Intent::SyncVisible, w, cx));
+                            }),
+                    )
+                } else {
+                    menu
+                };
                 menu.item(
                     PopupMenuItem::new(l.text(Text::Preview))
                         .icon(IconName::Eye)

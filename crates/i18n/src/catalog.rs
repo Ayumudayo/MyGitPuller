@@ -56,6 +56,13 @@ pub enum Text {
     ThemeLight,
     ThemeHighContrast,
     CleanUntracked,
+    CleanUntrackedHint,
+    ForceOnlyHint,
+    InvalidKeepReports,
+    SyncThisRepository,
+    MoveCategoryTitle,
+    Move,
+    RemoveNote,
     AllBranches,
     InitSubmodules,
     Workers,
@@ -318,7 +325,26 @@ impl Locale {
             Text::ThemeDark => ("다크", "Dark"),
             Text::ThemeLight => ("라이트", "Light"),
             Text::ThemeHighContrast => ("고대비", "High contrast"),
-            Text::CleanUntracked => ("추적되지 않은 파일 정리", "Clean untracked files"),
+            Text::CleanUntracked => ("추적되지 않은 파일 삭제", "Delete untracked files"),
+            Text::CleanUntrackedHint => (
+                ".gitignore로 무시되는 파일(.env, 빌드 결과 등)도 함께 삭제합니다.",
+                "Also deletes files ignored by .gitignore, such as .env and build output.",
+            ),
+            Text::ForceOnlyHint => (
+                "강제 미러에서만 적용됩니다.",
+                "Applies to force mirror only.",
+            ),
+            Text::InvalidKeepReports => (
+                "보존할 리포트 수는 0 이상의 정수여야 합니다.",
+                "Reports to keep must be a whole number of 0 or more.",
+            ),
+            Text::SyncThisRepository => ("이 저장소 동기화", "Sync this repository"),
+            Text::MoveCategoryTitle => ("카테고리 이동", "Move to category"),
+            Text::Move => ("이동", "Move"),
+            Text::RemoveNote => (
+                "보관함으로 옮깁니다. 파일과 Git 이력은 그대로 남고, 보관함에서 복구할 수 있습니다.",
+                "Moves to the archive. Files and Git history are kept, and you can restore them from there.",
+            ),
             Text::AllBranches => ("모든 원격 브랜치 미러링", "Mirror all remote branches"),
             Text::InitSubmodules => ("미초기화 서브모듈 초기화", "Initialize missing submodules"),
             Text::Workers => ("동기화 동시 작업 수 (1~128)", "Sync workers (1–128)"),
@@ -327,7 +353,7 @@ impl Locale {
             Text::MinLockAgeMinutes => ("잠금 최소 경과 시간(분)", "Minimum lock age (minutes)"),
             Text::Exclusions => ("제외할 상대 경로", "Excluded relative paths"),
             Text::ExclusionsHint => (
-                "쉼표(,) 또는 줄바꿈으로 구분한 상대 경로 (예: archive/old, scratch). 목록 우클릭 메뉴나 '예외' 탭에서도 지정·해제할 수 있습니다.",
+                "쉼표(,) 또는 줄바꿈으로 구분한 상대 경로 (예: archive/old, scratch). 목록 우클릭 메뉴나 '제외' 탭에서도 지정·해제할 수 있습니다.",
                 "Comma or newline separated relative paths (e.g. archive/old, scratch). You can also toggle these from the row menu or the Excluded tab.",
             ),
             Text::KeepReports => (
@@ -502,8 +528,8 @@ impl Locale {
                 ("강제 미러로 동기화할까요?", "Sync with force mirror?")
             }
             Text::ForceMirrorConfirmBody => (
-                "강제 미러는 각 저장소를 원격과 완전히 같게 만듭니다. 커밋하지 않은 변경, 추적하지 않은 파일, 원격에 없는 로컬 브랜치가 삭제됩니다. 작업 중인 저장소가 있다면 설정에서 '안전한 Fast-Forward'나 '가져오기 전용'을 선택하세요. 이 안내는 한 번만 표시됩니다.",
-                "Force mirror makes every repository identical to its remote. Uncommitted changes, untracked files, and local-only branches are deleted. For repositories you work in, choose 'Safe fast-forward' or 'Fetch only' in Settings. This notice is shown once.",
+                "강제 미러는 각 저장소를 원격과 완전히 같게 만듭니다. 커밋하지 않은 변경, 추적하지 않은 파일, .gitignore로 무시되는 파일(.env, 빌드 결과 등), 원격에 없는 로컬 브랜치가 삭제됩니다. 작업 중인 저장소가 있다면 설정에서 '안전한 Fast-Forward'나 '가져오기 전용'을 선택하세요. 이 안내는 한 번만 표시됩니다.",
+                "Force mirror makes every repository identical to its remote. Uncommitted changes, untracked files, files ignored by .gitignore (.env, build output), and local-only branches are deleted. For repositories you work in, choose 'Safe fast-forward' or 'Fetch only' in Settings. This notice is shown once.",
             ),
             Text::LibrarySummary => ("라이브러리 요약", "Library summary"),
             Text::NeverRun => (
@@ -559,8 +585,8 @@ impl Locale {
                 "Scan workers must be blank or an integer between 1 and 64.",
             ),
             Text::ModeForceDesc => (
-                "원격과 완전히 같게 맞춥니다. 커밋하지 않은 변경, 추적되지 않은 파일, 원격에 없는 로컬 브랜치는 삭제됩니다.",
-                "Mirrors the remote exactly. Uncommitted changes, untracked files, and local-only branches are discarded.",
+                "원격과 완전히 같게 맞춥니다. 커밋하지 않은 변경과 원격에 없는 커밋은 삭제됩니다. 추적되지 않은 파일과 로컬 브랜치는 아래 옵션에 따라 삭제됩니다.",
+                "Mirrors the remote exactly. Uncommitted changes and commits missing from the remote are discarded. Untracked files and local branches follow the options below.",
             ),
             Text::ModeSafeDesc => (
                 "로컬 변경을 보존하며 Fast-Forward가 가능한 경우에만 병합합니다.",
@@ -570,37 +596,34 @@ impl Locale {
                 "원격 참조만 가져오고 작업 트리는 변경하지 않습니다.",
                 "Fetches remote refs without modifying the working tree.",
             ),
-            Text::Excluded => ("예외", "Excluded"),
-            Text::ExcludedStatus => ("예외됨", "Excluded"),
+            Text::Excluded => ("제외", "Excluded"),
+            Text::ExcludedStatus => ("제외됨", "Excluded"),
             Text::ExcludedPreservedNote => (
                 "동기화 제외 · 로컬 보존 중",
                 "Excluded from sync · preserved locally",
             ),
-            Text::ExcludeFromSync => ("동기화에서 예외 지정", "Exclude from sync"),
+            Text::ExcludeFromSync => ("동기화에서 제외", "Exclude from sync"),
             Text::IncludeInSync => (
-                "예외 해제 (동기화에 포함)",
+                "제외 해제 (동기화에 포함)",
                 "Remove exclusion (include in sync)",
             ),
             Text::ExcludedDetailDesc => (
-                "이 저장소는 동기화 예외로 지정되어 있습니다. 로컬 파일과 커밋 기록은 그대로 보존되며, 전체 동기화 및 CLI 실행에서 건너뜁니다.",
+                "이 저장소는 동기화에서 제외되어 있습니다. 로컬 파일과 커밋 기록은 그대로 보존되며, 전체 동기화 및 CLI 실행에서 건너뜁니다.",
                 "This repository is excluded from sync. Its local files and commit history are preserved, and full sync or CLI runs skip it.",
             ),
-            Text::EmptyExcluded => (
-                "예외로 지정된 저장소가 없습니다.",
-                "No excluded repositories.",
-            ),
+            Text::EmptyExcluded => ("제외한 저장소가 없습니다.", "No excluded repositories."),
             Text::RetrySelectCol => ("재시도 선택", "Select for retry"),
             Text::SettingsGeneralTab => ("화면 · 일반", "General"),
             Text::SettingsSyncTab => ("동기화 정책", "Sync Policy"),
             Text::SettingsPerformanceTab => ("성능 · 잠금", "Performance & Locks"),
-            Text::SettingsAdvancedTab => ("예외 · 리포트 · SSH", "Exclusions & Advanced"),
+            Text::SettingsAdvancedTab => ("제외 · 리포트 · SSH", "Exclusions & Advanced"),
             Text::SettingsDisplayCard => ("화면 및 표시", "Display & Appearance"),
             Text::SettingsTerminalScanCard => ("터미널 및 사전 스캔", "Terminal & Scanning"),
             Text::SettingsSyncModeCard => ("동기화 방식", "Sync Mode"),
             Text::SettingsWorktreeCard => ("작업 트리 및 브랜치", "Worktree & Branches"),
             Text::SettingsConcurrencyCard => ("동시성 및 제한 시간", "Concurrency & Timeout"),
             Text::SettingsLockCard => ("오래된 Git 잠금 복구", "Stale Git Lock Recovery"),
-            Text::SettingsExclusionsCard => ("동기화 예외 경로", "Excluded Paths"),
+            Text::SettingsExclusionsCard => ("동기화 제외 경로", "Excluded Paths"),
             Text::SettingsReportsCard => ("리포트", "Reports"),
             Text::SettingsSshCard => ("SSH 대체 매핑", "SSH Fallback Mapping"),
             Text::RemoveFailedTitle => ("저장소 제거 실패", "Failed to remove repository"),
@@ -890,28 +913,28 @@ impl Locale {
 
     pub fn excluded_parent_rule(self, rule: &str) -> String {
         match self {
-            Self::Ko => format!("상위 경로 예외: {rule}"),
+            Self::Ko => format!("상위 경로 제외: {rule}"),
             Self::En => format!("Excluded via parent path: {rule}"),
         }
     }
 
     pub fn exclude_selected(self, n: usize) -> String {
         match self {
-            Self::Ko => format!("선택한 {n}개 예외 지정"),
+            Self::Ko => format!("선택한 {n}개 동기화에서 제외"),
             Self::En => format!("Exclude {n} selected"),
         }
     }
 
     pub fn include_selected(self, n: usize) -> String {
         match self {
-            Self::Ko => format!("선택한 {n}개 예외 해제"),
+            Self::Ko => format!("선택한 {n}개 제외 해제"),
             Self::En => format!("Remove exclusion ({n})"),
         }
     }
 
     pub fn excluded_added_notice(self, n: usize) -> String {
         match self {
-            Self::Ko => format!("저장소 {n}개를 동기화 예외로 지정했습니다."),
+            Self::Ko => format!("저장소 {n}개를 동기화에서 제외했습니다."),
             Self::En if n == 1 => "Excluded 1 repository from sync.".into(),
             Self::En => format!("Excluded {n} repositories from sync."),
         }
@@ -919,7 +942,7 @@ impl Locale {
 
     pub fn excluded_removed_notice(self, n: usize) -> String {
         match self {
-            Self::Ko => format!("저장소 {n}개의 동기화 예외를 해제했습니다."),
+            Self::Ko => format!("저장소 {n}개의 동기화 제외를 해제했습니다."),
             Self::En if n == 1 => "Included 1 repository back in sync.".into(),
             Self::En => format!("Included {n} repositories back in sync."),
         }
@@ -949,10 +972,102 @@ impl Locale {
         }
     }
 
-    pub fn restore_selected(self, n: usize) -> String {
+    /// `n` of `total` selected archives can be restored in place.
+    pub fn restore_selected(self, n: usize, total: usize) -> String {
         match self {
+            _ if n == 0 => self.text(Text::Restore).into(),
+            Self::Ko if n < total => format!("{total}개 중 {n}개 복구"),
             Self::Ko => format!("선택한 {n}개 복구"),
+            Self::En if n < total => format!("Restore {n} of {total}"),
             Self::En => format!("Restore {n} selected"),
+        }
+    }
+
+    /// Why a bulk restore leaves some of the selected archives alone.
+    pub fn restore_skipped(self, blocked: usize, superseded: usize) -> Option<String> {
+        let mut parts = vec![];
+        if blocked > 0 {
+            parts.push(match self {
+                Self::Ko => format!("원래 위치로 복구할 수 없는 {blocked}개는 건너뜁니다."),
+                Self::En => {
+                    format!("Skips {blocked} that cannot return to the original location.")
+                }
+            });
+        }
+        if superseded > 0 {
+            parts.push(match self {
+                Self::Ko => format!(
+                    "원래 위치가 같은 항목은 가장 최근에 제거한 것만 복구하고 {superseded}개는 건너뜁니다."
+                ),
+                Self::En => format!(
+                    "Where several share one original location, restores the most recently removed and skips {superseded}."
+                ),
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
+    pub fn restored_notice(self, n: usize) -> String {
+        match self {
+            Self::Ko => format!("저장소 {n}개를 복구했습니다."),
+            Self::En if n == 1 => "Restored 1 repository.".into(),
+            Self::En => format!("Restored {n} repositories."),
+        }
+    }
+
+    pub fn restore_canceled(self, done: usize) -> String {
+        match self {
+            Self::Ko => format!("복구를 취소했습니다. 취소 전에 {done}개를 복구했습니다."),
+            Self::En => format!("Restore canceled after {done}."),
+        }
+    }
+
+    pub fn restore_failed(self, done: usize, failed: usize, name: &str, error: &str) -> String {
+        let more = failed.saturating_sub(1);
+        match self {
+            Self::Ko if done == 0 && more == 0 => format!("{name} 복구 실패: {error}"),
+            Self::Ko if more == 0 => format!("{done}개 복구, 1개 실패 · {name}: {error}"),
+            Self::Ko => format!("{done}개 복구, {failed}개 실패 · {name}: {error} 외 {more}개"),
+            Self::En if done == 0 && more == 0 => format!("Could not restore {name}: {error}"),
+            Self::En if more == 0 => format!("Restored {done}, 1 failed · {name}: {error}"),
+            Self::En => {
+                format!("Restored {done}, {failed} failed · {name}: {error} and {more} more")
+            }
+        }
+    }
+
+    /// Main sync button: names what F5 covers. `Some("")` is the library root.
+    pub fn sync_scope(self, category: Option<&str>, n: usize) -> String {
+        let scope = match category {
+            None => self.text(Text::All),
+            Some("") => "/",
+            Some(c) => c.rsplit('/').next().unwrap_or(c),
+        };
+        format!("{} · {scope} {n}", self.text(Text::Sync))
+    }
+
+    pub fn sync_scope_tip(self, category: Option<&str>, n: usize) -> String {
+        match (self, category) {
+            (Self::Ko, None) => format!("라이브러리 전체 {n}개 동기화 (F5)"),
+            (Self::Ko, Some(c)) => format!("카테고리 /{c}의 {n}개 동기화 (F5)"),
+            (Self::En, None) => format!("Sync all {n} in the library (F5)"),
+            (Self::En, Some(c)) => format!("Sync {n} in category /{c} (F5)"),
+        }
+    }
+
+    pub fn sync_failed(self, name: &str, error: &str, failed: usize) -> String {
+        let more = failed.saturating_sub(1);
+        match self {
+            _ if more == 0 => format!("{name}: {error}"),
+            Self::Ko => format!("{failed}개 실패 · {name}: {error} (외 {more}개)"),
+            Self::En => format!("{failed} failed · {name}: {error} (and {more} more)"),
+        }
+    }
+
+    pub fn sync_visible(self, n: usize) -> String {
+        match self {
+            Self::Ko => format!("보이는 {n}개만 동기화"),
+            Self::En => format!("Sync only the {n} shown"),
         }
     }
 

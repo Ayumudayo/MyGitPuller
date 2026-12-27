@@ -673,33 +673,34 @@ impl AppStore {
                         .child(msg.action);
                 }
                 if r.error.is_some() {
-                    let (pbg, pfg) = if r.diagnostic.retryable() {
-                        p.badges[2]
-                    } else {
-                        p.badges[3]
-                    };
                     let idle = !self.is_visual_busy();
-                    action_row = action_row
-                        .child(chip(
-                            pbg,
-                            pfg,
-                            if r.diagnostic.retryable() {
-                                l.text(Text::RetryAvailable)
-                            } else {
-                                l.text(Text::ResolveAndSyncOne)
-                            },
-                        ))
-                        .child(
-                            Button::new("overview-exclude")
-                                .compact()
-                                .ghost()
-                                .icon(Icon::new(IconName::EyeOff))
-                                .label(l.text(Text::ExcludeFromSync))
-                                .disabled(!idle)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.act(Intent::ExcludeSelection, w, cx)
-                                })),
-                        );
+                    action_row =
+                        action_row
+                            // Other failures need a fix first; the header syncs this row.
+                            .when(r.diagnostic.retryable(), |row| {
+                                row.child(
+                                    Button::new("overview-retry")
+                                        .compact()
+                                        .secondary()
+                                        .icon(Icon::new(IconName::RotateCcw))
+                                        .label(l.text(Text::Retry))
+                                        .disabled(!idle)
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.act(Intent::RetrySingle, w, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("overview-exclude")
+                                    .compact()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::EyeOff))
+                                    .label(l.text(Text::ExcludeFromSync))
+                                    .disabled(!idle)
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.act(Intent::ExcludeSelection, w, cx)
+                                    })),
+                            );
                 }
                 card = card.child(action_row);
             }
@@ -774,10 +775,13 @@ impl AppStore {
                 ))
                 && let Some(op) = r.operations.iter().rev().find(|op| op.outcome != "success")
             {
-                let snippet = if op.stderr.trim().is_empty() {
+                // The error box above usually quotes stderr already.
+                let stderr = op.stderr.trim();
+                let quoted = r.error.as_ref().is_some_and(|e| e.contains(stderr));
+                let snippet = if stderr.is_empty() || quoted {
                     op.command.clone()
                 } else {
-                    format!("{}\n{}", op.command, op.stderr.trim())
+                    format!("{}\n{stderr}", op.command)
                 };
                 card = card.child(
                     div()

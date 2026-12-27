@@ -147,6 +147,7 @@ pub enum Intent {
     Rescan,
     Sync,
     SyncSelection,
+    SyncVisible,
     Retry,
     RetrySelection,
     Single,
@@ -230,12 +231,15 @@ impl Render for AppStore {
             .text_color(cx.theme().foreground)
             .child(self.command_bar(cx));
 
-        if let Some(msg) = banner.clone() {
+        if let Some(store::Banner {
+            text: msg,
+            error: is_err,
+        }) = banner.clone()
+        {
             let p = theme::palette(
                 cx.theme().is_dark(),
                 theme::high_contrast(self.settings.theme.as_deref()),
             );
-            let is_err = self.banner_is_error;
             let bar = div()
                 .id("banner-bar")
                 .flex()
@@ -637,7 +641,7 @@ fn main() {
             }
             if let Some(e) = error {
                 view.update(cx, |s, cx| {
-                    s.banner = Some(e);
+                    s.show_error(e);
                     cx.notify()
                 })
             }

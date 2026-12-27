@@ -464,8 +464,7 @@ impl Render for SubmoduleAuthDialogView {
                                 let mut sel = Selection::default();
                                 sel.repositories.insert(repo_path.display().to_string());
                                 if let Err(e) = s.sync(sel, false, false, w, cx) {
-                                    s.banner = Some(redact(&e.to_string()));
-                                    s.banner_is_error = true;
+                                    s.show_error(&e);
                                 }
                             }
                         });

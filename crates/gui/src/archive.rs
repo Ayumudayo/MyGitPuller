@@ -2,10 +2,82 @@
 //! `LibraryConfig.removed_repositories` via `Filter::Archive`; this module owns
 //! the detail pane and the restore / purge / open actions.
 
+use crate::store::{Notice, NoticeLevel, NoticeSource};
 use crate::table::ArchiveState;
 use crate::*;
 use gpui_kit::component::ActiveTheme;
-use mygitpuller_core::{config::RemovedRecord, management, path as libpath, redact::redact};
+use mygitpuller_core::{config::RemovedRecord, management, path as libpath};
+
+/// Which of several selected archives a bulk restore will bring back.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestorePlan {
+    /// Indices into the input, newest removal first.
+    pub picks: Vec<usize>,
+    /// Archives that cannot return to their original location.
+    pub blocked: usize,
+    /// Older archives of a location another pick already restores.
+    pub superseded: usize,
+}
+
+/// Only one archive can return to a location, so the newest removal wins.
+pub(crate) fn plan_restore(
+    items: &[(PathBuf, Option<chrono::DateTime<chrono::Utc>>, ArchiveState)],
+) -> RestorePlan {
+    let mut plan = RestorePlan::default();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].1));
+    let mut taken = BTreeSet::new();
+    for i in order {
+        if items[i].2 != ArchiveState::Restorable {
+            plan.blocked += 1;
+        } else if taken.insert(libpath::identity(&items[i].0)) {
+            plan.picks.push(i);
+        } else {
+            plan.superseded += 1;
+        }
+    }
+    plan
+}
+
+pub(crate) fn removed_at(record: &RemovedRecord) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(&record.removed_at)
+        .ok()
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+fn plan_records(selected: &[(RemovedRecord, ArchiveState)]) -> RestorePlan {
+    let items: Vec<_> = selected
+        .iter()
+        .map(|(r, s)| (r.original_path.clone(), removed_at(r), *s))
+        .collect();
+    plan_restore(&items)
+}
+
+/// Restores each archive to its original location; a failure does not stop the
+/// rest. `targets` are (name, archive path) pairs.
+pub(crate) fn restore_all(
+    root: &Path,
+    targets: Vec<(String, String)>,
+    cancel: &Cancellation,
+) -> store::Outcome {
+    let mut done = 0;
+    let mut failed = vec![];
+    for (name, path) in targets {
+        if cancel.is_canceled() {
+            break;
+        }
+        match management::restore(root, &path, None, None, cancel) {
+            Ok(_) => done += 1,
+            Err(_) if cancel.is_canceled() => break,
+            Err(e) => failed.push((name, format!("{e:#}"))),
+        }
+    }
+    store::Outcome::Restored {
+        done,
+        failed,
+        canceled: cancel.is_canceled(),
+    }
+}
 
 impl AppStore {
     /// Switches the main table to the archive view.
@@ -44,31 +116,29 @@ impl AppStore {
     }
 
     pub(crate) fn archive_act(&mut self, intent: Intent, w: &mut Window, cx: &mut Context<Self>) {
-        let l = self.locale;
         let selected = self.selected_archived();
         if selected.is_empty() {
             return;
         }
         match intent {
             Intent::ArchiveRestore => {
-                let targets: Vec<String> = selected
-                    .iter()
-                    .filter(|(_, s)| *s == ArchiveState::Restorable)
-                    .map(|(r, _)| r.removed_path.display().to_string())
+                let targets: Vec<(String, String)> = plan_records(&selected)
+                    .picks
+                    .into_iter()
+                    .map(|i| {
+                        let r = &selected[i].0;
+                        (r.name.clone(), r.removed_path.display().to_string())
+                    })
                     .collect();
-                if targets.is_empty() {
+                let Some(root) = self.root.clone().filter(|_| !targets.is_empty()) else {
                     return;
-                }
-                let result = self.manage(w, cx, move |root, c| {
-                    for p in &targets {
-                        c.check()?;
-                        management::restore(root, p, None, None, c)?;
-                    }
-                    Ok(())
+                };
+                let guard = self.watcher.as_ref().map(|w| w.begin(vec![root.clone()]));
+                let result = self.work(BusyGate::Managing, guard, w, cx, move |c, _| {
+                    Ok(restore_all(&root, targets, c))
                 });
                 if let Err(e) = result {
-                    self.banner = Some(redact(&e.to_string()));
-                    self.banner_is_error = true;
+                    self.show_error(&e);
                 }
             }
             Intent::ArchiveRestoreElsewhere => {
@@ -110,14 +180,38 @@ impl AppStore {
                 }) {
                     Some(url) => cx.open_url(url.as_str()),
                     None => {
-                        self.banner = Some(l.text(Text::NoBrowserUrl).into());
-                        self.banner_is_error = false;
+                        self.show_info(self.locale.text(Text::NoBrowserUrl));
                     }
                 }
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    pub(crate) fn finish_restore(
+        &mut self,
+        done: usize,
+        failed: Vec<(String, String)>,
+        canceled: bool,
+    ) {
+        let l = self.locale;
+        if let Some((name, error)) = failed.first() {
+            tracing::error!(done, failed = failed.len(), "archive restore partly failed");
+            self.show_error(l.restore_failed(done, failed.len(), name, error));
+            let detail: Vec<String> = failed.iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            self.notices.push(Notice {
+                level: NoticeLevel::Error,
+                source: NoticeSource::Run,
+                title: l.text(Text::OperationFailedTitle).into(),
+                detail: mygitpuller_core::redact::redact(&detail.join("\n")),
+                links: vec![],
+            });
+        } else if canceled {
+            self.show_info(l.restore_canceled(done));
+        } else {
+            self.show_info(l.restored_notice(done));
+        }
     }
 
     /// Header shown above the detail pane while the archive view is active.
@@ -224,10 +318,7 @@ impl AppStore {
         }
 
         if selected.len() > 1 {
-            let restorable = selected
-                .iter()
-                .filter(|(_, s)| *s == ArchiveState::Restorable)
-                .count();
+            let plan = plan_records(&selected);
             let (nbg, nfg) = p.neutral_badge();
             let mut names = div().flex().flex_wrap().gap_1();
             for (r, _) in selected.iter().take(24) {
@@ -262,12 +353,12 @@ impl AppStore {
                         .child(
                             action_btn(
                                 "archive-multi-restore",
-                                l.restore_selected(restorable.max(1)),
+                                l.restore_selected(plan.picks.len(), selected.len()),
                                 IconName::ArchiveRestore,
                                 Intent::ArchiveRestore,
                             )
                             .primary()
-                            .disabled(!idle || restorable == 0),
+                            .disabled(!idle || plan.picks.is_empty()),
                         )
                         .child(
                             action_btn(
@@ -286,6 +377,17 @@ impl AppStore {
                                 .label(l.text(Text::ClearSelection))
                                 .on_click(cx.listener(|s, _, _, cx| s.clear_selection(cx))),
                         ),
+                )
+                .when_some(
+                    l.restore_skipped(plan.blocked, plan.superseded),
+                    |panel, note| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(note),
+                        )
+                    },
                 )
                 .child(
                     div()
@@ -389,10 +491,8 @@ impl AppStore {
                         .child(SelectableText::new(label, value)),
                 )
         };
-        let removed_at = chrono::DateTime::parse_from_rfc3339(&record.removed_at)
-            .ok()
-            .map(|t| {
-                let utc = t.with_timezone(&chrono::Utc);
+        let removed_at = removed_at(record)
+            .map(|utc| {
                 format!(
                     "{} ({})",
                     utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),

@@ -16,12 +16,22 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
+
+/// Message shown under the command bar. Severity travels with the text, so one
+/// message can never inherit the style of an earlier one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Banner {
+    pub text: String,
+    pub error: bool,
+}
+
 pub struct AppStore {
     pub locale: Locale,
     pub settings: AppSettings,
     pub settings_file: Option<PathBuf>,
     pub focus_handle: FocusHandle,
     _keystroke_sub: Subscription,
+    _escape_sub: Subscription,
     pub search: Entity<InputState>,
     pub table: Entity<TableState<Rows>>,
     pub library_split: Entity<ResizableState>,
@@ -43,9 +53,10 @@ pub struct AppStore {
     /// 30–70ms edits/refreshes never flash the top command bar.
     pub busy_visible: bool,
     busy_seq: u64,
-    pub banner: Option<String>,
-    pub banner_is_error: bool,
-    pub sync_banner: Option<String>,
+    /// Set through `show_error` / `show_info`.
+    banner: Option<Banner>,
+    /// Outcome of the last sync run.
+    sync_banner: Option<Banner>,
     pub notices: Vec<Notice>,
     pub progress: ProgressState,
     pub last_run_summary: Option<String>,
@@ -208,18 +219,8 @@ impl AppStore {
                         cx.stop_propagation();
                         return;
                     }
-                    if !k.modifiers.control
-                        && k.key.as_str() == "escape"
-                        && s.busy == BusyGate::Idle
-                        && s.selected_paths.len() > 1
-                    {
-                        s.clear_selection(cx);
-                        cx.stop_propagation();
-                        return;
-                    }
                     let intent = match (k.modifiers.control, k.key.as_str()) {
                         (false, "f5") => Intent::Sync,
-                        (false, "escape") if s.busy != BusyGate::Idle => Intent::Cancel,
                         (true, "r") => Intent::Rescan,
                         (true, "n") => Intent::Add,
                         (true, ",") => Intent::Settings,
@@ -235,12 +236,32 @@ impl AppStore {
                     cx.stop_propagation();
                 });
             });
+            // Escape is observed after dispatch, so an open menu, popover, dialog or
+            // input gets it first and only an unclaimed Escape reaches the run.
+            let _escape_sub = cx.observe_keystrokes(|s, event, window, cx| {
+                let k = &event.keystroke;
+                // The table binds Escape only to drop its row highlight, so a focused
+                // table must not swallow it; open menus and popovers still do.
+                let claimed = event.action.is_some()
+                    && !event
+                        .context_stack
+                        .last()
+                        .is_some_and(|c| c.contains("DataTable"));
+                if !claimed
+                    && k.key == "escape"
+                    && !k.modifiers.modified()
+                    && !window.has_active_dialog(cx)
+                {
+                    s.handle_escape(window, cx);
+                }
+            });
             Self {
                 locale,
                 settings,
                 settings_file,
                 focus_handle,
                 _keystroke_sub,
+                _escape_sub,
                 search,
                 table,
                 library_split,
@@ -260,7 +281,6 @@ impl AppStore {
                 busy_visible: false,
                 busy_seq: 0,
                 banner: None,
-                banner_is_error: false,
                 sync_banner: None,
                 notices: Vec::new(),
                 progress: ProgressState::default(),
@@ -331,18 +351,54 @@ impl AppStore {
             )
     }
 
-    pub fn active_banner(&self) -> Option<String> {
-        let parts: Vec<&str> = [self.banner.as_deref(), self.sync_banner.as_deref()]
+    /// Unclaimed Escape: clear the search text, then stop the running job, then
+    /// drop a multi-selection.
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.focus_handle(cx).is_focused(window)
+            && !self.search.read(cx).value().is_empty()
+        {
+            self.search.update(cx, |i, cx| i.set_value("", window, cx));
+            self.refresh_rows(cx);
+        } else if self.busy != BusyGate::Idle {
+            self.act(Intent::Cancel, window, cx);
+        } else if self.selected_paths.len() > 1 {
+            self.clear_selection(cx);
+        }
+    }
+
+    pub fn show_error(&mut self, error: impl std::fmt::Display) {
+        self.banner = Some(Banner {
+            text: redact(&error.to_string()),
+            error: true,
+        });
+    }
+
+    pub fn show_info(&mut self, text: impl Into<String>) {
+        self.banner = Some(Banner {
+            text: text.into(),
+            error: false,
+        });
+    }
+
+    /// Both messages joined; styled as an error when either one is.
+    pub fn active_banner(&self) -> Option<Banner> {
+        let parts: Vec<&Banner> = [self.banner.as_ref(), self.sync_banner.as_ref()]
             .into_iter()
             .flatten()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|b| !b.text.trim().is_empty())
             .collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        (!parts.is_empty()).then(|| Banner {
+            text: parts
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            error: parts.iter().any(|b| b.error),
+        })
     }
 
     pub fn clear_banners(&mut self) {
         self.banner = None;
-        self.banner_is_error = false;
         self.sync_banner = None;
     }
 
@@ -365,7 +421,7 @@ impl AppStore {
             if let Err(e) = task.await {
                 tracing::warn!(error = %e, "failed to persist appsettings.json asynchronously");
                 let _ = view.update(cx, |s, cx| {
-                    s.banner = Some(redact(&e.to_string()));
+                    s.show_error(&e);
                     cx.notify();
                 });
             }
@@ -381,7 +437,7 @@ impl AppStore {
             && let Err(e) = config::save_json(file, &self.settings)
         {
             tracing::warn!(error = %e, "failed to persist appsettings.json on close");
-            self.banner = Some(redact(&e.to_string()));
+            self.show_error(&e);
         }
     }
 
@@ -506,9 +562,7 @@ impl AppStore {
                         live: None,
                         delta: 0,
                         message: record.original_path.display().to_string(),
-                        last_at: chrono::DateTime::parse_from_rfc3339(&record.removed_at)
-                            .ok()
-                            .map(|t| t.with_timezone(&chrono::Utc)),
+                        last_at: crate::archive::removed_at(record),
                         archive: Some(table::ArchiveState::of(record)),
                     });
                 }

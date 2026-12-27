@@ -215,14 +215,19 @@ impl AppStore {
                 Field::toggle(l.text(Text::CleanUntracked), o.clean_untracked)
                     .tab(1)
                     .card(l.text(Text::SettingsWorktreeCard))
+                    .help(l.text(Text::CleanUntrackedHint))
+                    .enabled_when(7, "force-mirror")
                     .disabled(ro),
                 Field::toggle(l.text(Text::AllBranches), o.sync_all_branches)
                     .tab(1)
                     .card(l.text(Text::SettingsWorktreeCard))
+                    .enabled_when(7, "force-mirror")
                     .disabled(ro),
                 Field::toggle(l.text(Text::InitSubmodules), o.init_missing_submodules)
                     .tab(1)
                     .card(l.text(Text::SettingsWorktreeCard))
+                    .help(l.text(Text::ForceOnlyHint))
+                    .enabled_when(7, "force-mirror")
                     .disabled(ro),
                 Field::text(l.text(Text::Workers), o.max_degree_of_parallelism)
                     .tab(2)
@@ -393,7 +398,11 @@ impl AppStore {
                         };
                     }
                     let excluded = parse_exclusions_input(&v[15], l)?;
-                    opts.keep_reports = v[16].trim().parse()?;
+                    opts.keep_reports = v[16]
+                        .trim()
+                        .parse()
+                        .ok()
+                        .context(l.text(Text::InvalidKeepReports))?;
                     opts.verbose_report = v[17] == "✓";
                     opts.ssh_host_mappings = parse_ssh_mappings_input(&v[18], l)?;
                     opts.validate()?;

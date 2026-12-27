@@ -1,5 +1,4 @@
 use crate::*;
-use mygitpuller_core::redact::redact;
 
 impl AppStore {
     pub(crate) fn visible_retry(&self, cx: &App) -> BTreeSet<String> {
@@ -11,6 +10,34 @@ impl AppStore {
             .filter(|r| r.has_result && r.status.retryable() && self.checked.contains(&r.repo.path))
             .map(|r| r.repo.path.display().to_string())
             .collect()
+    }
+
+    /// Synchronizable repositories the search and filters currently show.
+    pub(crate) fn visible_sync(&self, cx: &App) -> BTreeSet<String> {
+        self.table
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .filter(|r| !r.excluded && r.archive.is_none())
+            .map(|r| r.repo.path.display().to_string())
+            .collect()
+    }
+
+    /// Repositories the main sync button and F5 cover: the selected category's
+    /// subtree or the whole library, regardless of the search text and filters.
+    pub(crate) fn sync_scope_count(&self) -> usize {
+        self.loaded.as_ref().map_or(0, |d| {
+            d.inventory
+                .repos
+                .iter()
+                .filter(|r| {
+                    self.category
+                        .as_ref()
+                        .is_none_or(|c| category_contains(c, &r.category))
+                })
+                .count()
+        })
     }
 
     pub(crate) fn act(&mut self, intent: Intent, w: &mut Window, cx: &mut Context<Self>) {
@@ -51,6 +78,7 @@ impl AppStore {
             Intent::Root => self.root_dialog(w, cx),
             Intent::Sync
             | Intent::SyncSelection
+            | Intent::SyncVisible
             | Intent::Single
             | Intent::RetrySingle
             | Intent::Retry
@@ -83,6 +111,12 @@ impl AppStore {
                             .into_iter()
                             .map(|r| r.path.display().to_string())
                             .collect();
+                    }
+                    Intent::SyncVisible => {
+                        sel.repositories = self.visible_sync(cx);
+                        if sel.repositories.is_empty() {
+                            return;
+                        }
                     }
                     Intent::RetrySelection => {
                         let ids: BTreeSet<String> = self
@@ -125,7 +159,7 @@ impl AppStore {
                     return;
                 }
                 if let Err(e) = self.sync(sel, preview, retry_mode, w, cx) {
-                    self.banner = Some(redact(&e.to_string()));
+                    self.show_error(&e);
                 }
             }
             Intent::SelectVisible => {
@@ -167,7 +201,7 @@ impl AppStore {
                 }) {
                     cx.open_url(url.as_str())
                 } else {
-                    self.banner = Some(self.locale.text(Text::NoBrowserUrl).into())
+                    self.show_info(self.locale.text(Text::NoBrowserUrl))
                 }
             }
             Intent::Terminal => {
@@ -181,7 +215,7 @@ impl AppStore {
                         Some(kind) => {
                             if let Err(e) = mygitpuller_core::platform::open_terminal(&r.path, kind)
                             {
-                                self.banner = Some(redact(&e.to_string()));
+                                self.show_error(&e);
                             }
                         }
                         None => self.terminal_dialog(r.path, w, cx),
@@ -266,16 +300,14 @@ impl AppStore {
                 Ok(dir) => {
                     if let Err(e) = std::fs::create_dir_all(&dir) {
                         tracing::error!(path = %dir.display(), error = %e, "failed to create logs directory");
-                        self.banner = Some(redact(&e.to_string()));
-                        self.banner_is_error = true;
+                        self.show_error(&e);
                     } else {
                         self.open_folder(&dir);
                     }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "failed to resolve logs directory");
-                    self.banner = Some(redact(&e.to_string()));
-                    self.banner_is_error = true;
+                    self.show_error(&e);
                 }
             },
             Intent::Copy => cx.write_to_clipboard(ClipboardItem::new_string(self.detail())),
@@ -322,7 +354,7 @@ impl AppStore {
 
     pub(crate) fn open_folder(&mut self, p: &Path) {
         if let Err(e) = mygitpuller_core::platform::open_folder(p) {
-            self.banner = Some(redact(&e.to_string()))
+            self.show_error(&e)
         }
     }
 

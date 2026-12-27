@@ -139,29 +139,12 @@ fn styled_menu_item(
             .py(px(3.))
             .my(px(1.))
             .rounded_md();
+        // Text and icon colour only: a filled row reads as the hovered one.
         match tone {
             MenuTone::Normal => {}
-            MenuTone::Primary => {
-                let (bg, fg) = p.badges[1];
-                row = row
-                    .bg(rgb(bg))
-                    .text_color(rgb(fg))
-                    .font_weight(FontWeight::SEMIBOLD);
-            }
-            MenuTone::Warning => {
-                let (bg, fg) = p.badges[2];
-                row = row
-                    .bg(rgb(bg))
-                    .text_color(rgb(fg))
-                    .font_weight(FontWeight::SEMIBOLD);
-            }
-            MenuTone::Danger => {
-                let (bg, fg) = p.badges[3];
-                row = row
-                    .bg(rgb(bg))
-                    .text_color(rgb(fg))
-                    .font_weight(FontWeight::SEMIBOLD);
-            }
+            MenuTone::Primary => row = row.font_weight(FontWeight::SEMIBOLD),
+            MenuTone::Warning => row = row.text_color(rgb(p.badges[2].1)),
+            MenuTone::Danger => row = row.text_color(rgb(p.danger_text)),
         }
         row.child(Icon::new(icon).xsmall())
             .child(div().flex_1().truncate().child(label.clone()))
@@ -251,6 +234,12 @@ impl Row {
                     }
                 }
             }
+            // Archives of one repository are told apart by when they were removed.
+            COL_LAST if self.archive.is_some() => self.last_at.map_or_else(String::new, |t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            }),
             COL_LAST => self.last_at.map_or_else(String::new, |t| {
                 l.relative_age((Utc::now() - t).num_seconds())
             }),
@@ -369,10 +358,10 @@ impl TableDelegate for Rows {
             _ if self.archive_mode => l.text(Text::RemovedAtCol),
             _ => l.text(Text::LastSync),
         };
-        let default_w = [40., 260., 136., 165., 85., 76., 250., 110.][i];
+        let default_w = [40., 260., 160., 165., 85., 76., 250., 110.][i];
         // Archive columns use fixed defaults so they never overwrite the main view's widths.
         let width = if self.archive_mode {
-            px([40., 300., 170., 165., 85., 76., 460., 110.][i])
+            px([40., 300., 170., 165., 85., 76., 430., 150.][i])
         } else {
             self.widths[i].unwrap_or(px(default_w))
         };
@@ -876,7 +865,7 @@ impl TableDelegate for Rows {
             || (row_data.has_result && row_data.status == Diagnostic::AuthenticationFailure)
             || path.join(".gitmodules").is_file();
         menu = menu.item(item(
-            l.text(Text::Sync),
+            l.text(Text::SyncThisRepository),
             IconName::Play,
             MenuTone::Primary,
             Intent::Single,
@@ -1019,10 +1008,11 @@ impl Rows {
                 .iter()
                 .filter(|r| ids.contains(&libpath::identity(&r.repo.path)))
                 .collect();
-            let restorable = selected
+            let items: Vec<_> = selected
                 .iter()
-                .filter(|r| r.archive == Some(ArchiveState::Restorable))
-                .count();
+                .filter_map(|r| Some((PathBuf::from(&r.message), r.last_at, r.archive?)))
+                .collect();
+            let restorable = crate::archive::plan_restore(&items).picks.len();
             let item = |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled| {
                 let view = view.clone();
                 styled_menu_item(
@@ -1038,7 +1028,7 @@ impl Rows {
             };
             return menu
                 .item(item(
-                    l.restore_selected(restorable.max(1)),
+                    l.restore_selected(restorable, selected.len()),
                     IconName::ArchiveRestore,
                     MenuTone::Primary,
                     Intent::ArchiveRestore,

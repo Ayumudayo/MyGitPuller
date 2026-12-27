@@ -188,6 +188,11 @@ pub fn apply(name: Option<&str>, cx: &mut App) {
     let dark = Theme::global(cx).is_dark();
     let p = palette(dark, high);
     Theme::update(cx, |theme| {
+        // The system UI font on Korean Windows (Malgun Gothic) draws `\` as a won
+        // sign, which garbles paths. Hangul still falls back to Malgun Gothic.
+        if cfg!(windows) {
+            theme.font_family = "Segoe UI".into();
+        }
         let c = &mut theme.colors;
         c.background = rgb(p.bg).into();
         c.foreground = rgb(p.fg).into();
