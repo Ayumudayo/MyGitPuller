@@ -1521,3 +1521,102 @@ fn submodule_auth_dialog_gates_private_actions_behind_ownership_checkbox(cx: &mu
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn add_button_is_visible_and_archive_opens_as_a_table_view(cx: &mut TestAppContext) {
+    use crate::{Filter, Intent, table::ArchiveState};
+    use mygitpuller_core::config::RemovedRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let removed = dir.path().join(".mygitpuller").join("removed");
+    let restorable = removed.join("Restorable");
+    let in_use = removed.join("InUse");
+    let occupied = dir.path().join("Plugins").join("InUse");
+    for p in [&restorable, &in_use, &occupied] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let record = |name: &str, removed_path: std::path::PathBuf, age_days: i64| RemovedRecord {
+        name: name.into(),
+        category: "Plugins".into(),
+        original_path: dir.path().join("Plugins").join(name),
+        removed_path,
+        remote_url: Some(format!("https://github.com/example/{name}.git")),
+        removed_at: (chrono::Utc::now() - chrono::Duration::days(age_days)).to_rfc3339(),
+        ..Default::default()
+    };
+
+    let (handle, view, _) = open_loaded_store(cx, 3);
+    cx.update_window(handle, |_, w, cx| {
+        assert!(
+            w.try_find("add-repo").is_some(),
+            "add button is in the command bar"
+        );
+        assert!(w.try_find("more").is_none(), "the overflow menu is gone");
+        assert!(w.try_find("sidebar-archive").is_some());
+        assert!(w.try_find("sidebar-reports").is_some());
+
+        view.update(cx, |s, cx| {
+            let config = &mut s.loaded.as_mut().unwrap().config;
+            config.removed_repositories = vec![
+                record("Restorable", restorable.clone(), 1),
+                record("InUse", in_use.clone(), 3),
+                record("Missing", removed.join("Missing"), 7),
+            ];
+            s.act(Intent::Removed, w, cx);
+        });
+        w.render_frame(cx);
+
+        let s = view.read(cx);
+        assert_eq!(s.filter, Filter::Archive);
+        let table = s.table.read(cx).delegate();
+        assert!(table.archive_mode);
+        assert_eq!(table.visible_columns().len(), 4);
+        let states: Vec<_> = table
+            .rows
+            .iter()
+            .map(|r| (r.repo.name.clone(), r.archive))
+            .collect();
+        assert_eq!(states.len(), 3);
+        assert!(states.contains(&("Restorable".into(), Some(ArchiveState::Restorable))));
+        assert!(states.contains(&("InUse".into(), Some(ArchiveState::OriginalInUse))));
+        assert!(states.contains(&("Missing".into(), Some(ArchiveState::Missing))));
+        assert!(w.try_find("archive-summary").is_some());
+        assert!(w.try_find("archive-back").is_some());
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.select_single(restorable.clone(), cx));
+        w.render_frame(cx);
+        assert!(w.try_find("archive-detail").is_some());
+        assert!(w.try_find("archive-restore").is_some());
+        assert!(w.try_find("archive-purge").is_some());
+
+        view.update(cx, |s, cx| {
+            s.selected_paths.insert(in_use.clone());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("archive-multi").is_some());
+
+        // Search narrows archived rows by name.
+        view.update(cx, |s, cx| {
+            s.search.update(cx, |i, cx| i.set_value("inuse", w, cx));
+            s.refresh_rows(cx);
+        });
+        assert_eq!(view.read(cx).table.read(cx).delegate().rows.len(), 1);
+
+        // Leaving the archive restores the regular repository table.
+        view.update(cx, |s, cx| {
+            s.search.update(cx, |i, cx| i.set_value("", w, cx));
+            s.filter = Filter::All;
+            s.refresh_rows(cx);
+        });
+        w.render_frame(cx);
+        let table = view.read(cx).table.read(cx).delegate();
+        assert!(!table.archive_mode);
+        assert_eq!(table.rows.len(), 3);
+        assert!(table.rows.iter().all(|r| r.archive.is_none()));
+    })
+    .unwrap();
+}

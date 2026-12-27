@@ -235,6 +235,22 @@ pub enum Text {
     SubmoduleSshFailed,
     SubmoduleSshTerminalHint,
     SubmoduleSyncNow,
+    AddShort,
+    RecentLibraries,
+    OpenAnotherLibrary,
+    OpenLibraryFolder,
+    ArchiveStatusRestorable,
+    ArchiveStatusOriginalInUse,
+    ArchiveStatusMissing,
+    ArchiveStatusPendingDelete,
+    OriginalLocationCol,
+    RemovedAtCol,
+    ArchivedLocationLabel,
+    RestoreElsewhere,
+    RestoreElsewhereTitle,
+    ArchiveSelectPrompt,
+    BackToRepositories,
+    PurgeEllipsis,
 }
 
 impl Locale {
@@ -651,6 +667,25 @@ impl Locale {
                 "Open a terminal to load your SSH key (ssh-add) or verify the host (ssh -T), then check again.",
             ),
             Text::SubmoduleSyncNow => ("지금 동기화", "Sync now"),
+            Text::AddShort => ("추가", "Add"),
+            Text::RecentLibraries => ("최근 라이브러리", "Recent libraries"),
+            Text::OpenAnotherLibrary => ("다른 라이브러리 열기…", "Open another library…"),
+            Text::OpenLibraryFolder => ("라이브러리 폴더 열기", "Open library folder"),
+            Text::ArchiveStatusRestorable => ("복구 가능", "Restorable"),
+            Text::ArchiveStatusOriginalInUse => ("원래 위치 사용 중", "Original path in use"),
+            Text::ArchiveStatusMissing => ("보관본 없음", "Archive missing"),
+            Text::ArchiveStatusPendingDelete => ("삭제 대기", "Deletion pending"),
+            Text::OriginalLocationCol => ("원래 위치", "Original location"),
+            Text::RemovedAtCol => ("제거일", "Removed"),
+            Text::ArchivedLocationLabel => ("보관 위치", "Archived at"),
+            Text::RestoreElsewhere => ("다른 위치로 복구…", "Restore elsewhere…"),
+            Text::RestoreElsewhereTitle => ("다른 위치로 복구", "Restore elsewhere"),
+            Text::ArchiveSelectPrompt => (
+                "보관 항목을 선택하면 복구하거나 영구 삭제할 수 있습니다. Ctrl/Shift+클릭으로 여러 개를 선택할 수 있습니다.",
+                "Select an archived repository to restore or delete it. Ctrl/Shift+click selects several.",
+            ),
+            Text::BackToRepositories => ("저장소 목록으로", "Back to repositories"),
+            Text::PurgeEllipsis => ("영구 삭제…", "Delete permanently…"),
         };
         match self {
             Self::Ko => ko,
@@ -911,6 +946,28 @@ impl Locale {
             Self::Ko => format!("서브모듈 {n}개를 HTTPS로 전환했습니다."),
             Self::En if n == 1 => "Switched 1 submodule to HTTPS.".into(),
             Self::En => format!("Switched {n} submodules to HTTPS."),
+        }
+    }
+
+    pub fn restore_selected(self, n: usize) -> String {
+        match self {
+            Self::Ko => format!("선택한 {n}개 복구"),
+            Self::En => format!("Restore {n} selected"),
+        }
+    }
+
+    pub fn purge_selected(self, n: usize) -> String {
+        match self {
+            Self::Ko => format!("선택한 {n}개 영구 삭제…"),
+            Self::En => format!("Delete {n} selected permanently…"),
+        }
+    }
+
+    pub fn archive_heading(self, n: usize) -> String {
+        match self {
+            Self::Ko => format!("보관함 · {n}개"),
+            Self::En if n == 1 => "Archive · 1 repository".into(),
+            Self::En => format!("Archive · {n} repositories"),
         }
     }
 }

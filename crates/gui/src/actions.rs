@@ -28,6 +28,9 @@ impl AppStore {
                     | Intent::Terminal
                     | Intent::TerminalPick
                     | Intent::Remote
+                    | Intent::ArchiveOpenFolder
+                    | Intent::ArchiveOpenRemote
+                    | Intent::ArchiveOpenOriginal
             )
         {
             return;
@@ -251,7 +254,13 @@ impl AppStore {
                     self.confirm_remove_many(repos, w, cx);
                 }
             }
-            Intent::Removed => self.removed_dialog(w, cx),
+            Intent::Removed => self.show_archive(cx),
+            Intent::ArchiveRestore
+            | Intent::ArchiveRestoreElsewhere
+            | Intent::ArchivePurge
+            | Intent::ArchiveOpenFolder
+            | Intent::ArchiveOpenRemote
+            | Intent::ArchiveOpenOriginal => self.archive_act(intent, w, cx),
             Intent::Reports => self.reports_dialog(w, cx),
             Intent::OpenLogs => match mygitpuller_core::logging::log_dir() {
                 Ok(dir) => {

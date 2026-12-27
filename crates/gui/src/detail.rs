@@ -48,6 +48,9 @@ impl AppStore {
     }
 
     pub(crate) fn render_detail_content(&self, cx: &Context<Self>) -> AnyElement {
+        if self.filter == Filter::Archive {
+            return self.render_archive_detail(cx);
+        }
         if self.selected_paths.len() > 1 {
             return self.render_multi_selection(cx).into_any_element();
         }

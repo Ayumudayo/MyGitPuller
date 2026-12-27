@@ -180,6 +180,7 @@ impl AppStore {
                 Intent::Copy,
                 selected,
             ));
+        let archive = self.filter == Filter::Archive;
         let header = div()
             .flex()
             .flex_wrap()
@@ -191,8 +192,8 @@ impl AppStore {
             .bg(rgb(p.head_bg))
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(tabs)
-            .child(actions);
+            .when(archive, |h| h.child(self.archive_header(cx)))
+            .when(!archive, |h| h.child(tabs).child(actions));
         let body = div()
             .id("detail-body")
             .test_support()
@@ -215,7 +216,7 @@ impl AppStore {
             .flex()
             .flex_col()
             .child(header)
-            .when(self.tab == 1 && single_selected, |panel| {
+            .when(self.tab == 1 && single_selected && !archive, |panel| {
                 panel.child(stream_filters)
             })
             .child(body);
@@ -231,7 +232,13 @@ impl AppStore {
             let has_scope_filter =
                 self.category.is_some() || !self.search.read(cx).value().is_empty();
             let filtered = self.filter != Filter::All || has_scope_filter;
-            let (msg, show_reset) = if self.filter == Filter::Excluded && !has_scope_filter {
+            let (msg, show_reset) = if archive {
+                if self.search.read(cx).value().is_empty() {
+                    (l.text(Text::ArchiveEmpty), false)
+                } else {
+                    (l.text(Text::EmptyFiltered), true)
+                }
+            } else if self.filter == Filter::Excluded && !has_scope_filter {
                 (l.text(Text::EmptyExcluded), false)
             } else if filtered {
                 (l.text(Text::EmptyFiltered), true)
@@ -245,7 +252,9 @@ impl AppStore {
                         .label(l.text(Text::ClearFilters))
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.category = None;
-                            s.filter = Filter::All;
+                            if s.filter != Filter::Archive {
+                                s.filter = Filter::All;
+                            }
                             s.search.update(cx, |i, cx| i.set_value("", w, cx));
                             s.refresh_rows(cx);
                         })),
@@ -292,10 +301,6 @@ impl AppStore {
         let idle = !self.is_visual_busy();
         let loaded = self.loaded.is_some();
         let retry_count = self.visible_retry(cx).len();
-        let removed_count = self
-            .loaded
-            .as_ref()
-            .map_or(0, |d| d.config.removed_repositories.len());
         let mode = self
             .loaded
             .as_ref()
@@ -394,75 +399,81 @@ impl AppStore {
             .or(self.scanning_root.as_ref())
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| l.text(Text::ChooseRoot).into());
-        let root_button = div()
-            .id("root")
-            .flex()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .hover(|s| s.bg(cx.theme().secondary))
-            .child(Icon::new(IconName::Folder).small())
-            .child(div().truncate().font_family(MONO_FONT).child(root_text))
-            .on_click(cx.listener(|s, _, w, cx| s.act(Intent::Root, w, cx)));
-
-        let more_view = cx.weak_entity();
-        let more = Button::new("more")
-            .icon(Icon::new(IconName::Ellipsis))
-            .tooltip(l.text(Text::More))
-            .accessibility_label(l.text(Text::More))
+        let current_root = self.root.clone();
+        let recent: Vec<PathBuf> = self
+            .settings
+            .recent_library_roots
+            .iter()
+            .filter(|p| {
+                current_root.as_ref().is_none_or(|r| {
+                    mygitpuller_core::path::identity(r) != mygitpuller_core::path::identity(p)
+                })
+            })
+            .take(5)
+            .cloned()
+            .collect();
+        let root_view = cx.weak_entity();
+        let root_button = Button::new("root")
             .compact()
             .ghost()
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let item = |label: String, icon: IconName, intent: Intent, enabled: bool| {
-                    let view = more_view.clone();
-                    PopupMenuItem::new(label)
-                        .icon(icon)
-                        .disabled(!enabled)
+            .dropdown_caret(true)
+            .icon(Icon::new(IconName::Folder))
+            .tooltip(root_text.clone())
+            .accessibility_label(root_text.clone())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .child(root_text),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                let open_view = root_view.clone();
+                let open_root = current_root.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(l.text(Text::OpenLibraryFolder))
+                        .icon(IconName::FolderOpen)
+                        .disabled(open_root.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(p) = &open_root {
+                                let _ = open_view.update(cx, |s, cx| {
+                                    s.open_folder(p);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                if !recent.is_empty() {
+                    menu = menu.separator().label(l.text(Text::RecentLibraries));
+                    for p in &recent {
+                        let label = p.display().to_string();
+                        let target = p.clone();
+                        let view = root_view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Folder).xsmall())
+                                    .child(div().font_family(MONO_FONT).child(label.clone()))
+                            })
+                            .disabled(!idle)
+                            .on_click(move |_, w, cx| {
+                                let _ = view.update(cx, |s, cx| s.scan(target.clone(), w, cx));
+                            }),
+                        );
+                    }
+                }
+                let other_view = root_view.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(l.text(Text::OpenAnotherLibrary))
+                        .icon(IconName::Folder)
+                        .disabled(!idle)
                         .on_click(move |_, w, cx| {
-                            let _ = view.update(cx, |s, cx| s.act(intent, w, cx));
-                        })
-                };
-                menu.item(item(
-                    l.text(Text::AddShortcut).into(),
-                    IconName::Plus,
-                    Intent::Add,
-                    idle && loaded,
-                ))
-                .item(item(
-                    format!("{} ({removed_count})", l.text(Text::Removed)),
-                    IconName::Trash,
-                    Intent::Removed,
-                    idle && loaded,
-                ))
-                .item(item(
-                    l.text(Text::Reports).into(),
-                    IconName::FileText,
-                    Intent::Reports,
-                    idle && loaded,
-                ))
-                .item(item(
-                    l.text(Text::OpenLogsFolder).into(),
-                    IconName::FolderOpen,
-                    Intent::OpenLogs,
-                    true,
-                ))
-                .separator()
-                .item(item(
-                    l.text(Text::OpenFolder).into(),
-                    IconName::FolderOpen,
-                    Intent::Folder,
-                    loaded,
-                ))
-                .item(item(
-                    l.text(Text::ChangeRoot).into(),
-                    IconName::Folder,
-                    Intent::Root,
-                    idle,
-                ))
+                            let _ = other_view.update(cx, |s, cx| s.act(Intent::Root, w, cx));
+                        }),
+                )
             });
 
         div()
@@ -481,6 +492,18 @@ impl AppStore {
                     .flex_shrink_0(),
             )
             .child(sync)
+            .child(
+                self.btn(
+                    "add-repo",
+                    l.text(Text::AddShort),
+                    Some(IconName::Plus),
+                    Intent::Add,
+                    idle && loaded,
+                    cx,
+                )
+                .tooltip(l.text(Text::AddShortcut))
+                .outline(),
+            )
             .when(!idle, |bar| {
                 bar.child(
                     self.btn(
@@ -513,7 +536,6 @@ impl AppStore {
                 cx,
             ))
             .child(self.notifications(cx))
-            .child(more)
             .child(self.icon_btn(
                 "settings",
                 IconName::Settings,

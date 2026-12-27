@@ -124,6 +124,7 @@ impl AppStore {
                         widths: [None; 8],
                         show_check: false,
                         show_ahead_behind: settings.show_ahead_behind.unwrap_or(false),
+                        archive_mode: false,
                         suppressed_select_events: 0,
                     },
                     window,
@@ -422,7 +423,7 @@ impl AppStore {
                         counts[i] += 1;
                     }
                 }
-                if self.filter == Filter::Excluded
+                if matches!(self.filter, Filter::Excluded | Filter::Archive)
                     || (h.is_none() && self.filter != Filter::All)
                     || !self.filter.matches(status)
                 {
@@ -442,6 +443,7 @@ impl AppStore {
                             .unwrap_or_default()
                     }),
                     last_at: h.map(|r| r.completed_at),
+                    archive: None,
                 });
             }
             for repo in &data.inventory.excluded_repos {
@@ -475,7 +477,41 @@ impl AppStore {
                     delta: 0,
                     message,
                     last_at: None,
+                    archive: None,
                 });
+            }
+            if self.filter == Filter::Archive {
+                for record in &data.config.removed_repositories {
+                    let haystack = format!(
+                        "{} {} {}",
+                        record.name,
+                        record.category,
+                        record.remote_url.as_deref().unwrap_or("")
+                    )
+                    .to_lowercase();
+                    if !haystack.contains(&query) {
+                        continue;
+                    }
+                    rows.push(table::Row {
+                        repo: Repository {
+                            name: record.name.clone(),
+                            category: record.category.clone(),
+                            path: record.removed_path.clone(),
+                            remote_url: record.remote_url.clone(),
+                            ..Repository::default()
+                        },
+                        status: Diagnostic::Clean,
+                        has_result: false,
+                        excluded: false,
+                        live: None,
+                        delta: 0,
+                        message: record.original_path.display().to_string(),
+                        last_at: chrono::DateTime::parse_from_rfc3339(&record.removed_at)
+                            .ok()
+                            .map(|t| t.with_timezone(&chrono::Utc)),
+                        archive: Some(table::ArchiveState::of(record)),
+                    });
+                }
             }
         }
         let show_retry_col = rows
@@ -487,10 +523,13 @@ impl AppStore {
         let busy = self.is_visual_busy();
         let show_ahead_behind = self.settings.show_ahead_behind.unwrap_or(false);
         let high_contrast = crate::theme::high_contrast(self.settings.theme.as_deref());
+        let archive_mode = self.filter == Filter::Archive;
         self.table.update(cx, |table, cx| {
             let layout_changed = table.delegate().show_ahead_behind != show_ahead_behind
-                || table.delegate().show_check != show_retry_col;
-            if rebuild_headers || layout_changed {
+                || table.delegate().show_check != show_retry_col
+                || table.delegate().archive_mode != archive_mode;
+            // Archive columns use fixed widths; never copy them into the main view's widths.
+            if (rebuild_headers || layout_changed) && !table.delegate().archive_mode {
                 let mut widths = table.delegate().widths;
                 for (display, logical) in table.delegate().visible_columns().into_iter().enumerate()
                 {
@@ -505,6 +544,7 @@ impl AppStore {
             d.high_contrast = high_contrast;
             d.show_check = show_retry_col;
             d.show_ahead_behind = show_ahead_behind;
+            d.archive_mode = archive_mode;
             d.busy = busy;
             d.rows = rows;
             d.checked = self.checked.clone();

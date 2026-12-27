@@ -62,19 +62,26 @@ impl AppStore {
                     )),
             )
             .child(
-                row("category-all".into(), 0, self.category.is_none())
-                    .child(div().w(px(16.)))
-                    .child(div().flex_1().truncate().child(l.text(Text::All)))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(repo_cats.len().to_string()),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.category = None;
-                        s.refresh_rows(cx)
-                    })),
+                row(
+                    "category-all".into(),
+                    0,
+                    self.category.is_none() && self.filter != Filter::Archive,
+                )
+                .child(div().w(px(16.)))
+                .child(div().flex_1().truncate().child(l.text(Text::All)))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(repo_cats.len().to_string()),
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.category = None;
+                    if s.filter == Filter::Archive {
+                        s.filter = Filter::All;
+                    }
+                    s.refresh_rows(cx)
+                })),
             );
         for (i, node) in categories::visible(&nodes, collapsed)
             .into_iter()
@@ -125,11 +132,68 @@ impl AppStore {
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.category = Some(path.clone());
+                        if s.filter == Filter::Archive {
+                            s.filter = Filter::All;
+                        }
                         s.refresh_rows(cx)
                     }))
                     .test_support(),
             );
         }
-        div().size_full().child(side)
+        let archive_active = self.filter == Filter::Archive;
+        let report_count = d.reports.len();
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .p_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                row("sidebar-archive".into(), 0, archive_active)
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(IconName::Trash).xsmall()),
+                    )
+                    .child(div().flex_1().truncate().child(l.text(Text::Removed)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(self.archive_count().to_string()),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.show_archive(cx)))
+                    .test_support(),
+            )
+            .child(
+                row("sidebar-reports".into(), 0, false)
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(IconName::FileText).xsmall()),
+                    )
+                    .child(div().flex_1().truncate().child(l.text(Text::Reports)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(report_count.to_string()),
+                    )
+                    .when(idle, |r| {
+                        r.on_click(cx.listener(|s, _, w, cx| s.act(Intent::Reports, w, cx)))
+                    })
+                    .test_support(),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(side))
+            .child(footer)
     }
 }

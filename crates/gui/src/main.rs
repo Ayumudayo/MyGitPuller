@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod actions;
+mod archive;
 mod assets;
 mod categories;
 mod chrome;
@@ -112,6 +113,8 @@ pub enum Filter {
     Updated,
     Clean,
     Excluded,
+    /// Archived (removed) repositories from `LibraryConfig.removed_repositories`.
+    Archive,
 }
 
 impl Filter {
@@ -129,7 +132,7 @@ impl Filter {
             Self::Retry => d.retryable(),
             Self::Updated => d == Diagnostic::Updated,
             Self::Clean => d == Diagnostic::Clean,
-            Self::Excluded => false,
+            Self::Excluded | Self::Archive => false,
         }
     }
 }
@@ -174,6 +177,12 @@ pub enum Intent {
     Locks,
     SwitchSubmodulesHttps,
     ManageCategory,
+    ArchiveRestore,
+    ArchiveRestoreElsewhere,
+    ArchivePurge,
+    ArchiveOpenFolder,
+    ArchiveOpenRemote,
+    ArchiveOpenOriginal,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

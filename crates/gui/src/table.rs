@@ -37,6 +37,80 @@ pub enum LiveState {
     Running(SyncStep),
 }
 
+/// Restore readiness of an archived (removed) repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveState {
+    Restorable,
+    OriginalInUse,
+    Missing,
+    PendingDelete,
+}
+
+impl ArchiveState {
+    pub fn of(record: &mygitpuller_core::config::RemovedRecord) -> Self {
+        if record.delete_pending {
+            Self::PendingDelete
+        } else if !record.removed_path.is_dir() {
+            Self::Missing
+        } else if record.original_path.exists() {
+            Self::OriginalInUse
+        } else {
+            Self::Restorable
+        }
+    }
+
+    pub fn label(self, l: Locale) -> &'static str {
+        l.text(match self {
+            Self::Restorable => Text::ArchiveStatusRestorable,
+            Self::OriginalInUse => Text::ArchiveStatusOriginalInUse,
+            Self::Missing => Text::ArchiveStatusMissing,
+            Self::PendingDelete => Text::ArchiveStatusPendingDelete,
+        })
+    }
+
+    /// Longer explanation shown in the detail pane.
+    pub fn hint(self, l: Locale) -> &'static str {
+        l.text(match self {
+            Self::Restorable => Text::RestoreOriginalAvailable,
+            Self::OriginalInUse => Text::RestoreOriginalExists,
+            Self::Missing => Text::RestoreArchiveMissing,
+            Self::PendingDelete => Text::RestorePendingDelete,
+        })
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Restorable => IconName::ArchiveRestore,
+            Self::OriginalInUse => IconName::TriangleAlert,
+            Self::Missing => IconName::CircleX,
+            Self::PendingDelete => IconName::Trash,
+        }
+    }
+
+    /// Index into `Palette::badges`.
+    pub fn badge_index(self) -> usize {
+        match self {
+            Self::Restorable => 0,
+            Self::OriginalInUse => 2,
+            Self::Missing | Self::PendingDelete => 3,
+        }
+    }
+
+    /// Whether a restore (to the original or another location) is possible.
+    pub fn can_restore(self) -> bool {
+        matches!(self, Self::Restorable | Self::OriginalInUse)
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::PendingDelete => 0,
+            Self::Missing => 1,
+            Self::OriginalInUse => 2,
+            Self::Restorable => 3,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MenuTone {
     Normal,
@@ -106,6 +180,8 @@ pub struct Row {
     pub delta: usize,
     pub message: String,
     pub last_at: Option<DateTime<Utc>>,
+    /// `Some` for rows shown in the archive view.
+    pub archive: Option<ArchiveState>,
 }
 
 /// Icon shown inside a status badge so state never depends on color alone.
@@ -134,7 +210,9 @@ impl Row {
                 }
             }
             COL_STATUS => {
-                if self.excluded {
+                if let Some(a) = self.archive {
+                    a.label(l).into()
+                } else if self.excluded {
                     l.text(Text::ExcludedStatus).into()
                 } else {
                     match self.live {
@@ -163,7 +241,7 @@ impl Row {
                 }
             }
             COL_MESSAGE => {
-                if self.excluded {
+                if self.excluded || self.archive.is_some() {
                     self.message.clone()
                 } else {
                     match self.live {
@@ -181,7 +259,9 @@ impl Row {
     }
 
     fn status_rank(&self) -> u8 {
-        if self.excluded {
+        if let Some(a) = self.archive {
+            a.rank()
+        } else if self.excluded {
             7
         } else if !self.has_result {
             6
@@ -206,6 +286,8 @@ pub struct Rows {
     pub widths: [Option<Pixels>; 8],
     pub show_check: bool,
     pub show_ahead_behind: bool,
+    /// Archive view: shows name, restore state, original location and removal date.
+    pub archive_mode: bool,
     pub suppressed_select_events: usize,
 }
 
@@ -221,6 +303,9 @@ impl Rows {
 
     /// Display order of logical columns.
     pub fn visible_columns(&self) -> Vec<usize> {
+        if self.archive_mode {
+            return vec![COL_NAME, COL_STATUS, COL_MESSAGE, COL_LAST];
+        }
         (0..8)
             .filter(|&c| {
                 (c != COL_CHECK || self.show_check) && (c != COL_AHEAD || self.show_ahead_behind)
@@ -279,12 +364,19 @@ impl TableDelegate for Rows {
             COL_BRANCH => l.text(Text::BranchHead),
             COL_AHEAD => "↑ / ↓",
             COL_DELTA => l.text(Text::NewCommitsCol),
+            COL_MESSAGE if self.archive_mode => l.text(Text::OriginalLocationCol),
             COL_MESSAGE => l.text(Text::Message),
+            _ if self.archive_mode => l.text(Text::RemovedAtCol),
             _ => l.text(Text::LastSync),
         };
         let default_w = [40., 260., 136., 165., 85., 76., 250., 110.][i];
-        let mut c = Column::new(format!("column-{i}"), label)
-            .width(self.widths[i].unwrap_or(px(default_w)));
+        // Archive columns use fixed defaults so they never overwrite the main view's widths.
+        let width = if self.archive_mode {
+            px([40., 300., 170., 165., 85., 76., 460., 110.][i])
+        } else {
+            self.widths[i].unwrap_or(px(default_w))
+        };
+        let mut c = Column::new(format!("column-{i}"), label).width(width);
         if i == COL_CHECK {
             c.resizable(false).fixed_left().text_center()
         } else {
@@ -406,6 +498,20 @@ impl TableDelegate for Rows {
                 .into_any_element()
         } else if col == COL_STATUS {
             let p = super::theme::palette(cx.theme().is_dark(), self.high_contrast);
+            if let Some(a) = r.archive {
+                let (bg, fg) = p.badges[a.badge_index()];
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .rounded_md()
+                    .bg(rgb(bg))
+                    .text_color(rgb(fg))
+                    .child(Icon::new(a.icon()).xsmall())
+                    .child(div().truncate().child(a.label(self.locale)))
+                    .into_any_element();
+            }
             if r.excluded {
                 let (bg, fg) = p.neutral_badge();
                 return div()
@@ -481,6 +587,13 @@ impl TableDelegate for Rows {
                 )
                 .child(div().truncate().child(r.repo.name.clone()))
                 .into_any_element()
+        } else if col == COL_MESSAGE && r.archive.is_some() {
+            div()
+                .truncate()
+                .font_family(crate::MONO_FONT)
+                .text_color(cx.theme().muted_foreground)
+                .child(r.message.clone())
+                .into_any_element()
         } else {
             div()
                 .truncate()
@@ -545,6 +658,10 @@ impl TableDelegate for Rows {
                 .selected_paths
                 .iter()
                 .any(|p| libpath::identity(p) == pid);
+
+        if let Some(state) = row_data.archive {
+            return self.archive_context_menu(menu, row, state, in_multi);
+        }
 
         if in_multi {
             let count = self.selected_paths.len();
@@ -879,6 +996,133 @@ impl TableDelegate for Rows {
     }
 }
 
+impl Rows {
+    fn archive_context_menu(
+        &self,
+        menu: PopupMenu,
+        row: usize,
+        state: ArchiveState,
+        in_multi: bool,
+    ) -> PopupMenu {
+        let l = self.locale;
+        let busy = self.busy;
+        let high_contrast = self.high_contrast;
+        let view = self.view.clone();
+        if in_multi {
+            let ids: BTreeSet<String> = self
+                .selected_paths
+                .iter()
+                .map(|p| libpath::identity(p))
+                .collect();
+            let selected: Vec<&Row> = self
+                .rows
+                .iter()
+                .filter(|r| ids.contains(&libpath::identity(&r.repo.path)))
+                .collect();
+            let restorable = selected
+                .iter()
+                .filter(|r| r.archive == Some(ArchiveState::Restorable))
+                .count();
+            let item = |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled| {
+                let view = view.clone();
+                styled_menu_item(
+                    label,
+                    icon,
+                    tone,
+                    high_contrast,
+                    disabled,
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |s, cx| s.act(action, w, cx));
+                    },
+                )
+            };
+            return menu
+                .item(item(
+                    l.restore_selected(restorable.max(1)),
+                    IconName::ArchiveRestore,
+                    MenuTone::Primary,
+                    Intent::ArchiveRestore,
+                    busy || restorable == 0,
+                ))
+                .separator()
+                .item(item(
+                    l.purge_selected(selected.len()),
+                    IconName::Trash,
+                    MenuTone::Danger,
+                    Intent::ArchivePurge,
+                    busy,
+                ));
+        }
+        let Some(row_data) = self.rows.get(row) else {
+            return menu;
+        };
+        let path = row_data.repo.path.clone();
+        let has_remote = row_data.repo.remote_url.is_some();
+        let item =
+            |label: &'static str, icon: IconName, tone: MenuTone, action: Intent, disabled| {
+                let view = view.clone();
+                let path = path.clone();
+                styled_menu_item(
+                    label,
+                    icon,
+                    tone,
+                    high_contrast,
+                    disabled,
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |s, cx| {
+                            s.select_single(path.clone(), cx);
+                            s.act(action, w, cx);
+                        });
+                    },
+                )
+            };
+        menu.item(item(
+            l.text(Text::Restore),
+            IconName::ArchiveRestore,
+            MenuTone::Primary,
+            Intent::ArchiveRestore,
+            busy || state != ArchiveState::Restorable,
+        ))
+        .item(item(
+            l.text(Text::RestoreElsewhere),
+            IconName::Folder,
+            MenuTone::Normal,
+            Intent::ArchiveRestoreElsewhere,
+            busy || !state.can_restore(),
+        ))
+        .separator()
+        .item(item(
+            l.text(Text::OpenFolder),
+            IconName::FolderOpen,
+            MenuTone::Normal,
+            Intent::ArchiveOpenFolder,
+            state == ArchiveState::Missing,
+        ))
+        .item(item(
+            l.text(Text::Remote),
+            IconName::ExternalLink,
+            MenuTone::Normal,
+            Intent::ArchiveOpenRemote,
+            !has_remote,
+        ))
+        .item(item(
+            l.text(Text::OpenOriginalFolder),
+            IconName::FolderOpen,
+            MenuTone::Normal,
+            Intent::ArchiveOpenOriginal,
+            false,
+        ))
+        .separator()
+        .item(item(
+            l.text(Text::PurgeEllipsis),
+            IconName::Trash,
+            MenuTone::Danger,
+            Intent::ArchivePurge,
+            busy,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +1142,7 @@ mod tests {
             widths: [None; 8],
             show_check: false,
             show_ahead_behind: false,
+            archive_mode: false,
             suppressed_select_events: 0,
         };
         assert_eq!(

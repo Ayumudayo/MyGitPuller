@@ -10,14 +10,21 @@ use gpui_kit::component::{
 use mygitpuller_core::{platform::open_terminal, redact::redact};
 use std::rc::Rc;
 
+type DynamicHelp = Rc<dyn Fn(&str) -> Option<(String, bool)>>;
+type FieldAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
 enum FieldKind {
     Text,
     Choice(Vec<(String, String)>),
     Toggle,
     ListChoice(Vec<(String, String)>),
+    /// A row with a label/help on the left and an immediate-action button on the right.
+    Action {
+        button: String,
+        icon: IconName,
+        run: FieldAction,
+    },
 }
-
-type DynamicHelp = Rc<dyn Fn(&str) -> Option<(String, bool)>>;
 
 pub struct Field {
     label: String,
@@ -126,6 +133,21 @@ impl Field {
         self
     }
 
+    fn action(
+        label: &str,
+        button: &str,
+        icon: IconName,
+        run: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let mut field = Self::text(label, "");
+        field.kind = FieldKind::Action {
+            button: button.into(),
+            icon,
+            run: Rc::new(run),
+        };
+        field
+    }
+
     fn toggle(label: &str, value: bool) -> Self {
         Self {
             label: label.into(),
@@ -197,6 +219,48 @@ impl Draft {
         let mut field = div().flex().flex_col().gap(px(5.));
         let mut inline_help_rendered = false;
         match &f.kind {
+            FieldKind::Action { button, icon, run } => {
+                inline_help_rendered = true;
+                let mut left = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(f.label.clone()),
+                    );
+                if let Some(help) = &f.help {
+                    left = left.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .font_family(MONO_FONT)
+                            .child(help.clone()),
+                    );
+                }
+                let run = run.clone();
+                field = field.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(left)
+                        .child(
+                            Button::new(("draft-action", i))
+                                .compact()
+                                .outline()
+                                .icon(Icon::new(*icon))
+                                .label(button.clone())
+                                .disabled(disabled)
+                                .on_click(move |_, w, cx| run(w, cx)),
+                        ),
+                );
+            }
             FieldKind::Toggle => {
                 let checked = f.value == "✓";
                 field = field.child(

@@ -1,7 +1,9 @@
 use super::{Field, FormAction, ReportMarkdownView};
+use crate::table::ArchiveState;
 use crate::*;
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 use gpui_kit::component::WindowExt;
+use mygitpuller_core::config::RemovedRecord;
 use mygitpuller_core::{management, path as libpath, platform::NamedMutex, redact::redact};
 use std::rc::Rc;
 
@@ -325,172 +327,124 @@ impl AppStore {
         )
     }
 
-    pub fn removed_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = &self.loaded else { return };
+    pub(crate) fn restore_elsewhere_dialog(
+        &mut self,
+        record: RemovedRecord,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let l = self.locale;
-        let root = data.inventory.root.clone();
-        let rows = data.config.removed_repositories.clone();
-        if rows.is_empty() {
-            self.banner = Some(l.text(Text::ArchiveEmpty).into());
-            cx.notify();
+        let Some(root) = self.root.clone() else {
             return;
-        }
-        let list_options: Vec<(String, String)> = rows
-            .iter()
-            .map(|r| {
-                let key = r.removed_path.display().to_string();
-                let cat = if r.category.is_empty() {
-                    "/"
-                } else {
-                    r.category.as_str()
-                };
-                let status = if r.delete_pending {
-                    format!(" [{}]", l.text(Text::Purge))
-                } else {
-                    String::new()
-                };
-                (key, format!("{} ({cat}){status}", r.name))
+        };
+        let categories = self
+            .loaded
+            .as_ref()
+            .map(|d| {
+                d.config
+                    .categories
+                    .iter()
+                    .cloned()
+                    .chain(d.inventory.repos.iter().map(|r| r.category.clone()))
+                    .filter(|s| !s.is_empty())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
             })
-            .collect();
-        let first_id = list_options[0].0.clone();
-        let ops = vec![
-            ("restore".into(), l.text(Text::Restore).into()),
-            ("open-archive".into(), l.text(Text::OpenFolder).into()),
-            ("open-remote".into(), l.text(Text::Remote).into()),
-            (
-                "open-original".into(),
-                l.text(Text::OpenOriginalFolder).into(),
-            ),
-            ("purge".into(), l.text(Text::Purge).into()),
-        ];
-        let categories = data.config.categories.clone();
-        let preview = rows.clone();
-        let aliases = data.config.default_options.ssh_host_mappings.clone();
+            .unwrap_or_default();
+        let selector = record.removed_path.display().to_string();
+        let default_cat = record.category.clone();
+        let default_name = record.name.clone();
         self.form(
             FormAction {
-                title: l.text(Text::Removed),
-                ok: l.text(Text::Confirm),
+                title: l.text(Text::RestoreElsewhereTitle),
+                ok: l.text(Text::Restore),
                 danger: false,
             },
             vec![
-                Field::list_choice(l.text(Text::Name), &first_id, list_options),
-                Field::choice(l.text(Text::Manage), "restore", ops),
-                Field::text(l.text(Text::RestoreCategoryOptional), "")
-                    .suggest(categories)
-                    .enabled_when(1, "restore"),
-                Field::text(l.text(Text::NewFolderNameOptional), "").enabled_when(1, "restore"),
+                Field::text(l.text(Text::Category), &record.category).suggest(categories),
+                Field::text(l.text(Text::NewFolderNameOptional), ""),
             ],
             Some(Rc::new(move |v| {
-                preview
-                    .iter()
-                    .find(|r| r.removed_path.to_string_lossy() == v[0])
-                    .map_or_else(String::new, |r| {
-                        let custom = v[1] == "restore"
-                            && (!v[2].trim().is_empty() || !v[3].trim().is_empty());
-                        let dest_note = if custom {
-                            let target_cat = if v[2].trim().is_empty() {
-                                r.category.as_str()
-                            } else {
-                                v[2].trim()
-                            };
-                            let target_name = if v[3].trim().is_empty() {
-                                r.name.as_str()
-                            } else {
-                                v[3].trim()
-                            };
-                            match management::target(&root, target_cat, target_name) {
-                                Ok(p) => format!("\n→ {}", p.display()),
-                                Err(e) => format!("\n{e}"),
-                            }
-                        } else {
-                            String::new()
-                        };
-                        format!(
-                            "{}\n{}{dest_note}",
-                            r.original_path.display(),
-                            if r.delete_pending {
-                                l.text(Text::RestorePendingDelete)
-                            } else if !r.removed_path.is_dir() {
-                                l.text(Text::RestoreArchiveMissing)
-                            } else if !custom && r.original_path.exists() {
-                                l.text(Text::RestoreOriginalExists)
-                            } else {
-                                l.text(Text::RestoreOriginalAvailable)
-                            }
-                        )
-                    })
+                let cat = v[0].trim();
+                let name = if v[1].trim().is_empty() {
+                    default_name.as_str()
+                } else {
+                    v[1].trim()
+                };
+                match management::target(&root, cat, name) {
+                    Ok(p) if p.exists() => {
+                        format!("→ {}\n{}", p.display(), l.text(Text::AlreadyExists))
+                    }
+                    Ok(p) => format!("→ {}", p.display()),
+                    Err(e) => e.to_string(),
+                }
             })),
             Rc::new(move |v, s, w, cx| {
-                let r = rows
-                    .iter()
-                    .find(|r| r.removed_path.to_string_lossy() == v[0])
-                    .context(l.text(Text::NoArchiveSelected))?
-                    .clone();
-                let p = v[0].clone();
-                match v[1].as_str() {
-                    "restore" => {
-                        ensure!(
-                            !r.delete_pending && r.removed_path.is_dir(),
-                            "{}",
-                            l.text(Text::CannotRestoreArchive)
-                        );
-                        let cat = v[2].trim().to_owned();
-                        let name = v[3].trim().to_owned();
-                        s.manage(w, cx, move |root, c| {
-                            management::restore(
-                                root,
-                                &p,
-                                (!cat.is_empty()).then_some(cat.as_str()),
-                                (!name.is_empty()).then_some(name.as_str()),
-                                c,
-                            )
-                            .map(drop)
-                        })?;
-                    }
-                    "open-archive" => mygitpuller_core::platform::open_folder(&r.removed_path)?,
-                    "open-remote" => {
-                        let url = r
-                            .remote_url
-                            .and_then(|s| mygitpuller_core::redact::browser_url(&s, &aliases))
-                            .context(l.text(Text::NoBrowserUrl))?;
-                        cx.open_url(url.as_str());
-                    }
-                    "open-original" => {
-                        let dir = if r.original_path.is_dir() {
-                            r.original_path.as_path()
-                        } else {
-                            r.original_path
-                                .parent()
-                                .unwrap_or(r.original_path.as_path())
-                        };
-                        mygitpuller_core::platform::open_folder(dir)?;
-                    }
-                    _ => {
-                        cx.defer_in(w, move |s, w, cx| {
-                            let summary = format!("{}\n{p}", l.text(Text::PurgeWarningSummary));
-                            s.form(
-                                FormAction {
-                                    title: l.text(Text::Purge),
-                                    ok: l.text(Text::Purge),
-                                    danger: true,
-                                },
-                                vec![],
-                                Some(Rc::new(move |_| summary.clone())),
-                                Rc::new(move |_, s, w, cx| {
-                                    let p = p.clone();
-                                    s.manage(w, cx, move |root, c| management::purge(root, &p, c))
-                                }),
-                                w,
-                                cx,
-                            )
-                        });
-                    }
-                }
-                Ok(())
+                let cat = v[0].trim().to_owned();
+                let name = v[1].trim().to_owned();
+                let selector = selector.clone();
+                let cat_arg = (cat != default_cat).then_some(cat);
+                s.manage(w, cx, move |root, c| {
+                    management::restore(
+                        root,
+                        &selector,
+                        cat_arg.as_deref(),
+                        (!name.is_empty()).then_some(name.as_str()),
+                        c,
+                    )
+                    .map(drop)
+                })
             }),
             w,
             cx,
-        )
+        );
+    }
+
+    pub(crate) fn confirm_purge_archived(
+        &mut self,
+        selected: Vec<(RemovedRecord, ArchiveState)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.locale;
+        let targets: Vec<String> = selected
+            .iter()
+            .map(|(r, _)| r.removed_path.display().to_string())
+            .collect();
+        let summary = format!(
+            "{}\n{}",
+            l.text(Text::PurgeWarningSummary),
+            targets.join("\n")
+        );
+        let title = if targets.len() == 1 {
+            l.text(Text::Purge).to_owned()
+        } else {
+            l.purge_selected(targets.len())
+                .trim_end_matches('…')
+                .to_owned()
+        };
+        self.form(
+            FormAction {
+                title: &title,
+                ok: l.text(Text::Purge),
+                danger: true,
+            },
+            vec![],
+            Some(Rc::new(move |_| summary.clone())),
+            Rc::new(move |_, s, w, cx| {
+                let targets = targets.clone();
+                s.manage(w, cx, move |root, c| {
+                    for p in &targets {
+                        c.check()?;
+                        management::purge(root, p, c)?;
+                    }
+                    Ok(())
+                })
+            }),
+            w,
+            cx,
+        );
     }
 
     pub fn reports_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {

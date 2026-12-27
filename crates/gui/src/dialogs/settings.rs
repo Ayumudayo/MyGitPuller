@@ -123,10 +123,10 @@ impl AppStore {
             ("info".into(), l.text(Text::LogLevelInfo).into()),
             ("debug".into(), l.text(Text::LogLevelDebug).into()),
         ];
-        let log_level_help = match mygitpuller_core::logging::log_dir() {
-            Ok(dir) => format!("{} ({})", l.text(Text::LogLevelHint), dir.display()),
-            Err(_) => l.text(Text::LogLevelHint).to_owned(),
-        };
+        let log_level_help = l.text(Text::LogLevelHint).to_owned();
+        let log_dir_display = mygitpuller_core::logging::log_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default();
         let mut fields = vec![
             Field::choice(
                 l.text(Text::Language),
@@ -269,6 +269,27 @@ impl AppStore {
             ]);
         }
         let has_config = config.is_some();
+        // Appended last so the positional indices used by `submit` stay unchanged.
+        let mut open_logs = Field::action(
+            l.text(Text::OpenLogsFolder),
+            l.text(Text::OpenFolder),
+            IconName::FolderOpen,
+            |_, _| {
+                if let Ok(dir) = mygitpuller_core::logging::log_dir()
+                    && let Err(e) = std::fs::create_dir_all(&dir)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|_| mygitpuller_core::platform::open_folder(&dir))
+                {
+                    tracing::error!(path = %dir.display(), error = %e, "failed to open logs directory");
+                }
+            },
+        )
+        .tab(0)
+        .card(l.text(Text::SettingsDiagnosticsCard));
+        if !log_dir_display.is_empty() {
+            open_logs = open_logs.help(log_dir_display);
+        }
+        fields.push(open_logs);
         let tab_note: Option<TabNote> = if scanning_initial || !has_config {
             Some(Rc::new(move |tab| {
                 (tab > 0).then(|| l.text(Text::LibrarySettingsPending).into())
