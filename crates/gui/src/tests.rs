@@ -94,6 +94,7 @@ fn selection_survives_virtual_scroll_sort_and_category_filters(cx: &mut TestAppC
                 inventory: Inventory {
                     root: root.clone(),
                     repos,
+                    excluded_repos: vec![],
                     warnings: vec![],
                 },
             });
@@ -186,9 +187,12 @@ fn close_confirmation_cancels_only_after_confirmation(cx: &mut TestAppContext) {
         view.update(cx, |s, cx| {
             s.busy = BusyGate::Syncing;
             s.token = Some(token.clone());
-            s.work(BusyGate::Managing, None, w, cx, |_, _| {
-                panic!("busy operation accepted")
-            });
+            assert!(
+                s.work(BusyGate::Managing, None, w, cx, |_, _| {
+                    panic!("busy operation accepted")
+                })
+                .is_err()
+            );
             assert_eq!(s.busy, BusyGate::Syncing);
             s.close_prompt(w, cx);
         })
@@ -219,4 +223,1301 @@ fn close_confirmation_cancels_only_after_confirmation(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+}
+
+fn open_loaded_store(
+    cx: &mut TestAppContext,
+    count: usize,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<AppStore>,
+    Vec<std::path::PathBuf>,
+) {
+    use crate::{Diagnostic, Inventory, LibraryConfig, RepoResult, Repository, store::Loaded};
+    use std::path::PathBuf;
+
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    let root = PathBuf::from(r"C:\test-library");
+    let repos: Vec<_> = (0..count)
+        .map(|i| Repository {
+            name: format!("repo-{i:03}"),
+            path: root.join(format!("repo-{i:03}")),
+            category: if i % 2 == 0 { "even" } else { "odd" }.into(),
+            branch: Some("main".into()),
+            head: Some("abcdef1".into()),
+            ..Default::default()
+        })
+        .collect();
+    let paths: Vec<_> = repos.iter().map(|r| r.path.clone()).collect();
+    let history = repos
+        .iter()
+        .map(|r| RepoResult {
+            repo: r.clone(),
+            diagnostic: Diagnostic::Clean,
+            messages: vec![format!("synced {}", r.name)],
+            ..Default::default()
+        })
+        .collect();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            s.loaded = Some(Loaded {
+                config: LibraryConfig::default(),
+                reports: vec![],
+                history,
+                inventory: Inventory {
+                    root: root.clone(),
+                    repos,
+                    excluded_repos: vec![],
+                    warnings: vec![],
+                },
+            });
+            s.refresh_rows(cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view, paths)
+}
+
+#[gpui_kit::test]
+fn add_intent_ignores_active_selection(cx: &mut TestAppContext) {
+    use crate::Intent;
+    let (handle, view, paths) = open_loaded_store(cx, 3);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.selected = Some(paths[0].clone());
+            s.table.update(cx, |t, cx| {
+                t.delegate_mut().selected_path = Some(paths[0].clone());
+                t.set_selected_row(0, cx);
+            });
+            s.act(Intent::Add, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find(("draft-field", 0usize)).is_some());
+        assert!(w.try_find(("draft-field", 1usize)).is_some());
+        assert!(w.try_find(("draft-field", 2usize)).is_some());
+        assert!(w.try_find(("draft-field", 3usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn loaded_layout_keeps_search_table_and_detail_visible_across_scales(cx: &mut TestAppContext) {
+    let (handle, view, paths) = open_loaded_store(cx, 6);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |s, cx| {
+            s.selected = Some(paths[0].clone());
+            s.refresh_rows(cx);
+        });
+    })
+    .unwrap();
+    for (scale, width, height) in [(1., 960., 640.), (1.5, 1280., 720.), (2., 1920., 1080.)] {
+        cx.simulate_window_scale_factor_change(handle, scale);
+        cx.simulate_window_resize(handle, size(px(width / scale), px(height / scale)));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let search = w.find("repository-search");
+            let table = w.find("table");
+            let detail_tab = w.find(("detail-tab", 0usize));
+            let row_sync = w.find("row-sync");
+            assert!(search.visible());
+            assert!(table.visible());
+            assert!(detail_tab.visible());
+            assert!(row_sync.visible());
+            assert!(search.bounds().size.height > px(0.));
+            assert!(table.bounds().size.height > px(100.));
+            assert!(table.bounds().top() >= search.bounds().bottom());
+            assert!(detail_tab.bounds().top() >= table.bounds().bottom());
+            // Row actions sit in the detail header (possibly wrapped to its second
+            // line on narrow windows) instead of floating at the bottom of the pane.
+            assert!(row_sync.bounds().top() >= detail_tab.bounds().top() - px(1.));
+            assert!(row_sync.bounds().top() < detail_tab.bounds().bottom() + px(48.));
+            assert!(row_sync.bounds().bottom() <= w.viewport_size().height);
+            // The list gets the larger share of the split by default.
+            assert!(table.bounds().size.height > detail_tab.bounds().size.height * 3.);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn table_sort_and_refresh_preserve_selection_sort_and_widths(cx: &mut TestAppContext) {
+    use gpui_kit::component::table::{ColumnSort, TableDelegate};
+    let (handle, view, paths) = open_loaded_store(cx, 5);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.selected = Some(paths[1].clone());
+            s.refresh_rows(cx);
+            s.table.update(cx, |t, cx| {
+                t.delegate_mut().widths[crate::table::COL_NAME] = Some(px(333.));
+                t.refresh(cx);
+                // With 0 retryable failures, COL_CHECK is hidden so display 0 is COL_NAME.
+                t.delegate_mut()
+                    .perform_sort(0, ColumnSort::Descending, w, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        view.update(cx, |s, cx| {
+            let sel_idx = s.table.read(cx).selected_row().unwrap();
+            assert_eq!(
+                s.table.read(cx).delegate().rows[sel_idx].repo.name,
+                "repo-001"
+            );
+            s.refresh_rows(cx);
+            let t = s.table.read(cx);
+            assert_eq!(t.delegate().sort, (crate::table::COL_NAME, false));
+            assert_eq!(t.delegate().widths[crate::table::COL_NAME], Some(px(333.)));
+            let idx_after = t.selected_row().unwrap();
+            assert_eq!(t.delegate().rows[idx_after].repo.name, "repo-001");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn busy_close_request_replaces_active_modal_with_close_prompt(cx: &mut TestAppContext) {
+    use crate::{BusyGate, Cancellation};
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    let token = Cancellation::new().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.settings_dialog(w, cx));
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find(("choice", 0usize)).is_some());
+        view.update(cx, |s, cx| {
+            s.busy = BusyGate::Syncing;
+            s.token = Some(token.clone());
+            assert!(
+                s.work(BusyGate::Managing, None, w, cx, |_, _| {
+                    panic!("busy operation accepted")
+                })
+                .is_err()
+            );
+            assert!(!s.handle_close_request(w, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find("commit-draft").is_some());
+        assert!(w.try_find(("choice", 0usize)).is_none());
+        w.click("commit-draft", cx);
+        w.render_frame(cx);
+        view.update(cx, |s, _| {
+            assert!(token.is_canceled());
+            assert!(s.close_after);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn global_shortcuts_work_with_selected_table_row(cx: &mut TestAppContext) {
+    use crate::{BusyGate, Cancellation};
+    use gpui_kit::Focusable;
+    let (handle, view, paths) = open_loaded_store(cx, 3);
+    let token = Cancellation::new().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.selected = Some(paths[0].clone());
+            s.refresh_rows(cx);
+            let table_focus = s.table.read(cx).focus_handle(cx);
+            w.focus(&table_focus, cx);
+            assert!(s.sidebar);
+        });
+        w.render_frame(cx);
+        w.press("ctrl-b", cx);
+        w.render_frame(cx);
+        view.update(cx, |s, _| {
+            assert!(!s.sidebar);
+            s.busy = BusyGate::Syncing;
+            s.token = Some(token.clone());
+        });
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(token.is_canceled());
+    })
+    .unwrap();
+}
+
+#[test]
+fn progress_state_tracks_discovery_inspection_and_sync_phases() {
+    use crate::store::{Phase, ProgressState, UiProgress};
+    use crate::table::LiveState;
+    use mygitpuller_core::{
+        inventory::{Repository, ScanProgress},
+        runner::Progress,
+        sync::{RepoResult, SyncStep},
+    };
+    use std::path::PathBuf;
+    let mut p = ProgressState::default();
+    p.apply(&UiProgress::Scan(ScanProgress::Discovered(7)));
+    assert_eq!(
+        (p.phase, p.total, p.percent()),
+        (Phase::Discovering, 7, None)
+    );
+    p.apply(&UiProgress::Scan(ScanProgress::Inspected {
+        done: 7,
+        total: 28,
+        name: "tokio".into(),
+    }));
+    assert_eq!(p.phase, Phase::Inspecting);
+    assert_eq!(p.percent(), Some(25.));
+    assert_eq!(p.current, "tokio");
+    let mut run = ProgressState::default();
+    let repo_path = PathBuf::from(r"C:\lib\serde");
+    run.queued
+        .insert(mygitpuller_core::path::identity(&repo_path));
+    assert_eq!(run.live_state(&repo_path), Some(LiveState::Queued));
+    run.apply(&UiProgress::Run(Progress::Discovering(3)));
+    assert_eq!(run.phase, Phase::Discovering);
+    run.apply(&UiProgress::Run(Progress::Found(4)));
+    assert_eq!((run.phase, run.done, run.total), (Phase::Syncing, 0, 4));
+    assert_eq!(run.percent(), Some(0.));
+    run.apply(&UiProgress::Run(Progress::Started {
+        path: repo_path.clone(),
+        name: "serde".into(),
+    }));
+    assert_eq!(
+        run.live_state(&repo_path),
+        Some(LiveState::Running(SyncStep::LockCheck))
+    );
+    run.apply(&UiProgress::Run(Progress::Step {
+        path: repo_path.clone(),
+        name: "serde".into(),
+        step: SyncStep::Fetch,
+    }));
+    assert_eq!(
+        run.live_state(&repo_path),
+        Some(LiveState::Running(SyncStep::Fetch))
+    );
+    assert!(
+        run.active_summary(Locale::Ko)
+            .unwrap()
+            .contains("serde (원격 가져오기)")
+    );
+    run.apply(&UiProgress::Run(Progress::Completed {
+        done: 2,
+        total: 4,
+        result: Box::new(RepoResult {
+            repo: Repository {
+                name: "serde".into(),
+                path: repo_path.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    }));
+    assert_eq!(run.percent(), Some(50.));
+    assert_eq!(run.live_state(&repo_path), None);
+    assert!(run.active.is_empty());
+}
+
+#[test]
+fn inventory_warnings_become_localized_root_relative_notices() {
+    use crate::store::{NoticeLevel, inventory_notices};
+    let root = std::path::Path::new(r"E:\FF14\Repos\Remotes");
+    let notices = inventory_notices(
+        Locale::Ko,
+        root,
+        &[
+            r"Duplicate remote: E:\FF14\Repos\Remotes\Dalamud Plugins\Artisan, E:\FF14\Repos\Remotes\Dalamud Plugins\Punish\Artisan".into(),
+            r"E:\FF14\Repos\Remotes\broken: not a repository".into(),
+        ],
+    );
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].level, NoticeLevel::Warning);
+    assert_eq!(notices[0].title, "원격 주소가 같은 저장소");
+    assert_eq!(
+        notices[0].detail,
+        "Dalamud Plugins/Artisan\nDalamud Plugins/Punish/Artisan"
+    );
+    assert_eq!(notices[0].links.len(), 2);
+    assert_eq!(notices[0].links[0].label, "Dalamud Plugins/Artisan");
+    assert_eq!(
+        notices[0].links[1].path,
+        std::path::PathBuf::from(r"E:\FF14\Repos\Remotes\Dalamud Plugins\Punish\Artisan")
+    );
+    assert!(!notices[1].title.contains('\\'));
+}
+
+#[gpui_kit::test]
+fn first_scan_shows_progress_panel_instead_of_onboarding(cx: &mut TestAppContext) {
+    use crate::BusyGate;
+    use crate::store::UiProgress;
+    use mygitpuller_core::inventory::ScanProgress;
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::Ko, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("onboarding").is_some());
+        view.update(cx, |s, _| {
+            s.busy = BusyGate::SwitchingRoot;
+            s.scanning_root = Some(r"C:\library".into());
+            s.progress
+                .apply(&UiProgress::Scan(ScanProgress::Discovered(12)));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("onboarding").is_none());
+        assert!(w.try_find("loading-panel").is_some());
+        assert!(w.try_find("loading-progress").is_none());
+        view.update(cx, |s, _| {
+            assert_eq!(s.progress_text(), "저장소 찾는 중… 12개 발견");
+            s.progress.apply(&UiProgress::Scan(ScanProgress::Inspected {
+                done: 3,
+                total: 12,
+                name: "repo".into(),
+            }));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("loading-progress").is_some());
+        assert!(w.try_find("run-progress").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn bell_opens_a_notification_list_popover(cx: &mut TestAppContext) {
+    use crate::store::{Notice, NoticeLevel, NoticeSource};
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.notices.push(Notice {
+                level: NoticeLevel::Warning,
+                source: NoticeSource::Inventory,
+                title: "dup".into(),
+                detail: "a\nb".into(),
+                links: Vec::new(),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("notice-list").is_none());
+        w.click("bell", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("notice-list").is_some());
+        assert!(w.try_find(("notice", 0usize)).is_some());
+        w.click("clear-notices", cx);
+        w.render_frame(cx);
+        view.update(cx, |s, _| assert!(s.notices.is_empty()));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppContext) {
+    use crate::{
+        Diagnostic, Filter, Inventory, LibraryConfig, RepoResult, Repository, store::Loaded,
+    };
+    use std::path::PathBuf;
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    let root = PathBuf::from(r"C:\lib");
+    let repo = |cat: &str, name: &str| Repository {
+        name: name.into(),
+        category: cat.into(),
+        path: root.join(cat.replace('/', "\\")).join(name),
+        ..Default::default()
+    };
+    let repos = vec![
+        repo("tools", "rg"),
+        repo("tools/rust", "fd"),
+        repo("web", "react"),
+        repo("toolsmith", "x"),
+    ];
+    let history = vec![
+        RepoResult {
+            repo: repos[0].clone(),
+            diagnostic: Diagnostic::NetworkTimeout,
+            error: Some("timeout".into()),
+            ..Default::default()
+        },
+        RepoResult {
+            repo: repos[1].clone(),
+            diagnostic: Diagnostic::Updated,
+            ..Default::default()
+        },
+    ];
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            s.loaded = Some(Loaded {
+                config: LibraryConfig::default(),
+                reports: vec![],
+                history,
+                inventory: Inventory {
+                    root: root.clone(),
+                    repos,
+                    excluded_repos: vec![],
+                    warnings: vec![],
+                },
+            });
+            s.refresh_rows(cx);
+            // All, Failed, Warning, Retry, Updated, Clean, Excluded
+            assert_eq!(s.filter_counts, [4, 1, 0, 1, 1, 0, 0]);
+            s.category = Some("TOOLS".into());
+            s.refresh_rows(cx);
+            let names: Vec<_> = s
+                .table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .map(|r| r.repo.name.clone())
+                .collect();
+            assert_eq!(names, vec!["rg", "fd"]);
+            assert_eq!(s.filter_counts[0], 2);
+            s.filter = Filter::Failed;
+            s.refresh_rows(cx);
+            assert_eq!(s.table.read(cx).delegate().rows.len(), 1);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("category", 0usize)).is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn first_force_mirror_sync_asks_for_one_time_confirmation(cx: &mut TestAppContext) {
+    use crate::Intent;
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            assert!(!s.settings.force_mirror_acknowledged);
+            s.act(Intent::Sync, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find("commit-draft").is_some());
+        assert!(w.try_find(("draft-field", 0usize)).is_none());
+        w.click("cancel-draft", cx);
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        view.update(cx, |s, _| {
+            assert!(!s.settings.force_mirror_acknowledged);
+            assert_eq!(s.busy, crate::BusyGate::Idle);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_dialog_opens_during_scan_and_saves_default_terminal(cx: &mut TestAppContext) {
+    use crate::{BusyGate, Intent};
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.busy = BusyGate::SwitchingRoot;
+            s.scanning_root = Some(r"C:\library".into());
+            s.act(Intent::Settings, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        // Field 3 is DefaultTerminal; option 1 is "Windows Terminal".
+        w.click(("choice", 3usize * 128 + 1), cx);
+        w.render_frame(cx);
+        w.click("commit-draft", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        view.update(cx, |s, _| {
+            assert_eq!(
+                s.settings.default_terminal.as_deref(),
+                Some("Windows Terminal")
+            );
+            assert_eq!(s.busy, BusyGate::SwitchingRoot);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn retry_column_and_controls_appear_only_when_retryable_failures_exist(cx: &mut TestAppContext) {
+    use crate::{Diagnostic, Intent};
+    let (handle, view, paths) = open_loaded_store(cx, 3);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        view.update(cx, |s, cx| {
+            assert!(!s.has_retryable);
+            assert!(!s.table.read(cx).delegate().show_check);
+        });
+        assert!(w.try_find("check-visible").is_none());
+        assert!(w.try_find("retry-checked").is_none());
+
+        // Turn one repository into a retryable failure.
+        view.update(cx, |s, cx| {
+            let h = &mut s.loaded.as_mut().unwrap().history[0];
+            h.diagnostic = Diagnostic::NetworkTimeout;
+            h.error = Some("timed out".into());
+            s.refresh_rows(cx);
+        });
+        w.render_frame(cx);
+        view.update(cx, |s, cx| {
+            assert!(s.has_retryable);
+            assert!(s.table.read(cx).delegate().show_check);
+        });
+        assert!(w.try_find("check-visible").is_some());
+        assert!(w.try_find("retry-checked").is_none());
+
+        // Select visible retryable failures -> contextual Retry Selected button appears.
+        view.update(cx, |s, cx| {
+            s.act(Intent::SelectVisible, w, cx);
+            assert!(s.checked.contains(&paths[0]));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("retry-checked").is_some());
+
+        // Switching to a filter with no retryable rows hides the retry checkbox column completely.
+        view.update(cx, |s, cx| {
+            s.filter = crate::Filter::Clean;
+            s.refresh_rows(cx);
+            assert!(!s.table.read(cx).delegate().show_check);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("check-visible").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn structured_detail_pane_renders_summary_and_all_three_tabs(cx: &mut TestAppContext) {
+    let (handle, view, paths) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        // Unselected -> KPI cards rendered, clickable to filter.
+        assert!(w.try_find(("summary-kpi", 0usize)).is_some());
+        view.update(cx, |s, cx| {
+            s.selected = Some(paths[0].clone());
+            let h = &mut s.loaded.as_mut().unwrap().history[0];
+            h.commits.push("abcdef1 Initial commit (Maru)".into());
+            s.refresh_rows(cx);
+        });
+        w.render_frame(cx);
+        for tab in 0..3 {
+            view.update(cx, |s, cx| {
+                s.tab = tab;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(("detail-tab", tab)).is_some());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_and_shift_selection_drives_multi_selection_inspector_and_reveal(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_loaded_store(cx, 5);
+    cx.update_window(handle, |_, w, cx| {
+        let visible = view.update(cx, |s, cx| {
+            let visible: Vec<_> = s
+                .table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .map(|r| r.repo.path.clone())
+                .collect();
+            s.handle_row_click(0, false, false, cx);
+            assert_eq!(s.selected_paths.len(), 1);
+            // Ctrl+click row 2 toggles it into selection.
+            s.handle_row_click(2, true, false, cx);
+            assert_eq!(s.selected_paths.len(), 2);
+            // Shift+click row 4 selects contiguous range 2..=4 (from anchor 2).
+            s.handle_row_click(4, false, true, cx);
+            assert_eq!(s.selected_paths.len(), 3);
+            assert!(s.selected_paths.contains(&visible[2]));
+            assert!(s.selected_paths.contains(&visible[3]));
+            assert!(s.selected_paths.contains(&visible[4]));
+            visible
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("multi-selection-view").is_some());
+
+        // Reveal repo clears multi-selection and selects the target row.
+        view.update(cx, |s, cx| {
+            s.reveal_repo(visible[1].clone(), w, cx);
+            assert_eq!(s.selected_paths.len(), 1);
+            assert_eq!(s.selected.as_ref(), Some(&visible[1]));
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("multi-selection-view").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn idle_settings_dialog_uses_inline_help_without_bottom_preview_and_saves_scan_workers(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.settings_dialog(w, cx));
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        // Idle settings dialog should not render the old bottom preview dump box.
+        assert!(w.try_find("draft-preview").is_none());
+        // Field 4 is ScanWorkers.
+        assert!(w.try_find(("draft-field", 4usize)).is_some());
+        w.click("cancel-draft", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |s, _| {
+            s.settings.scan_workers = Some(10);
+            assert_eq!(s.settings.effective_scan_workers(), 10);
+            s.settings.scan_workers = None;
+            let auto = s.settings.effective_scan_workers();
+            assert!((4..=12).contains(&auto));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn detail_pane_height_reacts_when_window_height_changes(cx: &mut TestAppContext) {
+    let (handle, view, paths) = open_loaded_store(cx, 6);
+    cx.simulate_window_resize(handle, size(px(1100.), px(640.)));
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.select_single(paths[0].clone(), cx);
+            s.refresh_rows(cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let short_h = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("detail-body").bounds().size.height
+        })
+        .unwrap();
+
+    cx.simulate_window_resize(handle, size(px(1100.), px(1040.)));
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let tall_h = cx
+        .update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("detail-body").bounds().size.height
+        })
+        .unwrap();
+
+    assert!(
+        tall_h > short_h + px(80.),
+        "detail pane should grow with window height: short={short_h:?}, tall={tall_h:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn settings_dialog_renders_tabbed_wide_layout_across_sections(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| s.settings_dialog(w, cx));
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        for tab in 0..4usize {
+            assert!(w.try_find(("settings-tab", tab)).is_some());
+        }
+        // Tab 0 (General): ScanWorkers input (field 4) and LogLevel (field 6) visible,
+        // Sync workers (field 11) not yet visible.
+        assert!(w.try_find(("draft-field", 4usize)).is_some());
+        assert!(w.try_find(("choice", 6usize * 128 + 2)).is_some());
+        assert!(w.try_find(("draft-field", 11usize)).is_none());
+
+        // Tab 1 (Sync policy): Mode choice (field 7) visible.
+        w.click(("settings-tab", 1usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("choice", 7usize * 128)).is_some());
+        assert!(w.try_find(("draft-field", 4usize)).is_none());
+
+        // Tab 2 (Performance & locks): Sync workers (field 11) visible.
+        w.click(("settings-tab", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("draft-field", 11usize)).is_some());
+
+        // Tab 3 (Exclusions & advanced): Exclusions (field 15) visible.
+        w.click(("settings-tab", 3usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("draft-field", 15usize)).is_some());
+
+        // Switch back to Tab 0, pick Debug log level (field 6, option 2), and save.
+        w.click(("settings-tab", 0usize), cx);
+        w.render_frame(cx);
+        w.click(("choice", 6usize * 128 + 2), cx);
+        w.render_frame(cx);
+        w.click("commit-draft", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+        view.update(cx, |s, _| {
+            assert_eq!(s.settings.log_level.as_deref(), Some("debug"));
+            assert_eq!(
+                mygitpuller_core::logging::current_level(),
+                mygitpuller_core::logging::LogLevel::Debug
+            );
+        });
+        mygitpuller_core::logging::set_level(mygitpuller_core::logging::LogLevel::Info);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn excluded_tab_isolates_excluded_repos_from_all_and_failed_and_supports_round_trip(
+    cx: &mut TestAppContext,
+) {
+    use crate::{Diagnostic, Filter, Intent, store::Loaded};
+    use mygitpuller_core::{
+        config::LibraryConfig,
+        inventory::{Inventory, ScanOptions},
+        path::CanonicalPath,
+        platform::Cancellation,
+        sync::RepoResult,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CanonicalPath::existing(dir.path())
+        .unwrap()
+        .as_path()
+        .to_owned();
+    let active = root.join("Plugins").join("ActiveRepo");
+    let dead = root.join("Plugins").join("PlayerScope");
+    for p in [&active, &dead] {
+        std::fs::create_dir_all(p).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let cancel = Cancellation::new().unwrap();
+    let inv = Inventory::scan_with_options(
+        &root,
+        &[],
+        ScanOptions {
+            details: true,
+            compute_dirty: false,
+            compute_ahead_behind: false,
+            workers: 2,
+            include_excluded: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(inv.repos.len(), 2);
+    let dead_repo = inv
+        .repos
+        .iter()
+        .find(|r| r.name == "PlayerScope")
+        .unwrap()
+        .clone();
+    let active_repo = inv
+        .repos
+        .iter()
+        .find(|r| r.name == "ActiveRepo")
+        .unwrap()
+        .clone();
+    let config = LibraryConfig::load(&root).unwrap();
+
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::Ko, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            s.loaded = Some(Loaded {
+                config,
+                inventory: inv,
+                reports: vec![],
+                history: vec![
+                    RepoResult {
+                        repo: active_repo.clone(),
+                        diagnostic: Diagnostic::Clean,
+                        ..Default::default()
+                    },
+                    RepoResult {
+                        repo: dead_repo.clone(),
+                        diagnostic: Diagnostic::RemoteNotFoundOrNoAccess,
+                        error: Some("repository not found".into()),
+                        ..Default::default()
+                    },
+                ],
+            });
+            s.refresh_rows(cx);
+            assert_eq!(s.filter_counts[0], 2); // All
+            assert_eq!(s.filter_counts[1], 1); // Failed
+            assert_eq!(s.filter_counts[6], 0); // Excluded
+            s.select_single(dead_repo.path.clone(), cx);
+            s.act(Intent::ExcludeSelection, w, cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    for _ in 0..50 {
+        cx.run_until_parked();
+        let done = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).busy == crate::BusyGate::Idle
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            // PlayerScope is no longer in All or Failed; it lives exclusively in Excluded.
+            assert_eq!(s.filter_counts[0], 1);
+            assert_eq!(s.filter_counts[1], 0);
+            assert_eq!(s.filter_counts[6], 1);
+            assert!(s.is_repo_excluded(&dead_repo.path));
+            s.filter = Filter::Excluded;
+            s.refresh_rows(cx);
+            assert_eq!(s.table.read(cx).delegate().rows.len(), 1);
+            assert_eq!(s.table.read(cx).delegate().rows[0].repo.name, "PlayerScope");
+            assert!(s.table.read(cx).delegate().rows[0].excluded);
+            s.select_single(dead_repo.path.clone(), cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("overview-excluded-card").is_some());
+
+        // Restore from exclusion -> returns to All and leaves Excluded empty.
+        view.update(cx, |s, cx| {
+            s.act(Intent::IncludeSelection, w, cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    for _ in 0..50 {
+        cx.run_until_parked();
+        let done = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).busy == crate::BusyGate::Idle
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |s, _| {
+            assert_eq!(s.filter_counts[0], 2);
+            assert_eq!(s.filter_counts[6], 0);
+            assert!(!s.is_repo_excluded(&dead_repo.path));
+        });
+    })
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn remove_repos_updates_inventory_in_place_and_surfaces_error_banner_on_lock(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::Loaded;
+    use mygitpuller_core::{
+        config::LibraryConfig,
+        inventory::{Inventory, ScanOptions},
+        path::CanonicalPath,
+        platform::Cancellation,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CanonicalPath::existing(dir.path())
+        .unwrap()
+        .as_path()
+        .to_owned();
+    let keep = root.join("Plugins").join("KeepRepo");
+    let drop_me = root.join("Plugins").join("RemoveMe");
+    for p in [&keep, &drop_me] {
+        std::fs::create_dir_all(p).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let cancel = Cancellation::new().unwrap();
+    let inv = Inventory::scan_with_options(
+        &root,
+        &[],
+        ScanOptions {
+            details: true,
+            compute_dirty: false,
+            compute_ahead_behind: false,
+            workers: 2,
+            include_excluded: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    let config = LibraryConfig::load(&root).unwrap();
+
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::Ko, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            s.loaded = Some(Loaded {
+                config,
+                inventory: inv,
+                reports: vec![],
+                history: vec![],
+            });
+            s.refresh_rows(cx);
+            assert_eq!(s.filter_counts[0], 2);
+            s.remove_repos(vec![drop_me.clone()], w, cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    for _ in 0..80 {
+        cx.run_until_parked();
+        let done = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).busy == crate::BusyGate::Idle
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, _| {
+            assert!(!drop_me.exists());
+            assert_eq!(s.filter_counts[0], 1);
+            assert!(!s.banner_is_error);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    // Hold a file inside KeepRepo open without FILE_SHARE_DELETE -> triggers red error banner + notice.
+    let lock_file = keep.join("held.txt");
+    std::fs::write(&lock_file, "busy").unwrap();
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&lock_file)
+        .unwrap();
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.remove_repos(vec![keep.clone()], w, cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    for _ in 0..250 {
+        cx.run_until_parked();
+        let done = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).busy == crate::BusyGate::Idle
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, _| {
+            assert!(keep.exists());
+            assert!(s.banner_is_error);
+            let banner = s.banner.as_deref().unwrap_or("");
+            assert!(
+                banner.contains("locked by:"),
+                "expected locked-by hint in banner, got: {banner}"
+            );
+            assert!(
+                s.notices
+                    .iter()
+                    .any(|n| n.level == crate::store::NoticeLevel::Error)
+            );
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn selecting_repo_probes_worktree_dirty_on_demand(cx: &mut TestAppContext) {
+    use crate::{Inventory, LibraryConfig, store::Loaded};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mygitpuller_core::path::CanonicalPath::existing(tmp.path())
+        .unwrap()
+        .as_path()
+        .to_owned();
+    let repo_dir = root.join("sample");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("a.txt"), "hello").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "init"]);
+    // Leave an untracked file so the on-demand probe reports dirty == Some(true).
+    std::fs::write(repo_dir.join("dirty.txt"), "untracked").unwrap();
+
+    let cancel = mygitpuller_core::platform::Cancellation::new().unwrap();
+    let inv = Inventory::scan_with_options(
+        &root,
+        &[],
+        mygitpuller_core::inventory::ScanOptions {
+            details: true,
+            compute_dirty: false,
+            compute_ahead_behind: false,
+            workers: 2,
+            include_excluded: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(inv.repos.len(), 1);
+    assert_eq!(inv.repos[0].dirty, None);
+
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::En, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            s.loaded = Some(Loaded {
+                config: LibraryConfig {
+                    library_root: root.clone(),
+                    ..Default::default()
+                },
+                inventory: inv,
+                reports: vec![],
+                history: vec![],
+            });
+            s.refresh_rows(cx);
+            s.select_single(repo_dir.clone(), cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let dirty = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).selected_repo().and_then(|r| r.dirty)
+            })
+            .unwrap();
+        if dirty.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, _| {
+            assert_eq!(s.selected_repo().and_then(|r| r.dirty), Some(true));
+            assert!(s.dirty_probe_path.is_none());
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn short_managing_work_does_not_flash_top_bar_cancel_button(cx: &mut TestAppContext) {
+    use crate::BusyGate;
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            // Short Managing work while already loaded keeps visual busy false initially.
+            s.busy = BusyGate::Managing;
+            s.busy_visible = false;
+            assert!(!s.is_visual_busy());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("cancel").is_none());
+
+        // Once debounce expires (busy_visible = true) or during Syncing, cancel appears.
+        view.update(cx, |s, cx| {
+            s.busy_visible = true;
+            assert!(s.is_visual_busy());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("cancel").is_some());
+
+        view.update(cx, |s, cx| {
+            s.busy = BusyGate::Syncing;
+            s.busy_visible = false;
+            assert!(s.is_visual_busy());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("cancel").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn live_sync_completion_updates_inventory_ahead_behind_immediately(cx: &mut TestAppContext) {
+    use mygitpuller_core::sync::{Diagnostic, RepoResult};
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.settings.show_ahead_behind = Some(true);
+            let mut updated_repo = s.loaded.as_ref().unwrap().inventory.repos[0].clone();
+            updated_repo.branch = Some("release".into());
+            updated_repo.head = Some("abcdef1".into());
+            updated_repo.ahead = Some(0);
+            updated_repo.behind = Some(3);
+            let result = RepoResult {
+                repo: updated_repo,
+                diagnostic: Diagnostic::Updated,
+                ..Default::default()
+            };
+            s.upsert_live_result(result);
+            s.refresh_rows(cx);
+
+            let live = &s.loaded.as_ref().unwrap().inventory.repos[0];
+            assert_eq!(live.branch.as_deref(), Some("release"));
+            assert_eq!(live.head.as_deref(), Some("abcdef1"));
+            assert_eq!(live.ahead, Some(0));
+            assert_eq!(live.behind, Some(3));
+            assert!(s.pending_refresh.is_empty());
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn submodule_auth_dialog_gates_private_actions_behind_ownership_checkbox(cx: &mut TestAppContext) {
+    use mygitpuller_core::submodule_auth::{ProbeStatus, SubmoduleProbeReport, SubmoduleSshEntry};
+
+    let (handle, view, _) = open_loaded_store(cx, 1);
+    cx.update_window(handle, |_, w, cx| {
+        let repo_path = view.read(cx).loaded.as_ref().unwrap().inventory.repos[0]
+            .path
+            .clone();
+        let report = SubmoduleProbeReport {
+            repo_path: repo_path.clone(),
+            has_gitmodules: true,
+            entries: vec![
+                SubmoduleSshEntry {
+                    rel_path: "deps/pub".into(),
+                    owner_dir: repo_path.clone(),
+                    module_dir: None,
+                    ssh_url: "git@github.com:org/pub.git".into(),
+                    https_url: "https://github.com/org/pub.git".into(),
+                    already_https: false,
+                    status: ProbeStatus::Public,
+                },
+                SubmoduleSshEntry {
+                    rel_path: "deps/priv".into(),
+                    owner_dir: repo_path,
+                    module_dir: None,
+                    ssh_url: "git@github.com:org/priv.git".into(),
+                    https_url: "https://github.com/org/priv.git".into(),
+                    already_https: false,
+                    status: ProbeStatus::PrivateOrInaccessible("Repository not found".into()),
+                },
+            ],
+        };
+        view.update(cx, |s, cx| s.submodule_auth_dialog(report, w, cx));
+        w.render_frame(cx);
+
+        assert!(w.try_find("submodule-ownership-confirm").is_some());
+        assert!(w.try_find("submodule-switch-public-only").is_some());
+        assert!(w.try_find("submodule-verify-ssh").is_some());
+        assert!(w.try_find("submodule-switch-https-cred").is_some());
+    })
+    .unwrap();
 }

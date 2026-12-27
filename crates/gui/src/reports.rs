@@ -102,10 +102,7 @@ pub fn export(source: &Path, csv: bool) -> Result<PathBuf> {
         if csv {
             config::atomic(&target, redact(&report::csv(&r)).as_bytes())?;
         } else {
-            // Redact text values before JSON escaping. This also covers imported reports.
-            let mut value = serde_json::to_value(r)?;
-            redact_values(&mut value);
-            config::save_json(&target, &value)?;
+            config::save_json(&target, &report::json_report(&r)?)?;
         }
     } else {
         let markdown = preview(source)?;
@@ -135,14 +132,7 @@ pub fn export(source: &Path, csv: bool) -> Result<PathBuf> {
     }
     Ok(target)
 }
-fn redact_values(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::String(s) => *s = redact(s),
-        serde_json::Value::Array(a) => a.iter_mut().for_each(redact_values),
-        serde_json::Value::Object(o) => o.values_mut().for_each(redact_values),
-        _ => (),
-    }
-}
+
 #[cfg(test)]
 mod tests {
     #[test]

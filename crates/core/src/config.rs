@@ -1,14 +1,15 @@
 use crate::{
     SyncMode, path,
-    platform::{Cancellation, NamedMutex},
+    platform::{self, Cancellation, NamedMutex},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -32,9 +33,20 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .with_context(|| format!("Saving {}", path.display()))?;
-    Ok(())
+    let start = Instant::now();
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if platform::is_sharing_violation(&e.error)
+                    && start.elapsed() < Duration::from_secs(1) =>
+            {
+                tmp = e.file;
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => return Err(e.error).with_context(|| format!("Saving {}", path.display())),
+        }
+    }
 }
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic(path, &serde_json::to_vec_pretty(value)?)
@@ -210,19 +222,12 @@ pub struct RollbackManifest {
     pub excluded_paths: Vec<String>,
 }
 fn manifest_lease(path: &Path, timeout: Duration, cancel: &Cancellation) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
-    }
     let start = Instant::now();
     loop {
         cancel.check()?;
-        match options.open(path) {
+        match platform::open_exclusive_lock_file(path) {
             Ok(file) => return Ok(file),
-            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && start.elapsed() < timeout => {
+            Err(e) if platform::is_sharing_violation(&e) && start.elapsed() < timeout => {
                 cancel.wait(Duration::from_millis(20));
             }
             Err(e) => return Err(e).with_context(|| path.display().to_string()),
@@ -241,12 +246,7 @@ pub fn preserve_exclusions(
     if paths.is_empty() && !file.try_exists()? {
         return Ok(());
     }
-    let _guard = NamedMutex::acquire(
-        r"Local\MyGitPuller_RollbackExclusions_v1_",
-        root,
-        timeout,
-        cancel,
-    )?;
+    let _guard = NamedMutex::acquire(platform::ROLLBACK_MUTEX_PREFIX, root, timeout, cancel)?;
     fs::create_dir_all(file.parent().unwrap())?;
     let _lock = manifest_lease(
         &state_path(root, "rollback-exclusions-v1.json.lock")?,
@@ -290,13 +290,31 @@ pub struct AppSettings {
     pub sidebar_ratio: Option<f32>,
     pub detail_ratio: Option<f32>,
     pub window_size: Option<[f32; 2]>,
+    /// `compact` or `default` row density for the repository table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_density: Option<String>,
+    /// Show the ahead/behind column (hidden by default for mirror backups).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_ahead_behind: Option<bool>,
+    /// Preferred terminal launcher (`ask`, `Windows Terminal`, `PowerShell`, `PowerShell 7`, `Git Bash`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_terminal: Option<String>,
+    /// Local parallel workers for library scanning/inspection (`None` = auto, `1..=64`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_workers: Option<usize>,
+    /// Application diagnostic log verbosity (`warn`, `info`, `debug`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+    /// The user confirmed once that force mirror discards local changes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub force_mirror_acknowledged: bool,
+    /// Category tree nodes the user collapsed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_categories: Vec<String>,
 }
 impl AppSettings {
     pub fn file() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
-                .join("MyGitPuller/appsettings.json"),
-        )
+        Ok(platform::app_config_dir()?.join("appsettings.json"))
     }
     pub fn load() -> Result<Self> {
         Ok(read_json(&Self::file()?)?.unwrap_or_default())
@@ -310,5 +328,30 @@ impl AppSettings {
             .retain(|p| path::identity(p) != path::identity(root));
         self.recent_library_roots.insert(0, root.into());
         self.recent_library_roots.truncate(12);
+    }
+
+    /// Resolves the worker count used for local library scanning and status inspection.
+    pub fn effective_scan_workers(&self) -> usize {
+        self.effective_scan_workers_for(None)
+    }
+
+    /// Resolves scan worker count for `root`, automatically capping rotational HDDs
+    /// to avoid mechanical seek thrashing when `scan_workers` is set to auto (`None`).
+    pub fn effective_scan_workers_for(&self, root: Option<&Path>) -> usize {
+        if let Some(n) = self.scan_workers {
+            return n.clamp(1, 64);
+        }
+        if root.and_then(platform::has_seek_penalty) == Some(true) {
+            return 2;
+        }
+        std::thread::available_parallelism().map_or(6, |n| n.get().clamp(4, 12))
+    }
+
+    /// Resolves the application diagnostic log level (defaults to `Info`).
+    pub fn effective_log_level(&self) -> crate::logging::LogLevel {
+        self.log_level
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default()
     }
 }

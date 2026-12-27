@@ -2732,6 +2732,7 @@ checksum = "e2ef461798b1e6cb652192c69dfc9658dfc1bab457ef812dd1ab85d75104cbef"
 dependencies = [
  "clru",
  "crc32fast",
+ "crossbeam-deque",
  "gix-chunk",
  "gix-error",
  "gix-hash",
@@ -5354,6 +5355,8 @@ dependencies = [
  "mygitpuller-core",
  "mygitpuller-i18n",
  "serde_json",
+ "tempfile",
+ "tracing",
  "winresource",
 ]
 
@@ -5365,12 +5368,14 @@ dependencies = [
  "chrono",
  "dunce",
  "gix",
+ "log",
  "mygitpuller-i18n",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
  "wmi",
@@ -5388,6 +5393,9 @@ dependencies = [
  "mygitpuller-i18n",
  "notify-debouncer-mini",
  "serde_json",
+ "tempfile",
+ "tracing",
+ "url",
  "winresource",
 ]
 

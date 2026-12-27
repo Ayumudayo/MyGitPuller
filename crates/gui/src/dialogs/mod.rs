@@ -1,0 +1,958 @@
+mod repo;
+mod settings;
+mod submodule_auth;
+
+use crate::*;
+use anyhow::Result;
+use gpui_kit::component::{
+    ActiveTheme, WindowExt, checkbox::Checkbox, scroll::ScrollableElement as _, text::TextView,
+};
+use mygitpuller_core::{platform::open_terminal, redact::redact};
+use std::rc::Rc;
+
+enum FieldKind {
+    Text,
+    Choice(Vec<(String, String)>),
+    Toggle,
+    ListChoice(Vec<(String, String)>),
+}
+
+type DynamicHelp = Rc<dyn Fn(&str) -> Option<(String, bool)>>;
+
+pub struct Field {
+    label: String,
+    value: String,
+    kind: FieldKind,
+    suggestions: Vec<String>,
+    enabled_by: Option<(usize, String)>,
+    read_only: bool,
+    section: Option<String>,
+    tab: Option<usize>,
+    card: Option<String>,
+    compact_input: bool,
+    help: Option<String>,
+    dynamic_help: Option<DynamicHelp>,
+}
+
+impl Field {
+    fn text(label: &str, value: impl ToString) -> Self {
+        Self {
+            label: label.into(),
+            value: value.to_string(),
+            kind: FieldKind::Text,
+            suggestions: vec![],
+            enabled_by: None,
+            read_only: false,
+            section: None,
+            tab: None,
+            card: None,
+            compact_input: false,
+            help: None,
+            dynamic_help: None,
+        }
+    }
+
+    fn choice(label: &str, value: &str, options: Vec<(String, String)>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            kind: FieldKind::Choice(options),
+            suggestions: vec![],
+            enabled_by: None,
+            read_only: false,
+            section: None,
+            tab: None,
+            card: None,
+            compact_input: false,
+            help: None,
+            dynamic_help: None,
+        }
+    }
+
+    fn list_choice(label: &str, value: &str, options: Vec<(String, String)>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            kind: FieldKind::ListChoice(options),
+            suggestions: vec![],
+            enabled_by: None,
+            read_only: false,
+            section: None,
+            tab: None,
+            card: None,
+            compact_input: false,
+            help: None,
+            dynamic_help: None,
+        }
+    }
+
+    fn suggest(mut self, values: Vec<String>) -> Self {
+        self.suggestions = values;
+        self
+    }
+
+    fn enabled_when(mut self, index: usize, expected_value: impl Into<String>) -> Self {
+        self.enabled_by = Some((index, expected_value.into()));
+        self
+    }
+
+    fn disabled(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    fn tab(mut self, tab: usize) -> Self {
+        self.tab = Some(tab);
+        self
+    }
+
+    fn card(mut self, title: impl Into<String>) -> Self {
+        self.card = Some(title.into());
+        self
+    }
+
+    fn compact_input(mut self) -> Self {
+        self.compact_input = true;
+        self
+    }
+
+    fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = Some(text.into());
+        self
+    }
+
+    fn dynamic_help(mut self, f: impl Fn(&str) -> Option<(String, bool)> + 'static) -> Self {
+        self.dynamic_help = Some(Rc::new(f));
+        self
+    }
+
+    fn toggle(label: &str, value: bool) -> Self {
+        Self {
+            label: label.into(),
+            value: if value { "✓" } else { "—" }.into(),
+            kind: FieldKind::Toggle,
+            suggestions: vec![],
+            enabled_by: None,
+            read_only: false,
+            section: None,
+            tab: None,
+            card: None,
+            compact_input: false,
+            help: None,
+            dynamic_help: None,
+        }
+    }
+}
+
+pub(super) struct FormTab {
+    pub group: String,
+    pub label: String,
+    pub icon: IconName,
+}
+
+type Submit =
+    Rc<dyn Fn(Vec<String>, &mut AppStore, &mut Window, &mut Context<AppStore>) -> Result<()>>;
+type Preview = Rc<dyn Fn(&[String]) -> String>;
+type TabNote = Rc<dyn Fn(usize) -> Option<String>>;
+
+struct Draft {
+    owner: WeakEntity<AppStore>,
+    fields: Vec<(Field, Entity<InputState>)>,
+    tabs: Vec<FormTab>,
+    active_tab: usize,
+    tab_note: Option<TabNote>,
+    submit: Submit,
+    preview: Option<Preview>,
+    preview_text: String,
+    error: String,
+    ok: String,
+    locale: Locale,
+    danger: bool,
+}
+
+impl Draft {
+    fn values(&self, cx: &App) -> Vec<String> {
+        self.fields
+            .iter()
+            .map(|(f, input)| match f.kind {
+                FieldKind::Text => input.read(cx).value().to_string(),
+                _ => f.value.clone(),
+            })
+            .collect()
+    }
+
+    fn recompute_preview(&mut self, cx: &App) {
+        if let Some(preview) = &self.preview {
+            let values = self.values(cx);
+            self.preview_text = preview(&values);
+        }
+    }
+
+    fn render_field(&self, i: usize, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let (f, st) = &self.fields[i];
+        let disabled = f.read_only
+            || f.enabled_by
+                .as_ref()
+                .is_some_and(|(idx, expected)| self.fields[*idx].0.value != *expected);
+        let mut field = div().flex().flex_col().gap(px(5.));
+        let mut inline_help_rendered = false;
+        match &f.kind {
+            FieldKind::Toggle => {
+                let checked = f.value == "✓";
+                field = field.child(
+                    Checkbox::new(("toggle", i))
+                        .label(f.label.clone())
+                        .accessibility_label(f.label.clone())
+                        .checked(checked)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |s, next, _, cx| {
+                            s.fields[i].0.value = if *next { "✓" } else { "—" }.into();
+                            s.recompute_preview(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            FieldKind::Text if f.compact_input => {
+                inline_help_rendered = true;
+                let mut left = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(f.label.clone()),
+                    );
+                if let Some(help) = &f.help {
+                    left = left.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(help.clone()),
+                    );
+                }
+                field = field.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(left)
+                        .child(
+                            div()
+                                .w(px(124.))
+                                .flex_shrink_0()
+                                .child(Input::new(st).id(("draft-field", i)).disabled(disabled)),
+                        ),
+                );
+            }
+            FieldKind::Text => {
+                field = field
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(f.label.clone()),
+                    )
+                    .child(Input::new(st).id(("draft-field", i)).disabled(disabled));
+                if !f.suggestions.is_empty() && !disabled {
+                    let mut group = div().flex().flex_wrap().gap_1();
+                    for (j, text) in f.suggestions.iter().enumerate() {
+                        let value = text.clone();
+                        let input = st.clone();
+                        group = group.child(
+                            Button::new(("suggestion", i * 128 + j))
+                                .compact()
+                                .ghost()
+                                .label(value.clone())
+                                .on_click(move |_, w, cx| {
+                                    input.update(cx, |s, cx| s.set_value(value.clone(), w, cx))
+                                }),
+                        );
+                    }
+                    field = field.child(group);
+                }
+            }
+            FieldKind::Choice(options) => {
+                field = field.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(f.label.clone()),
+                );
+                let mut opts = div().flex().flex_wrap().gap_1();
+                for (j, (value, display)) in options.iter().enumerate() {
+                    let v = value.clone();
+                    let b = Button::new(("choice", i * 128 + j))
+                        .compact()
+                        .disabled(disabled)
+                        .label(display.clone())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.fields[i].0.value = v.clone();
+                            s.recompute_preview(cx);
+                            cx.notify()
+                        }));
+                    opts = opts.child(if value == &f.value {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    });
+                }
+                field = field.child(opts);
+            }
+            FieldKind::ListChoice(options) => {
+                field = field.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(f.label.clone()),
+                );
+                let mut list = div()
+                    .id(("list-choice", i))
+                    .max_h(px(150.))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for (j, (value, display)) in options.iter().enumerate() {
+                    let v = value.clone();
+                    let b = Button::new(("choice", i * 128 + j))
+                        .compact()
+                        .w_full()
+                        .disabled(disabled)
+                        .label(display.clone())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.fields[i].0.value = v.clone();
+                            s.recompute_preview(cx);
+                            cx.notify()
+                        }));
+                    list = list.child(if value == &f.value {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    });
+                }
+                field = field.child(list);
+            }
+        }
+        if !inline_help_rendered && let Some(help) = &f.help {
+            field = field.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(help.clone()),
+            );
+        }
+        if let Some(dyn_help) = &f.dynamic_help {
+            let current = match f.kind {
+                FieldKind::Text => st.read(cx).value().to_string(),
+                _ => f.value.clone(),
+            };
+            if let Some((text, is_warn)) = dyn_help(&current) {
+                if is_warn {
+                    let p = crate::theme::palette(cx.theme().is_dark(), false);
+                    field = field.child(
+                        div()
+                            .px_2()
+                            .py(px(5.))
+                            .rounded_md()
+                            .bg(rgb(p.badges[2].0))
+                            .text_color(rgb(p.badges[2].1))
+                            .text_xs()
+                            .child(text),
+                    );
+                } else {
+                    field = field.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text),
+                    );
+                }
+            }
+        }
+        field
+    }
+}
+
+impl Render for Draft {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_body_h = (w.viewport_size().height - px(196.)).max(px(180.));
+        let main_content = if self.tabs.is_empty() {
+            let mut body = div()
+                .id("form-body")
+                .max_h(max_body_h)
+                .overflow_y_scrollbar()
+                .pr_2()
+                .flex()
+                .flex_col()
+                .gap_2();
+            for i in 0..self.fields.len() {
+                if let Some(heading) = self.fields[i].0.section.clone() {
+                    body = body.child(
+                        div()
+                            .when(i > 0, |d| {
+                                d.mt_2().pt_2().border_t_1().border_color(cx.theme().border)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(heading),
+                    );
+                }
+                body = body.child(self.render_field(i, cx));
+            }
+            if !self.preview_text.is_empty() {
+                body = body.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(SelectableText::new(
+                            "draft-preview",
+                            self.preview_text.clone(),
+                        )),
+                );
+            }
+            body.into_any_element()
+        } else {
+            let p = crate::theme::palette(cx.theme().is_dark(), false);
+            let mut nav = div()
+                .w(px(196.))
+                .flex_shrink_0()
+                .p_2()
+                .rounded_lg()
+                .bg(rgb(p.head_bg))
+                .border_1()
+                .border_color(cx.theme().border)
+                .flex()
+                .flex_col()
+                .gap_1();
+            let mut last_group: Option<String> = None;
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if last_group.as_deref() != Some(tab.group.as_str()) {
+                    let first_group = last_group.is_none();
+                    nav = nav.child(
+                        div()
+                            .when(!first_group, |d| {
+                                d.mt_2().pt_2().border_t_1().border_color(rgb(p.row_border))
+                            })
+                            .px_2()
+                            .pb(px(2.))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tab.group.clone()),
+                    );
+                    last_group = Some(tab.group.clone());
+                }
+                let active = self.active_tab == idx;
+                nav = nav.child(
+                    div()
+                        .id(("settings-tab", idx))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py(px(7.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .when(active, |d| {
+                            d.bg(rgb(p.selected))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                        })
+                        .when(!active, |d| {
+                            d.text_color(cx.theme().muted_foreground).hover(|s| {
+                                s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                            })
+                        })
+                        .child(Icon::new(tab.icon).small())
+                        .child(div().truncate().child(tab.label.clone()))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.active_tab = idx;
+                            cx.notify();
+                        })),
+                );
+            }
+
+            let mut pane = div()
+                .id("form-body")
+                .flex_1()
+                .min_w_0()
+                .min_h(px(360.).min(max_body_h))
+                .max_h(max_body_h)
+                .overflow_y_scrollbar()
+                .pr_2()
+                .flex()
+                .flex_col()
+                .gap_3();
+
+            if let Some(note_fn) = &self.tab_note
+                && let Some(note) = note_fn(self.active_tab)
+            {
+                pane = pane.child(
+                    div()
+                        .id("settings-tab-note")
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_sm()
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(Icon::new(IconName::Info).small())
+                        .child(div().flex_1().child(note)),
+                );
+            }
+
+            let mut cards: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+            for i in 0..self.fields.len() {
+                if self.fields[i].0.tab != Some(self.active_tab) {
+                    continue;
+                }
+                let card_name = self.fields[i].0.card.clone();
+                if let Some(existing) = cards.iter_mut().find(|c| c.0 == card_name) {
+                    existing.1.push(i);
+                } else {
+                    cards.push((card_name, vec![i]));
+                }
+            }
+            for (title, indices) in cards {
+                let mut card = div()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+                if let Some(title) = title {
+                    card = card.child(
+                        div()
+                            .px_3()
+                            .py(px(7.))
+                            .bg(rgb(p.head_bg))
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(title),
+                    );
+                }
+                let mut rows = div().px_3().py_1().flex().flex_col();
+                for (pos, idx) in indices.into_iter().enumerate() {
+                    rows = rows.child(
+                        div()
+                            .py(px(8.))
+                            .when(pos > 0, |d| d.border_t_1().border_color(rgb(p.row_border)))
+                            .child(self.render_field(idx, cx)),
+                    );
+                }
+                pane = pane.child(card.child(rows));
+            }
+            if !self.preview_text.is_empty() {
+                pane = pane.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(SelectableText::new(
+                            "draft-preview",
+                            self.preview_text.clone(),
+                        )),
+                );
+            }
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(nav)
+                .child(pane)
+                .into_any_element()
+        };
+        let ok = Button::new("commit-draft")
+            .label(self.ok.clone())
+            .on_click(cx.listener(|s, _, w, cx| {
+                let values = s.values(cx);
+                let apply = s.submit.clone();
+                let result = s.owner.update(cx, |owner, cx| apply(values, owner, w, cx));
+                match result {
+                    Ok(Ok(())) => w.close_dialog(cx),
+                    Ok(Err(e)) => {
+                        s.error = redact(&e.to_string());
+                        cx.notify()
+                    }
+                    Err(_) => w.close_dialog(cx),
+                }
+            }));
+        let mut root = div().flex().flex_col().gap_3().child(main_content);
+        if !self.error.is_empty() {
+            root = root.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().danger)
+                    .text_color(cx.theme().danger)
+                    .child(SelectableText::new("form-error", self.error.clone())),
+            );
+        }
+        root.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Button::new("cancel-draft")
+                        .label(self.locale.text(Text::Cancel))
+                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                )
+                .child(if self.danger {
+                    ok.danger()
+                } else {
+                    ok.primary()
+                }),
+        )
+    }
+}
+
+struct FormAction<'a> {
+    title: &'a str,
+    ok: &'a str,
+    danger: bool,
+}
+
+struct RootDialogView {
+    owner: WeakEntity<AppStore>,
+    locale: Locale,
+    recent: Vec<PathBuf>,
+    error: Option<String>,
+}
+
+impl Render for RootDialogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.locale;
+        let mut list = div()
+            .id("recent-roots")
+            .max_h(px(200.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (i, p) in self.recent.iter().enumerate() {
+            let p = p.clone();
+            list = list.child(
+                Button::new(("recent", i))
+                    .w_full()
+                    .compact()
+                    .label(p.display().to_string())
+                    .on_click(cx.listener(move |view, _, w, cx| {
+                        if !p.is_dir() {
+                            view.error =
+                                Some(format!("{}: {}", l.text(Text::ChooseRoot), p.display()));
+                            cx.notify();
+                            return;
+                        }
+                        w.close_dialog(cx);
+                        let _ = view.owner.update(cx, |s, cx| s.scan(p.clone(), w, cx));
+                    })),
+            );
+        }
+        let mut root = div().flex().flex_col().gap_2().child(list);
+        if let Some(err) = &self.error {
+            root = root.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().danger)
+                    .text_color(cx.theme().danger)
+                    .child(SelectableText::new("root-switch-error", err.clone())),
+            );
+        }
+        root.child(
+            div().flex().justify_end().gap_2().child(
+                Button::new("browse")
+                    .primary()
+                    .label(l.text(Text::ChooseRoot))
+                    .on_click(cx.listener(move |view, _, w, cx| {
+                        let dialog_entity = cx.weak_entity();
+                        let owner = view.owner.clone();
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some(l.text(Text::ChooseRoot).into()),
+                        });
+                        cx.spawn_in(w, async move |_, cx| {
+                            let choice = rx.await;
+                            match choice {
+                                Ok(Ok(Some(v))) => {
+                                    if let Some(p) = v.into_iter().next() {
+                                        if !p.is_dir() {
+                                            let _ = dialog_entity.update(cx, |d, cx| {
+                                                d.error = Some(format!(
+                                                    "{}: {}",
+                                                    l.text(Text::ChooseRoot),
+                                                    p.display()
+                                                ));
+                                                cx.notify();
+                                            });
+                                        } else {
+                                            let _ = cx.update(|w, cx| w.close_dialog(cx));
+                                            let _ =
+                                                owner.update_in(cx, |s, w, cx| s.scan(p, w, cx));
+                                        }
+                                    }
+                                }
+                                Ok(Ok(None)) => (),
+                                Ok(Err(e)) => {
+                                    let _ = dialog_entity.update(cx, |d, cx| {
+                                        d.error = Some(redact(&e.to_string()));
+                                        cx.notify();
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = dialog_entity.update(cx, |d, cx| {
+                                        d.error = Some(redact(&e.to_string()));
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    })),
+            ),
+        )
+    }
+}
+
+struct ReportMarkdownView {
+    text: SharedString,
+}
+
+impl Render for ReportMarkdownView {
+    fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let document = TextView::markdown("report-markdown", self.text.clone())
+            .selectable(true)
+            .link(|_, _| None)
+            .image_source(|_| "icons/file.svg".into());
+        div()
+            .id("report-scroll")
+            .max_h((w.viewport_size().height - px(180.)).max(px(120.)))
+            .overflow_y_scroll()
+            .child(document)
+    }
+}
+
+impl AppStore {
+    fn form(
+        &mut self,
+        action: FormAction<'_>,
+        fields: Vec<Field>,
+        preview: Option<Preview>,
+        submit: Submit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form_with_tabs(action, fields, vec![], None, preview, submit, None, w, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn form_with_tabs(
+        &mut self,
+        action: FormAction<'_>,
+        fields: Vec<Field>,
+        tabs: Vec<FormTab>,
+        tab_note: Option<TabNote>,
+        preview: Option<Preview>,
+        submit: Submit,
+        preferred_width: Option<f32>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let FormAction { title, ok, danger } = action;
+        if w.has_active_dialog(cx) {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let locale = self.locale;
+        let ok = ok.to_owned();
+        let title = title.to_owned();
+        let first_text_input = std::cell::RefCell::new(None);
+        let content = cx.new(|cx: &mut Context<Draft>| {
+            let weak_draft = cx.weak_entity();
+            let fields: Vec<_> = fields
+                .into_iter()
+                .map(|f| {
+                    let input = cx.new(|cx| {
+                        InputState::new(w, cx)
+                            .placeholder(f.label.clone())
+                            .default_value(f.value.clone())
+                    });
+                    if matches!(f.kind, FieldKind::Text)
+                        && (tabs.is_empty() || f.tab == Some(0))
+                        && first_text_input.borrow().is_none()
+                    {
+                        *first_text_input.borrow_mut() = Some(input.focus_handle(cx));
+                    }
+                    let d = weak_draft.clone();
+                    cx.subscribe(&input, move |draft, _, e: &InputEvent, cx| {
+                        if matches!(e, InputEvent::Change) {
+                            draft.recompute_preview(cx);
+                            cx.notify();
+                        }
+                        let _ = d;
+                    })
+                    .detach();
+                    (f, input)
+                })
+                .collect();
+            let mut draft = Draft {
+                owner,
+                fields,
+                tabs,
+                active_tab: 0,
+                tab_note,
+                submit,
+                preview,
+                preview_text: String::new(),
+                error: String::new(),
+                ok,
+                locale,
+                danger,
+            };
+            draft.recompute_preview(cx);
+            draft
+        });
+        if let Some(focus) = first_text_input.into_inner() {
+            w.focus(&focus, cx);
+        }
+        w.open_dialog(cx, move |d, w, _| {
+            let width = match preferred_width {
+                Some(pref) => (w.viewport_size().width - px(64.))
+                    .min(px(pref))
+                    .max(px(560.)),
+                None => px(560.),
+            };
+            d.title(title.clone()).width(width).child(content.clone())
+        });
+    }
+
+    pub fn close_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let l = self.locale;
+        self.form(
+            FormAction {
+                title: l.text(Text::CloseWhileRunningTitle),
+                ok: l.text(Text::Confirm),
+                danger: true,
+            },
+            vec![],
+            None,
+            Rc::new(|_, s, w, cx| {
+                if let Some(c) = &s.token {
+                    s.close_after = true;
+                    c.cancel()
+                } else {
+                    s.persist_window_sync(w);
+                    w.remove_window();
+                }
+                cx.notify();
+                Ok(())
+            }),
+            w,
+            cx,
+        )
+    }
+
+    /// One-time confirmation before the first destructive force-mirror run.
+    pub fn confirm_force_mirror(
+        &mut self,
+        selection: Selection,
+        retry: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.locale;
+        self.form(
+            FormAction {
+                title: l.text(Text::ForceMirrorConfirmTitle),
+                ok: l.text(Text::Sync),
+                danger: true,
+            },
+            vec![],
+            Some(Rc::new(move |_| {
+                l.text(Text::ForceMirrorConfirmBody).into()
+            })),
+            Rc::new(move |_, s, w, cx| {
+                s.settings.force_mirror_acknowledged = true;
+                s.persist_window(w, cx);
+                s.sync(selection.clone(), false, retry, w, cx)
+            }),
+            w,
+            cx,
+        )
+    }
+
+    pub fn root_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let l = self.locale;
+        if w.has_active_dialog(cx) {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let recent = self.settings.recent_library_roots.clone();
+        let view = cx.new(|_| RootDialogView {
+            owner,
+            locale: l,
+            recent,
+            error: None,
+        });
+        w.open_dialog(cx, move |d, _, _| {
+            d.title(l.text(Text::ChooseRoot))
+                .width(px(540.))
+                .child(view.clone())
+        });
+    }
+
+    pub fn terminal_dialog(&mut self, p: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let l = self.locale;
+        let opts = ["Windows Terminal", "PowerShell", "PowerShell 7", "Git Bash"]
+            .into_iter()
+            .map(|s| (s.to_owned(), s.to_owned()))
+            .collect();
+        self.form(
+            FormAction {
+                title: l.text(Text::Terminal),
+                ok: l.text(Text::Terminal),
+                danger: false,
+            },
+            vec![Field::choice(
+                l.text(Text::Terminal),
+                "Windows Terminal",
+                opts,
+            )],
+            None,
+            Rc::new(move |v, _, _, _| open_terminal(&p, &v[0])),
+            w,
+            cx,
+        )
+    }
+}

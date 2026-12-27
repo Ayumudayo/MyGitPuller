@@ -179,6 +179,341 @@ fn safe_ff_and_no_clean_preserve_local_work() {
     assert!(command(&f.repo, &["branch", "--list", "local-only"]).is_empty());
 }
 #[test]
+fn no_clean_preserves_untracked_and_ignored_files_at_target_collisions() {
+    let f = Fixture::new();
+    for path in ["incoming", "folder/file", "flat", "ignored"] {
+        let file = f.seed.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "remote").unwrap();
+    }
+    command(
+        &f.seed,
+        &["add", "-f", "incoming", "folder", "flat", "ignored"],
+    );
+    command(&f.seed, &["commit", "-m", "add paths"]);
+    command(&f.seed, &["push", "origin", "main"]);
+    fs::write(f.repo.join(".git/info/exclude"), "ignored\n").unwrap();
+    let head = command(&f.repo, &["rev-parse", "HEAD"]);
+    for path in ["incoming", "folder", "flat/local", "ignored"] {
+        let file = f.repo.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "local").unwrap();
+        let report = f.run(SyncMode::ForceMirror, false, false);
+        assert!(report.results[0].error.as_deref().unwrap().contains(path));
+        assert_eq!(command(&f.repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "local");
+        fs::remove_file(file).unwrap();
+    }
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, false, false).results[0].error,
+        None
+    );
+}
+
+#[test]
+fn occupied_default_branch_leaves_linked_worktree_intact() {
+    let f = Fixture::new();
+    let linked = f.root.join("linked");
+    command(
+        &f.repo,
+        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join("local-note"), "mine").unwrap();
+    let report = runner::run(
+        &f.root,
+        &Selection {
+            repositories: ["linked".into()].into(),
+            ..Default::default()
+        },
+        false,
+        Format::None,
+        &f.cancel,
+        |_| Ok(()),
+        |_| {},
+    )
+    .unwrap();
+    assert!(report.results[0].error.is_some());
+    assert_eq!(command(&linked, &["branch", "--show-current"]), "feature");
+    assert_eq!(
+        fs::read_to_string(linked.join("local-note")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
+fn changed_remote_default_is_used_while_old_branch_still_exists() {
+    let f = Fixture::new();
+    command(&f.seed, &["switch", "-c", "trunk"]);
+    command(&f.seed, &["commit", "--allow-empty", "-m", "new default"]);
+    command(&f.seed, &["push", "origin", "trunk"]);
+    command(&f.origin, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    assert_eq!(command(&f.repo, &["branch", "--show-current"]), "trunk");
+    assert_eq!(
+        command(&f.repo, &["rev-parse", "HEAD"]),
+        command(&f.origin, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        command(
+            &f.repo,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+        ),
+        "origin/trunk"
+    );
+}
+
+#[test]
+fn narrow_fetch_preserves_advertised_local_branch_and_prunes_genuinely_local_branch() {
+    let f = Fixture::new();
+    command(&f.seed, &["branch", "release"]);
+    command(&f.seed, &["push", "origin", "release"]);
+    command(
+        &f.repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    command(
+        &f.repo,
+        &["fetch", "origin", "refs/heads/release:refs/heads/release"],
+    );
+    command(&f.repo, &["branch", "local-only"]);
+    let release = command(&f.repo, &["rev-parse", "release"]);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    assert_eq!(command(&f.repo, &["rev-parse", "release"]), release);
+    assert!(command(&f.repo, &["branch", "--list", "local-only"]).is_empty());
+
+    // A stale remote-tracking ref left by a formerly broader refspec is not authoritative either.
+    command(
+        &f.repo,
+        &["update-ref", "refs/remotes/origin/release", &release],
+    );
+    command(&f.seed, &["switch", "release"]);
+    command(&f.seed, &["commit", "--allow-empty", "-m", "new release"]);
+    command(&f.seed, &["push", "origin", "release"]);
+    command(
+        &f.repo,
+        &["fetch", "origin", "refs/heads/release:refs/heads/release"],
+    );
+    let updated = command(&f.repo, &["rev-parse", "release"]);
+    assert_ne!(release, updated);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    assert_eq!(command(&f.repo, &["rev-parse", "release"]), updated);
+}
+
+#[test]
+fn mirror_uses_union_of_remote_tags_and_rejects_conflicts_before_publishing() {
+    let f = Fixture::new();
+    let second = f._temp.path().join("second.git");
+    command(
+        &f.seed,
+        &[
+            "clone",
+            "--bare",
+            f.origin.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    );
+    command(
+        &f.repo,
+        &["remote", "add", "second", second.to_str().unwrap()],
+    );
+    command(&f.repo, &["config", "fetch.pruneTags", "true"]);
+    command(
+        &f.repo,
+        &[
+            "config",
+            "--add",
+            "remote.second.fetch",
+            "+refs/tags/*:refs/tags/*",
+        ],
+    );
+    command(&f.origin, &["tag", "-a", "origin-tag", "-m", "annotated"]);
+    command(&second, &["tag", "second-tag"]);
+    command(&f.repo, &["tag", "obsolete"]);
+    let expected = command(&f.origin, &["rev-parse", "refs/tags/origin-tag"]);
+    for _ in 0..2 {
+        assert_eq!(
+            f.run(SyncMode::ForceMirror, true, false).results[0].error,
+            None
+        );
+        assert_eq!(
+            command(&f.repo, &["tag", "--list"]),
+            "origin-tag\nsecond-tag"
+        );
+        assert_eq!(
+            command(&f.repo, &["rev-parse", "refs/tags/origin-tag"]),
+            expected
+        );
+    }
+    command(&second, &["tag", "origin-tag"]);
+    let report = f.run(SyncMode::ForceMirror, true, false);
+    assert!(
+        report.results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Conflicting remote tag")
+    );
+    assert_eq!(
+        command(&f.repo, &["rev-parse", "refs/tags/origin-tag"]),
+        expected
+    );
+    command(&second, &["tag", "-d", "origin-tag", "second-tag"]);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    assert_eq!(command(&f.repo, &["tag", "--list"]), "origin-tag");
+    // A remote excluded by Git's fetch-all configuration cannot authorize tag deletion.
+    command(&f.repo, &["config", "remote.second.skipFetchAll", "true"]);
+    command(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "second",
+            f._temp.path().join("offline.git").to_str().unwrap(),
+        ],
+    );
+    command(&f.repo, &["tag", "retained-while-offline"]);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    assert!(command(&f.repo, &["tag", "--list"]).contains("retained-while-offline"));
+}
+
+#[test]
+fn retry_after_temporary_exclusion_executes_the_previous_failure() {
+    let f = Fixture::new();
+    let second = f.root.join("second");
+    command(
+        &f.root,
+        &[
+            "clone",
+            f.origin.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    );
+    command(
+        &second,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            f._temp.path().join("missing.git").to_str().unwrap(),
+        ],
+    );
+    let run = |selection: Selection| {
+        runner::run(
+            &f.root,
+            &selection,
+            false,
+            Format::None,
+            &f.cancel,
+            |cfg| {
+                cfg.default_options.mode = Some(SyncMode::FetchOnly);
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap()
+    };
+    let initial = run(Selection::default());
+    assert_eq!(
+        initial.results.iter().filter(|r| r.error.is_some()).count(),
+        1
+    );
+    let skipped = run(Selection {
+        extra_excludes: vec!["second".into()],
+        ..Default::default()
+    });
+    assert_eq!(skipped.total, 1);
+    assert_eq!(skipped.results[0].repo.path, f.repo);
+    command(
+        &second,
+        &["remote", "set-url", "origin", f.origin.to_str().unwrap()],
+    );
+    let retry = run(Selection {
+        retry_failed: true,
+        ..Default::default()
+    });
+    assert_eq!(retry.total, 1);
+    assert_eq!(retry.results[0].repo.path, second);
+    assert_eq!(retry.results[0].error, None);
+}
+
+#[test]
+fn report_write_error_still_finalizes_completed_repository_state() {
+    let f = Fixture::new();
+    f.advance();
+    fs::create_dir(f.root.join("git_update_report.md")).unwrap();
+    let err = runner::run(
+        &f.root,
+        &Selection::default(),
+        false,
+        Format::Markdown,
+        &f.cancel,
+        |cfg| {
+            cfg.default_options.mode = Some(SyncMode::FetchOnly);
+            Ok(())
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("git_update_report.md"));
+    let state: serde_json::Value =
+        mygitpuller_core::config::read_json(&f.root.join(".mygitpuller/run-state.json"))
+            .unwrap()
+            .unwrap();
+    assert_eq!(state["status"], "completed");
+    assert_eq!(state["completedRepositories"], 1);
+    assert_eq!(state["repositoryResults"][0]["status"], "updated");
+    assert!(!state["completedAt"].is_null());
+    assert!(state["latestReportPath"].is_null());
+}
+
+#[test]
+fn json_report_only_includes_command_streams_in_verbose_mode() {
+    let f = Fixture::new();
+    for verbose in [false, true] {
+        runner::run(
+            &f.root,
+            &Selection::default(),
+            false,
+            Format::Json,
+            &f.cancel,
+            |cfg| {
+                cfg.default_options.mode = Some(SyncMode::FetchOnly);
+                cfg.default_options.verbose_report = verbose;
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        let file = f.root.join("git_update_report.json");
+        let value: serde_json::Value = mygitpuller_core::config::read_json(&file).unwrap().unwrap();
+        let op = &value["results"][0]["operations"][0];
+        assert_eq!(op.get("Stdout").is_some(), verbose);
+        assert_eq!(op.get("Stderr").is_some(), verbose);
+        let parsed: mygitpuller_core::report::Report = serde_json::from_value(value).unwrap();
+        assert_eq!(!parsed.results[0].operations[0].stdout.is_empty(), verbose);
+    }
+}
+
+#[test]
 fn invalid_manifest_stops_before_git_and_archive() {
     let f = Fixture::new();
     let mut c = LibraryConfig::load(&f.root).unwrap();
@@ -338,8 +673,13 @@ fn force_mirror_repairs_all_legacy_worktree_states() {
             .filter(|o| o.category == "worktree")
             .map(|o| o.command.as_str())
             .collect();
+        let expects_checkout = matches!(state, "wrong-branch" | "detached" | "missing");
         assert!(
-            matches!(work.as_slice(),["git clean -fdx",checkout,reset,"git clean -fdx"] if checkout.starts_with("git checkout -f -B") && reset.starts_with("git reset --hard")),
+            if expects_checkout {
+                matches!(work.as_slice(), [checkout, "git clean -fdx"] if checkout.starts_with("git checkout -f -B"))
+            } else {
+                matches!(work.as_slice(), [reset, "git clean -fdx"] if reset.starts_with("git reset --hard"))
+            },
             "{state}: {work:?}"
         );
     }
@@ -518,4 +858,373 @@ fn purge_preserves_a_recoverable_record_while_windows_holds_the_archive() {
             .removed_repositories
             .is_empty()
     );
+}
+
+#[test]
+fn runner_streams_steps_and_repo_results_during_sync() {
+    use mygitpuller_core::{runner::Progress, sync::SyncStep};
+    use std::sync::Mutex;
+    let f = Fixture::new();
+    f.advance();
+    let events: Mutex<Vec<Progress>> = Mutex::new(Vec::new());
+    let report = runner::run(
+        &f.root,
+        &Selection::default(),
+        false,
+        Format::None,
+        &f.cancel,
+        |c| {
+            c.default_options.mode = Some(SyncMode::ForceMirror);
+            Ok(())
+        },
+        |p| events.lock().unwrap().push(p),
+    )
+    .unwrap();
+    assert_eq!(report.results.len(), 1);
+    let recorded = events.into_inner().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|p| matches!(p, Progress::Started { name, .. } if name == "checkout"))
+    );
+    assert!(recorded.iter().any(|p| matches!(
+        p,
+        Progress::Step {
+            step: SyncStep::Fetch,
+            ..
+        }
+    )));
+    assert!(recorded.iter().any(|p| matches!(
+        p,
+        Progress::Step {
+            step: SyncStep::Worktree,
+            ..
+        }
+    )));
+    assert!(recorded.iter().any(|p| matches!(
+        p,
+        Progress::Completed {
+            done: 1,
+            total: 1,
+            result
+        } if result.repo.name == "checkout" && result.new_commits_count() == 1
+    )));
+}
+
+#[cfg(windows)]
+#[test]
+fn remove_reports_locking_process_and_succeeds_once_handle_closes() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let f = Fixture::new();
+    let repo_path = f.repo.clone();
+    let probe_file = repo_path.join("held.txt");
+    fs::write(&probe_file, "in use").unwrap();
+
+    // Hold a file open without FILE_SHARE_DELETE, forcing MoveFileExW(dir) to fail with ERROR_ACCESS_DENIED (5).
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&probe_file)
+        .unwrap();
+    let err = management::remove(&f.root, &repo_path.display().to_string(), &f.cancel).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("locked by:") && msg.contains(&format!("PID {}", std::process::id())),
+        "expected locking process diagnostic, got: {msg}"
+    );
+    assert!(repo_path.exists());
+
+    // Once the external handle closes, exact-path removal succeeds cleanly.
+    drop(held);
+    let archived =
+        management::remove(&f.root, &repo_path.display().to_string(), &f.cancel).unwrap();
+    assert!(!repo_path.exists());
+    assert!(archived.exists());
+}
+
+#[test]
+fn no_clean_worktree_check_omits_raw_file_listings_from_operation_stdout() {
+    let f = Fixture::new();
+    f.advance();
+    fs::write(f.repo.join("keep-untracked.txt"), "local draft").unwrap();
+    let report = runner::run(
+        &f.root,
+        &Selection::default(),
+        false,
+        Format::Json,
+        &f.cancel,
+        |c| {
+            c.default_options.mode = Some(SyncMode::ForceMirror);
+            c.default_options.clean_untracked = false;
+            c.default_options.verbose_report = true;
+            Ok(())
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.results[0].error, None);
+    let checks: Vec<_> = report.results[0]
+        .operations
+        .iter()
+        .filter(|op| op.category == "worktree-check")
+        .collect();
+    assert!(
+        !checks.is_empty(),
+        "expected worktree-check operations during --no-clean sync"
+    );
+    assert!(
+        checks.iter().all(|op| op.stdout.is_empty()),
+        "expected worktree-check stdout to stay empty, got: {checks:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.repo.join("keep-untracked.txt")).unwrap(),
+        "local draft"
+    );
+}
+
+#[test]
+fn multi_remote_tags_handle_strict_uploadpack_case_rename_and_df_transition() {
+    let f = Fixture::new();
+    let second = f._temp.path().join("second.git");
+    command(
+        &f.seed,
+        &[
+            "clone",
+            "--bare",
+            f.origin.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    );
+    // Forbid arbitrary SHA-1 wants on both bare remotes to verify tag fetching uses refspecs.
+    for bare in [&f.origin, &second] {
+        command(bare, &["config", "uploadpack.allowAnySHA1InWant", "false"]);
+        command(
+            bare,
+            &["config", "uploadpack.allowReachableSHA1InWant", "false"],
+        );
+        command(bare, &["config", "uploadpack.allowTipSHA1InWant", "false"]);
+    }
+    command(
+        &f.repo,
+        &["remote", "add", "second", second.to_str().unwrap()],
+    );
+    command(&f.origin, &["tag", "-a", "v1.0", "-m", "release 1.0"]);
+    command(&f.origin, &["tag", "rel"]);
+    command(&second, &["tag", "-a", "second-only", "-m", "second tag"]);
+    let v1_oid = command(&f.origin, &["rev-parse", "refs/tags/v1.0"]);
+
+    let initial = f.run(SyncMode::ForceMirror, true, false);
+    assert_eq!(initial.results[0].error, None);
+    let tags = command(
+        &f.repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/tags"],
+    );
+    assert_eq!(tags, "rel\nsecond-only\nv1.0");
+    assert_eq!(command(&f.repo, &["rev-parse", "refs/tags/v1.0"]), v1_oid);
+
+    // Perform a case-only tag rename (v1.0 -> V1.0) and a D/F tag transition (rel -> rel/1).
+    command(&f.origin, &["tag", "-d", "v1.0", "rel"]);
+    command(&f.origin, &["tag", "-a", "V1.0", "-m", "release V1.0"]);
+    command(&f.origin, &["tag", "rel/1"]);
+    let upper_oid = command(&f.origin, &["rev-parse", "refs/tags/V1.0"]);
+
+    let updated = f.run(SyncMode::ForceMirror, true, false);
+    assert_eq!(updated.results[0].error, None);
+    let tags_after = command(
+        &f.repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/tags"],
+    );
+    assert_eq!(tags_after, "V1.0\nrel/1\nsecond-only");
+    assert_eq!(
+        command(&f.repo, &["rev-parse", "refs/tags/V1.0"]),
+        upper_oid
+    );
+}
+
+#[test]
+fn single_remote_ls_remote_skips_heads_unless_refspec_is_narrow_or_negative() {
+    let f = Fixture::new();
+    let standard = f.run(SyncMode::ForceMirror, true, false);
+    assert_eq!(standard.results[0].error, None);
+    let ls_standard = standard.results[0]
+        .operations
+        .iter()
+        .find(|op| op.category == "fetch" && op.command.contains("ls-remote"))
+        .expect("expected ls-remote operation");
+    assert!(
+        !ls_standard.command.contains("refs/heads/*"),
+        "standard single-remote clone should not enumerate refs/heads/*: {}",
+        ls_standard.command
+    );
+
+    // Adding a negative fetch refspec disables the optimization so excluded remote branches stay protected.
+    command(&f.seed, &["branch", "release"]);
+    command(&f.seed, &["push", "origin", "release"]);
+    command(
+        &f.repo,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "^refs/heads/release",
+        ],
+    );
+    command(
+        &f.repo,
+        &["fetch", "origin", "refs/heads/release:refs/heads/release"],
+    );
+    command(&f.repo, &["branch", "local-only"]);
+    let release_oid = command(&f.repo, &["rev-parse", "release"]);
+
+    let negative = f.run(SyncMode::ForceMirror, true, false);
+    assert_eq!(negative.results[0].error, None);
+    let ls_negative = negative.results[0]
+        .operations
+        .iter()
+        .find(|op| op.category == "fetch" && op.command.contains("ls-remote"))
+        .expect("expected ls-remote operation");
+    assert!(
+        ls_negative.command.contains("refs/heads/*"),
+        "negative refspec should enumerate refs/heads/*: {}",
+        ls_negative.command
+    );
+    assert_eq!(command(&f.repo, &["rev-parse", "release"]), release_oid);
+    assert!(command(&f.repo, &["branch", "--list", "local-only"]).is_empty());
+}
+
+#[test]
+fn runner_streams_live_branch_head_and_ahead_behind_on_completion() {
+    use mygitpuller_core::runner::{Progress, RunOptions};
+    use std::sync::Mutex;
+
+    let f = Fixture::new();
+    let initial_head = command(&f.repo, &["rev-parse", "--short=7", "HEAD"]);
+    f.advance();
+    let remote_head = command(&f.origin, &["rev-parse", "--short=7", "main"]);
+    assert_ne!(initial_head, remote_head);
+
+    // FetchOnly with compute_ahead_behind streams behind == Some(1) on Progress::Completed.
+    let fetch_events: Mutex<Vec<Progress>> = Mutex::new(Vec::new());
+    let fetch_rep = runner::run_with_options(
+        &f.root,
+        &Selection::default(),
+        false,
+        Format::None,
+        RunOptions {
+            compute_ahead_behind: true,
+        },
+        &f.cancel,
+        |c| {
+            c.default_options.mode = Some(SyncMode::FetchOnly);
+            Ok(())
+        },
+        |p| fetch_events.lock().unwrap().push(p),
+    )
+    .unwrap();
+    assert_eq!(fetch_rep.results[0].error, None);
+    let completed = fetch_events
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .find_map(|p| match p {
+            Progress::Completed { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("expected Progress::Completed");
+    assert_eq!(completed.repo.branch.as_deref(), Some("main"));
+    assert_eq!(completed.repo.head.as_deref(), Some(initial_head.as_str()));
+    assert_eq!(completed.repo.ahead, Some(0));
+    assert_eq!(completed.repo.behind, Some(1));
+
+    // ForceMirror updates HEAD and streams ahead == 0, behind == 0 immediately.
+    let mirror_events: Mutex<Vec<Progress>> = Mutex::new(Vec::new());
+    let mirror_rep = runner::run_with_options(
+        &f.root,
+        &Selection::default(),
+        false,
+        Format::None,
+        RunOptions {
+            compute_ahead_behind: true,
+        },
+        &f.cancel,
+        |c| {
+            c.default_options.mode = Some(SyncMode::ForceMirror);
+            Ok(())
+        },
+        |p| mirror_events.lock().unwrap().push(p),
+    )
+    .unwrap();
+    assert_eq!(mirror_rep.results[0].error, None);
+    let completed = mirror_events
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .find_map(|p| match p {
+            Progress::Completed { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("expected Progress::Completed");
+    assert_eq!(completed.repo.branch.as_deref(), Some("main"));
+    assert_eq!(completed.repo.head.as_deref(), Some(remote_head.as_str()));
+    assert_eq!(completed.repo.ahead, Some(0));
+    assert_eq!(completed.repo.behind, Some(0));
+}
+
+#[test]
+fn submodule_https_override_persists_across_force_mirror_and_git_reset() {
+    use mygitpuller_core::submodule_auth::{ProbeStatus, SubmoduleSshEntry, apply_https_overrides};
+
+    let f = Fixture::new();
+    let ssh_url = "git@github.com:example/public-sub.git";
+    let https_url = "https://github.com/example/public-sub.git";
+    fs::write(
+        f.seed.join(".gitmodules"),
+        format!("[submodule \"public-sub\"]\n\tpath = deps/public-sub\n\turl = {ssh_url}\n"),
+    )
+    .unwrap();
+    command(&f.seed, &["add", ".gitmodules"]);
+    command(&f.seed, &["commit", "-m", "add gitmodules"]);
+    command(&f.seed, &["push", "origin", "main"]);
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+
+    let entry = SubmoduleSshEntry {
+        rel_path: "deps/public-sub".into(),
+        owner_dir: dunce::canonicalize(&f.repo).unwrap(),
+        module_dir: None,
+        ssh_url: ssh_url.into(),
+        https_url: https_url.into(),
+        already_https: false,
+        status: ProbeStatus::Public,
+    };
+    assert_eq!(
+        apply_https_overrides(&f.root, &f.repo, std::slice::from_ref(&entry), &f.cancel).unwrap(),
+        1
+    );
+    // Applying a second time is idempotent and does not duplicate config entries.
+    assert_eq!(
+        apply_https_overrides(&f.root, &f.repo, std::slice::from_ref(&entry), &f.cancel).unwrap(),
+        1
+    );
+
+    // Subsequent ForceMirror sync leaves `.gitmodules` clean and preserves the local insteadOf override.
+    assert_eq!(
+        f.run(SyncMode::ForceMirror, true, false).results[0].error,
+        None
+    );
+    let configured = command(
+        &f.repo,
+        &[
+            "config",
+            "--local",
+            "--get-all",
+            &format!("url.{https_url}.insteadOf"),
+        ],
+    );
+    assert_eq!(configured, ssh_url);
+    assert!(command(&f.repo, &["status", "--porcelain"]).is_empty());
 }

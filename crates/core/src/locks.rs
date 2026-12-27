@@ -1,8 +1,8 @@
 use crate::{
     path,
-    platform::{self, Cancellation, LockOutcome},
+    platform::{self, Cancellation, LockDeletionLease, LockOutcome},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,7 +74,17 @@ fn scan(
         };
         for child in children {
             let p = child.path();
-            let m = fs::symlink_metadata(&p).with_context(|| p.display().to_string())?;
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) => {
+                    events.push(LockEvent {
+                        path: p,
+                        outcome: LockOutcome::IncompleteScan,
+                        detail: Some(e.to_string()),
+                    });
+                    continue;
+                }
+            };
             if path::reparse(&m) {
                 events.push(LockEvent {
                     path: p,
@@ -83,7 +93,11 @@ fn scan(
                 });
                 continue;
             }
-            if m.is_file() && p.extension().is_some_and(|e| e == "lock") && kind != "modules" {
+            if m.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
+                && kind != "modules"
+            {
                 let observed = observed.is_some_and(|v| path::identity(v) == path::identity(&p));
                 let (outcome, detail) = if !cleanup {
                     (LockOutcome::Candidate, None)
@@ -104,21 +118,23 @@ fn scan(
                 });
             } else if m.is_dir() {
                 let name = child.file_name();
-                let n = name.to_string_lossy();
-                match (kind, n.as_ref()) {
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                match (kind, lower.as_str()) {
                     ("admin", "refs" | "logs") | ("tree", _) => {
                         todo.push((admin.clone(), p, "tree"))
                     }
                     ("admin", "reftable") => todo.push((admin.clone(), p, "flat")),
                     ("admin", "objects") => todo.push((admin.clone(), p.join("info"), "flat")),
                     ("admin", "modules") => todo.push((admin.clone(), p, "modules")),
-                    ("modules", _) => {
-                        if p.join("HEAD").try_exists()? {
-                            todo.push((p.clone(), p, "admin"))
-                        } else {
-                            todo.push((admin.clone(), p, "modules"))
-                        }
-                    }
+                    ("modules", _) => match p.join("HEAD").try_exists() {
+                        Ok(true) => todo.push((p.clone(), p, "admin")),
+                        Ok(false) => todo.push((admin.clone(), p, "modules")),
+                        Err(e) => events.push(LockEvent {
+                            path: p,
+                            outcome: LockOutcome::IncompleteScan,
+                            detail: Some(e.to_string()),
+                        }),
+                    },
                     _ => (),
                 }
             }
@@ -173,11 +189,20 @@ pub fn reported_lock(stderr: &str, cwd: &Path) -> Option<PathBuf> {
             continue;
         };
         let file = PathBuf::from(name);
-        if file.extension().is_some_and(|e| e == "lock") {
+        if file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
+        {
             let repo = gix::open(cwd).ok()?;
-            let full = cwd.join(file);
+            let cwd_base =
+                dunce::canonicalize(cwd).unwrap_or_else(|_| path::lexical_normalize(cwd));
+            let Some(full) = path::lexical_join(&cwd_base, &file) else {
+                continue;
+            };
             for admin in [repo.git_dir(), repo.common_dir()] {
-                let Ok(rel) = full.strip_prefix(admin) else {
+                let admin_base =
+                    dunce::canonicalize(admin).unwrap_or_else(|_| path::lexical_normalize(admin));
+                let Some(rel) = path::strip_identity_prefix(&full, &admin_base) else {
                     continue;
                 };
                 if rel
@@ -186,10 +211,15 @@ pub fn reported_lock(stderr: &str, cwd: &Path) -> Option<PathBuf> {
                 {
                     continue;
                 }
-                if rel.components().count() == 1
-                    || ["refs", "logs", "modules", "objects/info", "reftable"]
-                        .iter()
-                        .any(|p| rel.starts_with(p))
+                let rel_lower = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                if !rel_lower.is_empty()
+                    && (!rel_lower.contains('/')
+                        || ["refs/", "logs/", "modules/", "objects/info/", "reftable/"]
+                            .iter()
+                            .any(|p| rel_lower.starts_with(p)))
                 {
                     return Some(full);
                 }

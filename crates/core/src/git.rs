@@ -1,6 +1,6 @@
 use crate::{
     config::Options,
-    locks,
+    locks, path,
     platform::{Cancellation, ExitReason, LockOutcome, ProcessLauncher},
     redact::redact,
 };
@@ -31,11 +31,38 @@ pub struct Operation {
     pub logical_operation_id: usize,
     pub command_attempt_id: usize,
     pub attempt_number: usize,
+    #[serde(default)]
     pub stdout: String,
+    #[serde(default)]
     pub stderr: String,
 }
 static NUMBER: AtomicUsize = AtomicUsize::new(1);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveGuard;
+impl ActiveGuard {
+    fn enter() -> usize {
+        ACTIVE.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn is_ssh_remote(raw: &str) -> bool {
+    if raw.starts_with("ssh://") {
+        return true;
+    }
+    if raw.contains("://") {
+        return false;
+    }
+    raw.split_once(':').is_some_and(|(host, rest)| {
+        host.contains('@') && !host.contains(['\\', '/']) && !rest.is_empty()
+    })
+}
+
 pub struct Git<'a> {
     pub exe: &'a dyn ProcessLauncher,
     pub cwd: &'a Path,
@@ -64,6 +91,7 @@ impl<'a> Git<'a> {
             removed_lock: false,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &mut self,
         dir: &Path,
@@ -72,16 +100,18 @@ impl<'a> Git<'a> {
         stdin: &[u8],
         logical: usize,
         attempt: usize,
+        capture_stdout: bool,
     ) -> Result<String> {
         self.cancel.check()?;
         let num = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let active = ACTIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        let active = ActiveGuard::enter();
+        let _active_guard = ActiveGuard;
         let now = Utc::now();
         let start = Instant::now();
         let res = self
             .exe
             .execute(dir, args, stdin, self.options.timeout(), self.cancel);
-        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        drop(_active_guard);
         let (code, reason, tree, stdout, stderr) = match &res {
             Ok(o) => (
                 i64::from(o.code),
@@ -112,13 +142,30 @@ impl<'a> Git<'a> {
             logical_operation_id: logical,
             command_attempt_id: num,
             attempt_number: attempt,
-            stdout: redact(&stdout),
+            stdout: if capture_stdout {
+                redact(&stdout)
+            } else {
+                String::new()
+            },
             stderr: redact(&stderr),
         });
         if !tree {
+            tracing::warn!(
+                dir = %dir.display(),
+                category,
+                attempt,
+                "git process tree exit was not confirmed"
+            );
             bail!("Git process tree exit unconfirmed: {}", redact(&stderr))
         }
         if reason == "timeout" {
+            tracing::warn!(
+                dir = %dir.display(),
+                category,
+                attempt,
+                timeout_ms = self.options.timeout().as_millis() as u64,
+                "git command timed out"
+            );
             bail!("Git timed out after {:?}", self.options.timeout())
         }
         if reason == "canceled" {
@@ -146,7 +193,20 @@ impl<'a> Git<'a> {
     ) -> Result<String> {
         let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
-        self.attempt(dir, category, &args, input, id, 1)
+        self.attempt(dir, category, &args, input, id, 1, true)
+    }
+    /// Runs a machine-readable Git inspection command (such as `-z` tree/index listings)
+    /// without persisting its raw `stdout` payload into `Operation.stdout` / `run-state.json`.
+    pub(crate) fn command_quiet_stdout(
+        &mut self,
+        dir: &Path,
+        category: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<String> {
+        let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+        let id = NUMBER.fetch_add(1, Ordering::Relaxed);
+        self.attempt(dir, category, &args, input, id, 1, false)
     }
     pub fn clean_locks(&mut self, repo: &gix::Repository, observed: Option<&Path>) -> Result<bool> {
         if !self.options.stale_git_lock_cleanup
@@ -158,7 +218,12 @@ impl<'a> Git<'a> {
         let age = if self.operations.last().is_some_and(|op| {
             op.outcome == "timeout"
                 && op.tree_exited
-                && repo.workdir() == Some(op.working_directory.as_path())
+                && repo.workdir().is_some_and(|w| {
+                    let wi = dunce::canonicalize(w).unwrap_or_else(|_| w.to_path_buf());
+                    let oi = dunce::canonicalize(&op.working_directory)
+                        .unwrap_or_else(|_| op.working_directory.clone());
+                    path::identity(&wi) == path::identity(&oi)
+                })
         }) {
             std::time::Duration::ZERO
         } else {
@@ -199,31 +264,46 @@ impl<'a> Git<'a> {
     }
 
     pub fn retry(&mut self, dir: &Path, cat: &str, command: &[&str]) -> Result<String> {
+        self.retry_with_input(dir, cat, command, &[])
+    }
+
+    pub(crate) fn retry_with_input(
+        &mut self,
+        dir: &Path,
+        cat: &str,
+        command: &[&str],
+        input: &[u8],
+    ) -> Result<String> {
         let args: Vec<String> = command.iter().map(|s| s.to_string()).collect();
         let mut selected = args.clone();
         let mut rewritten = false;
         let fetch = matches!(cat, "fetch" | "submodule-fetch");
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
         for attempt in 1..=4 {
-            let failure = match self.attempt(dir, cat, &selected, &[], id, attempt) {
+            let failure = match self.attempt(dir, cat, &selected, input, id, attempt, true) {
                 Ok(s) => return Ok(s),
                 Err(e) => e,
             };
             self.cancel.check()?;
             let op = self.operations.last().context("Missing command result")?;
-            if !op.tree_exited || attempt == 4 {
+            let op_outcome = op.outcome.clone();
+            let op_stderr = op.stderr.clone();
+            let op_tree_exited = op.tree_exited;
+            if !op_tree_exited || attempt == 4 {
                 return Err(failure);
             }
-            let err = op.stderr.to_lowercase();
-            let lock = locks::reported_lock(&op.stderr, dir);
-            if op.outcome == "timeout"
+            let err = op_stderr.to_lowercase();
+            let lock = locks::reported_lock(&op_stderr, dir);
+            let mut lock_recovered = false;
+            if op_outcome == "timeout"
                 && self.options.stale_git_lock_cleanup
                 && self.options.sync_mode() == crate::SyncMode::ForceMirror
             {
-                self.clean_locks(&gix::open(dir)?, None)?;
+                lock_recovered |= self.clean_locks(&gix::open(dir)?, lock.as_deref())?;
+            } else if let Some(ref lock_path) = lock {
+                lock_recovered |= self.clean_locks(&gix::open(dir)?, Some(lock_path))?;
             }
-            if let Some(lock) = lock {
-                self.clean_locks(&gix::open(dir)?, Some(&lock))?;
+            if lock.is_some() || lock_recovered {
                 if attempt >= 3 {
                     return Err(failure);
                 }
@@ -235,23 +315,47 @@ impl<'a> Git<'a> {
             {
                 let remotes = self.command_at(dir, "ref-snapshot", &["remote", "-v"], &[])?;
                 let mut prefix = vec![];
+                let mut seen = std::collections::BTreeSet::new();
                 for line in remotes.lines().filter(|s| s.ends_with("(fetch)")) {
                     let Some((_, rest)) = line.split_once('\t') else {
                         continue;
                     };
                     let raw = rest.trim_end_matches(" (fetch)");
-                    if !(raw.starts_with("ssh://") || raw.starts_with("git@")) {
+                    if !is_ssh_remote(raw) {
                         continue;
                     }
                     if let Some(url) =
-                        crate::redact::browser_url(raw, &self.options.ssh_host_mappings)
+                        crate::redact::https_fallback_url(raw, &self.options.ssh_host_mappings)
                     {
-                        prefix.extend(["-c".to_owned(), format!("url.{url}.insteadOf={raw}")]);
+                        let pair = (raw.to_owned(), url.to_string());
+                        if seen.insert(pair.clone()) {
+                            prefix.extend([
+                                "-c".to_owned(),
+                                format!("url.{}.insteadOf={}", pair.1, pair.0),
+                            ]);
+                        }
+                    }
+                }
+                if cat.starts_with("submodule") {
+                    for (raw, https) in crate::submodule_auth::direct_gitmodules_ssh_urls(
+                        dir,
+                        &self.options.ssh_host_mappings,
+                    ) {
+                        if seen.insert((raw.clone(), https.clone())) {
+                            prefix
+                                .extend(["-c".to_owned(), format!("url.{https}.insteadOf={raw}")]);
+                        }
                     }
                 }
                 if prefix.is_empty() {
                     return Err(failure);
                 }
+                tracing::info!(
+                    dir = %dir.display(),
+                    category = cat,
+                    rewrites = prefix.len() / 2,
+                    "retrying git command with SSH-to-HTTPS fallback"
+                );
                 prefix.extend(args.iter().cloned());
                 selected = prefix;
                 rewritten = true;
@@ -357,8 +461,8 @@ mod retry_tests {
                 .iter()
                 .all(|o| o.logical_operation_id == fetch[0].logical_operation_id)
         );
-        assert!(fetch[3].command.contains("https://one.example/"));
-        assert!(fetch[3].command.contains("https://two.example/"));
+        assert!(fetch[3].command.contains("https://one.example/repo.git"));
+        assert!(fetch[3].command.contains("https://two.example/repo.git"));
     }
     #[test]
     fn permanent_failure_and_unconfirmed_tree_end_the_workflow() {

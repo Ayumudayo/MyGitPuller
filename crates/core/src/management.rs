@@ -1,13 +1,13 @@
 use crate::{
     config::{LibraryConfig, RemovedRecord, RepositoryRecord, state_path},
-    inventory::{Inventory, ignored, safe_repository},
+    inventory::{Inventory, Repository, ignored, safe_repository, snapshot},
     path,
-    platform::{Cancellation, ExitReason, GitExecutable, NamedMutex, ProcessLauncher},
+    platform::{self, Cancellation, ExitReason, GitExecutable, NamedMutex, ProcessLauncher},
     redact::redact,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,7 +29,7 @@ pub fn target(root: &Path, cat: &str, name: &str) -> Result<PathBuf> {
 }
 fn validate_category_ancestors(root: &Path, mut parent: Option<&Path>) -> Result<()> {
     while let Some(p) = parent
-        && p != root
+        && path::identity(p) != path::identity(root)
     {
         ensure!(
             !p.join(".git").try_exists()?,
@@ -53,29 +53,55 @@ fn remember_category(c: &mut LibraryConfig, cat: &str) {
     }
 }
 fn relative_category(root: &Path, path: &Path) -> Result<String> {
-    Ok(path
-        .strip_prefix(root)?
+    let rel = path::strip_identity_prefix(path, root).with_context(|| {
+        format!(
+            "Path {} is outside library root {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    Ok(rel
         .parent()
         .unwrap_or(Path::new(""))
         .to_string_lossy()
         .replace('\\', "/"))
 }
+fn has_linked_worktrees(common_dir: &Path) -> Result<bool> {
+    let dir = common_dir.join("worktrees");
+    match fs::read_dir(&dir) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 fn mutex(root: &Path, cancel: &Cancellation) -> Result<NamedMutex> {
     NamedMutex::acquire("MyGitPuller_Root_", root, Duration::from_secs(60), cancel)
 }
-fn retry_sharing(
-    cancel: &Cancellation,
-    mut action: impl FnMut() -> std::io::Result<()>,
-) -> Result<()> {
+fn retry_sharing(cancel: &Cancellation, mut action: impl FnMut() -> io::Result<()>) -> Result<()> {
     let start = std::time::Instant::now();
+    let mut attempt = 0u32;
     loop {
         cancel.check()?;
         match action() {
             Err(e)
-                if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145))
-                    && start.elapsed() < Duration::from_secs(1) =>
+                if platform::is_transient_fs_error(&e)
+                    && start.elapsed() < Duration::from_millis(2500) =>
             {
-                cancel.wait(Duration::from_millis(40));
+                let delay_ms = match attempt {
+                    0..=3 => 40,
+                    4..=9 => 80,
+                    _ => 150,
+                };
+                if attempt == 0 || attempt == 5 {
+                    tracing::warn!(
+                        attempt,
+                        os_error = e.raw_os_error(),
+                        error = %e,
+                        "retrying transient filesystem operation"
+                    );
+                }
+                attempt += 1;
+                cancel.wait(Duration::from_millis(delay_ms));
             }
             result => return Ok(result?),
         }
@@ -84,8 +110,42 @@ fn retry_sharing(
 fn move_commit(from: &Path, to: &Path, c: &LibraryConfig, cancel: &Cancellation) -> Result<()> {
     available(to)?;
     fs::create_dir_all(to.parent().context("Missing parent")?)?;
-    retry_sharing(cancel, || fs::rename(from, to))
-        .with_context(|| format!("Moving {} to {}", from.display(), to.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(from) {
+        let _ = platform::clear_readonly_if_needed(from, &meta);
+    }
+    if let Err(err) = retry_sharing(cancel, || fs::rename(from, to)) {
+        let transient = err
+            .downcast_ref::<io::Error>()
+            .is_some_and(platform::is_transient_fs_error);
+        if transient {
+            let lockers = platform::locking_processes(from);
+            tracing::error!(
+                from = %from.display(),
+                to = %to.display(),
+                lockers = %lockers.join(", "),
+                error = %err,
+                "directory move failed with transient filesystem error"
+            );
+            if !lockers.is_empty() {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Moving {} to {} (locked by: {})",
+                        from.display(),
+                        to.display(),
+                        lockers.join(", ")
+                    )
+                });
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Moving {} to {} (a folder or file inside may be open in Explorer, a terminal, an editor, or antivirus — close it and try again)",
+                    from.display(),
+                    to.display()
+                )
+            });
+        }
+        return Err(err).with_context(|| format!("Moving {} to {}", from.display(), to.display()));
+    }
     if let Err(e) = c.save(cancel) {
         fs::rename(to, from).with_context(|| {
             format!(
@@ -96,6 +156,41 @@ fn move_commit(from: &Path, to: &Path, c: &LibraryConfig, cancel: &Cancellation)
         return Err(e);
     }
     Ok(())
+}
+fn resolve_target_repo(
+    root: &Path,
+    c: &LibraryConfig,
+    selector: &str,
+    cancel: &Cancellation,
+) -> Result<Repository> {
+    let candidate = Path::new(selector);
+    if candidate.is_absolute()
+        && candidate.is_dir()
+        && let Ok(canon) = dunce::canonicalize(candidate)
+        && path::strip_identity_prefix(&canon, root).is_some()
+        && !excluded(c, &canon)
+        && canon.join(".git").try_exists().unwrap_or(false)
+    {
+        let repo = safe_repository(root, &canon)?;
+        let is_submodule = repo
+            .git_dir()
+            .components()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|p| p[0].as_os_str() == ".git" && p[1].as_os_str() == "modules");
+        if !is_submodule {
+            let snap = snapshot(root, &canon, &repo, false, cancel)?;
+            drop(repo);
+            return Ok(snap);
+        }
+    }
+    let inv = Inventory::scan(root, &c.excluded_paths, false, cancel)?;
+    let sel = crate::sync::Selection {
+        repositories: [selector.to_owned()].into(),
+        ..Default::default()
+    };
+    let selected = sel.select(&inv.repos, &[])?;
+    selected.into_iter().next().context("Repository not found")
 }
 pub fn clone_repo(
     root: &Path,
@@ -108,8 +203,9 @@ pub fn clone_repo(
     let _root = mutex(&root, cancel)?;
     let mut c = LibraryConfig::load(&root)?;
     let cat = category(cat)?;
+    let url = url.trim();
     ensure!(
-        !url.trim().is_empty()
+        !url.is_empty()
             && !url.starts_with('-')
             && !url.chars().any(char::is_control)
             && !url.contains("::"),
@@ -162,12 +258,15 @@ pub fn clone_repo(
             anyhow::bail!("Clone failed: {reason}")
         }
     };
-    ensure!(
-        p.tree_exited && p.reason == ExitReason::Completed && p.code == 0,
-        "Clone {:?}: {}",
-        p.reason,
-        redact(&String::from_utf8_lossy(&p.stderr))
-    );
+    if p.reason != ExitReason::Completed || p.code != 0 {
+        let cleanup_cancel = Cancellation::new().unwrap_or_else(|_| cancel.clone());
+        let _ = remove_tree(stage.path(), &cleanup_cancel);
+        anyhow::bail!(
+            "Clone {:?}: {}",
+            p.reason,
+            redact(&String::from_utf8_lossy(&p.stderr))
+        );
+    }
     c.repositories.push(RepositoryRecord {
         name: name.into(),
         path: dest.clone(),
@@ -176,6 +275,11 @@ pub fn clone_repo(
     });
     remember_category(&mut c, &cat);
     move_commit(&checkout, &dest, &c, cancel)?;
+    tracing::info!(
+        dest = %dest.display(),
+        category = %cat,
+        "repository cloned into library"
+    );
     Ok(dest)
 }
 fn excluded(c: &LibraryConfig, p: &Path) -> bool {
@@ -199,8 +303,14 @@ fn record<'a>(c: &'a LibraryConfig, selector: &str) -> Result<&'a RemovedRecord>
 }
 fn stored(c: &LibraryConfig, r: &RemovedRecord) -> Result<PathBuf> {
     let base = state_path(&c.library_root, "removed")?;
-    let rel = r.removed_path.strip_prefix(&base)?;
-    let p = path::below(&base, rel)?;
+    let rel = path::strip_identity_prefix(&r.removed_path, &base).with_context(|| {
+        format!(
+            "Archived path {} is outside archive directory {}",
+            r.removed_path.display(),
+            base.display()
+        )
+    })?;
+    let p = path::below(&base, &rel)?;
     ensure!(
         p.is_dir() && p.join(".git").try_exists()?,
         "Archived repository missing: {}",
@@ -212,28 +322,27 @@ pub fn remove(root: &Path, selector: &str, cancel: &Cancellation) -> Result<Path
     let root = dunce::canonicalize(root)?;
     let _root = mutex(&root, cancel)?;
     let mut c = LibraryConfig::load(&root)?;
-    let inv = Inventory::scan(&root, &c.excluded_paths, false, cancel)?;
-    let sel = crate::sync::Selection {
-        repositories: [selector.to_owned()].into(),
-        ..Default::default()
+    let repo = resolve_target_repo(&root, &c, selector, cancel)?;
+    // Drop the gix::Repository handle before renaming so Windows does not retain open handles.
+    let common_dir = {
+        let git = safe_repository(&root, &repo.path)?;
+        git.common_dir().to_path_buf()
     };
-    let selected = sel.select(&inv.repos, &[])?;
-    let repo = &selected[0];
-    let git = safe_repository(&root, &repo.path)?;
     let _repo = NamedMutex::acquire(
         "MyGitPuller_",
-        git.common_dir(),
+        &common_dir,
         c.default_options.timeout(),
         cancel,
     )?;
     // Moving a linked checkout invalidates its gitdir backpointer.
     ensure!(
-        repo.path.join(".git").is_dir() && !git.common_dir().join("worktrees").try_exists()?,
+        repo.path.join(".git").is_dir() && !has_linked_worktrees(&common_dir)?,
         "Move linked worktrees with git worktree move"
     );
-    let relative = repo.path.strip_prefix(&root)?;
+    let relative = path::strip_identity_prefix(&repo.path, &root)
+        .context("Repository is outside library root")?;
     let base = state_path(&root, "removed")?;
-    let mut dest = path::below(&base, relative)?;
+    let mut dest = path::below(&base, &relative)?;
     while dest.try_exists()? {
         dest = dest.with_file_name(format!(
             "{}-{}",
@@ -253,6 +362,11 @@ pub fn remove(root: &Path, selector: &str, cancel: &Cancellation) -> Result<Path
         removed_at: chrono::Utc::now().to_rfc3339(),
     });
     move_commit(&repo.path, &dest, &c, cancel)?;
+    tracing::info!(
+        from = %repo.path.display(),
+        to = %dest.display(),
+        "repository archived to removed directory"
+    );
     Ok(dest)
 }
 pub fn restore(
@@ -271,22 +385,37 @@ pub fn restore(
         "Deletion has already started for this archive"
     );
     let src = stored(&c, &r)?;
-    let original = r.original_path.strip_prefix(&root)?;
-    let original = path::below(&root, original)?;
-    let cat = cat
-        .map(category)
-        .transpose()?
-        .unwrap_or(relative_category(&root, &original)?);
-    let name = name.unwrap_or(
-        original
+    let (default_cat, default_name) = if cat.is_none() || name.is_none() {
+        let rel = path::strip_identity_prefix(&r.original_path, &root)
+            .context("Original path is outside the library root")?;
+        let original = path::below(&root, &rel)?;
+        let c = relative_category(&root, &original)?;
+        let n = original
             .file_name()
             .and_then(|s| s.to_str())
-            .context("Invalid original name")?,
-    );
+            .context("Invalid original name")?
+            .to_owned();
+        (Some(c), Some(n))
+    } else {
+        (None, None)
+    };
+    let cat = match cat {
+        Some(v) => category(v)?,
+        None => default_cat.unwrap(),
+    };
+    let owned_name;
+    let name = match name {
+        Some(n) => n,
+        None => {
+            owned_name = default_name.unwrap();
+            owned_name.as_str()
+        }
+    };
     let dest = target(&root, &cat, name)?;
     ensure!(!excluded(&c, &dest), "Destination is excluded");
     available(&dest)?;
-    c.removed_repositories.retain(|a| a.removed_path != src);
+    c.removed_repositories
+        .retain(|a| path::identity(&a.removed_path) != path::identity(&src));
     c.repositories.push(RepositoryRecord {
         name: name.into(),
         path: dest.clone(),
@@ -295,6 +424,11 @@ pub fn restore(
     });
     remember_category(&mut c, &cat);
     move_commit(&src, &dest, &c, cancel)?;
+    tracing::info!(
+        from = %src.display(),
+        to = %dest.display(),
+        "archived repository restored"
+    );
     Ok(dest)
 }
 pub fn move_repository(
@@ -306,28 +440,27 @@ pub fn move_repository(
     let root = dunce::canonicalize(root)?;
     let _lease = mutex(&root, cancel)?;
     let mut c = LibraryConfig::load(&root)?;
-    let inv = Inventory::scan(&root, &c.excluded_paths, false, cancel)?;
-    let sel = crate::sync::Selection {
-        repositories: [selector.to_owned()].into(),
-        ..Default::default()
+    let repo = resolve_target_repo(&root, &c, selector, cancel)?;
+    // Drop the gix::Repository handle before renaming so Windows does not retain open handles.
+    let common_dir = {
+        let git = safe_repository(&root, &repo.path)?;
+        git.common_dir().to_path_buf()
     };
-    let rows = sel.select(&inv.repos, &[])?;
-    let repo = &rows[0];
-    let git = safe_repository(&root, &repo.path)?;
     let _repo = NamedMutex::acquire(
         "MyGitPuller_",
-        git.common_dir(),
+        &common_dir,
         c.default_options.timeout(),
         cancel,
     )?;
     ensure!(
-        repo.path.join(".git").is_dir() && !git.common_dir().join("worktrees").try_exists()?,
+        repo.path.join(".git").is_dir() && !has_linked_worktrees(&common_dir)?,
         "Linked checkout"
     );
     let cat = category(cat)?;
     let dest = target(&root, &cat, &repo.name)?;
     ensure!(!excluded(&c, &dest), "Destination is excluded");
-    c.repositories.retain(|r| r.path != repo.path);
+    c.repositories
+        .retain(|r| path::identity(&r.path) != path::identity(&repo.path));
     c.repositories.push(RepositoryRecord {
         name: repo.name.clone(),
         category: cat.clone(),
@@ -336,37 +469,35 @@ pub fn move_repository(
     });
     remember_category(&mut c, &cat);
     move_commit(&repo.path, &dest, &c, cancel)?;
+    tracing::info!(
+        from = %repo.path.display(),
+        to = %dest.display(),
+        category = %cat,
+        "repository moved to category"
+    );
     Ok(dest)
 }
-fn remove_tree(p: &Path) -> Result<()> {
+fn remove_tree(p: &Path, cancel: &Cancellation) -> Result<()> {
+    cancel.check()?;
     let meta = fs::symlink_metadata(p)?;
     if path::reparse(&meta) {
-        if meta.is_dir() {
-            fs::remove_dir(p)?
+        if platform::is_reparse_dir(&meta) {
+            retry_sharing(cancel, || fs::remove_dir(p))?;
         } else {
-            fs::remove_file(p)?
+            retry_sharing(cancel, || fs::remove_file(p))?;
         }
         return Ok(());
     }
     if meta.is_dir() {
         for e in fs::read_dir(p)? {
-            remove_tree(&e?.path())?
+            remove_tree(&e?.path(), cancel)?;
         }
     }
-    #[cfg(windows)]
-    if meta.permissions().readonly() {
-        let mut perm = meta.permissions();
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows READONLY attribute on an archived file"
-        )]
-        perm.set_readonly(false);
-        fs::set_permissions(p, perm)?;
-    }
+    platform::clear_readonly_if_needed(p, &meta)?;
     if meta.is_dir() {
-        fs::remove_dir(p)?
+        retry_sharing(cancel, || fs::remove_dir(p))?;
     } else {
-        fs::remove_file(p)?
+        retry_sharing(cancel, || fs::remove_file(p))?;
     }
     Ok(())
 }
@@ -377,12 +508,13 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
     let r = record(&c, selector)?.clone();
     let trash = state_path(&root, "trash")?;
     let dest = if r.delete_pending {
-        let rel = r.removed_path.strip_prefix(&trash)?;
+        let rel = path::strip_identity_prefix(&r.removed_path, &trash)
+            .context("Invalid pending deletion path")?;
         ensure!(
             rel.components().count() == 2 && rel.file_name() == Some("checkout".as_ref()),
             "Invalid pending deletion path"
         );
-        path::below(&trash, rel)?
+        path::below(&trash, &rel)?
     } else {
         let src = stored(&c, &r)?;
         fs::create_dir_all(&trash)?;
@@ -392,7 +524,7 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
         let row = c
             .removed_repositories
             .iter_mut()
-            .find(|entry| entry.removed_path == src)
+            .find(|entry| path::identity(&entry.removed_path) == path::identity(&src))
             .context("Missing archive record")?;
         row.removed_path = dest.clone();
         row.delete_pending = true;
@@ -404,7 +536,8 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
         dest
     };
     if dest.try_exists()? {
-        remove_tree(&dest).with_context(|| format!("Finishing deletion: {}", dest.display()))?;
+        remove_tree(&dest, cancel)
+            .with_context(|| format!("Finishing deletion: {}", dest.display()))?;
     }
     let staging = dest
         .parent()
@@ -413,8 +546,13 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
         retry_sharing(cancel, || fs::remove_dir(staging))
             .with_context(|| format!("Removing empty directory {}", staging.display()))?;
     }
-    c.removed_repositories.retain(|r| r.removed_path != dest);
-    c.save(cancel)
+    c.removed_repositories
+        .retain(|r| path::identity(&r.removed_path) != path::identity(&dest));
+    let res = c.save(cancel);
+    if res.is_ok() {
+        tracing::info!(path = %dest.display(), "archived repository permanently purged");
+    }
+    res
 }
 pub fn create_category(root: &Path, cat: &str, cancel: &Cancellation) -> Result<()> {
     let root = dunce::canonicalize(root)?;
@@ -448,20 +586,20 @@ pub fn rename_category(root: &Path, old: &str, new: &str, cancel: &Cancellation)
     validate_category_ancestors(&root, Some(&dest))?;
     ensure!(!excluded(&c, &dest), "Excluded destination");
     ensure!(
-        src.is_dir() && !src.join(".git").try_exists()? && !dest.starts_with(&src),
+        src.is_dir() && !src.join(".git").try_exists()? && !path::starts_with_identity(&dest, &src),
         "Invalid category move"
     );
     for repo in Inventory::scan(&root, &[], false, cancel)?
         .repos
         .iter()
-        .filter(|r| r.path.starts_with(&src))
+        .filter(|r| path::starts_with_identity(&r.path, &src))
     {
         ensure!(
-            repo.path.join(".git").is_dir() && !repo.common_dir.join("worktrees").try_exists()?,
+            repo.path.join(".git").is_dir() && !has_linked_worktrees(&repo.common_dir)?,
             "Category contains linked worktrees"
         );
     }
-    let remap = |p: &Path| p.strip_prefix(&src).ok().map(|rel| dest.join(rel));
+    let remap = |p: &Path| path::strip_identity_prefix(p, &src).map(|rel| dest.join(rel));
     for r in &mut c.repositories {
         if let Some(p) = remap(&r.path) {
             r.category = relative_category(&root, &p)?;
@@ -475,8 +613,10 @@ pub fn rename_category(root: &Path, old: &str, new: &str, cancel: &Cancellation)
         }
     }
     for entry in c.categories.iter_mut().chain(c.excluded_paths.iter_mut()) {
-        if let Some(p) = remap(&root.join(&*entry)) {
-            *entry = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/")
+        if let Some(p) = remap(&root.join(&*entry))
+            && let Some(rel) = path::strip_identity_prefix(&p, &root)
+        {
+            *entry = rel.to_string_lossy().replace('\\', "/")
         }
     }
     remember_category(&mut c, &new);

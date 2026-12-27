@@ -32,6 +32,10 @@ artifacts/
 .git_repo_cache.json.legacy-v1.*.bak
 git_update_report.md
 git_update_report-*.md
+git_update_report.json
+git_update_report-*.json
+git_update_report*.csv
+git_update_report*.export.json
 
 # Etc
 docs/

@@ -18,7 +18,12 @@ impl CanonicalPath {
     }
 }
 pub fn validate_name(name: &str) -> Result<()> {
-    let base = name.split('.').next().unwrap_or_default().to_uppercase();
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_uppercase();
     let device = base
         .strip_prefix("COM")
         .or_else(|| base.strip_prefix("LPT"))
@@ -71,15 +76,7 @@ pub fn exclusions(paths: &[String]) -> Result<Vec<String>> {
     Ok(result.into_values().collect())
 }
 pub fn reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.is_symlink()
-    }
+    crate::platform::is_reparse(meta)
 }
 /// Validates the existing prefix even for a destination that is about to be created.
 pub fn below(root: &Path, rel: &Path) -> Result<PathBuf> {
@@ -99,6 +96,90 @@ pub fn below(root: &Path, rel: &Path) -> Result<PathBuf> {
     ensure!(target != root, "Expected child path");
     Ok(target)
 }
+
+fn component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    let sa = a.as_os_str().to_string_lossy();
+    let sb = b.as_os_str().to_string_lossy();
+    if cfg!(windows) {
+        sa.eq_ignore_ascii_case(&sb)
+    } else {
+        sa == sb
+    }
+}
+
+pub fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = Vec::<Component<'_>>::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => (),
+            Component::ParentDir => match out.last() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::Prefix(_) | Component::RootDir) => (),
+                _ => out.push(c),
+            },
+            other => out.push(other),
+        }
+    }
+    let mut result = PathBuf::new();
+    for c in out {
+        result.push(c.as_os_str());
+    }
+    result
+}
+
+pub fn lexical_join(base: &Path, child: &Path) -> Option<PathBuf> {
+    let base_norm = lexical_normalize(base);
+    let mut out: Vec<Component<'_>> = if child.is_absolute() {
+        Vec::new()
+    } else {
+        base_norm.components().collect()
+    };
+    for c in child.components() {
+        match c {
+            Component::CurDir => (),
+            Component::ParentDir => match out.pop() {
+                Some(Component::Normal(_)) => (),
+                _ => return None,
+            },
+            other => out.push(other),
+        }
+    }
+    let mut result = PathBuf::new();
+    for c in out {
+        result.push(c.as_os_str());
+    }
+    Some(result)
+}
+
+pub fn strip_identity_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    let p_norm = lexical_normalize(path);
+    let b_norm = lexical_normalize(base);
+    let p_comps: Vec<_> = p_norm.components().collect();
+    let b_comps: Vec<_> = b_norm.components().collect();
+    if p_comps.len() < b_comps.len() {
+        return None;
+    }
+    if p_comps
+        .iter()
+        .zip(b_comps.iter())
+        .all(|(a, b)| component_eq(a, b))
+    {
+        let mut out = PathBuf::new();
+        for c in &p_comps[b_comps.len()..] {
+            out.push(c.as_os_str());
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn starts_with_identity(path: &Path, base: &Path) -> bool {
+    strip_identity_prefix(path, base).is_some()
+}
+
 pub fn identity(path: &Path) -> String {
     let name = path.to_string_lossy().replace('\\', "/");
     let trimmed = name.trim_end_matches('/');

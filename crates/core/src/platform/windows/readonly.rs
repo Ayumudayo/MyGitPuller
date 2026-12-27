@@ -1,6 +1,10 @@
 use super::wide;
 use serde::Deserialize;
-use std::{collections::BTreeSet, ffi::OsStr, path::Path};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
 
 const CONFIG: &[&str] = &[
@@ -35,6 +39,12 @@ fn permitted(command: &str) -> bool {
     // CommandLineToArgvW owns one LocalAlloc allocation for both pointers and strings.
     let argv = unsafe { CommandLineToArgvW(text.as_ptr(), &mut count) };
     if argv.is_null() {
+        return false;
+    }
+    if count <= 0 {
+        unsafe {
+            LocalFree(argv.cast());
+        }
         return false;
     }
     let mut args = Vec::new();
@@ -73,6 +83,26 @@ fn permitted(command: &str) -> bool {
         args = tail;
     }
     args == DIFF
+}
+
+pub(crate) fn git_install_root(git_exe: &Path) -> Option<PathBuf> {
+    let parent = git_exe.parent()?;
+    let leaf = parent.file_name().and_then(OsStr::to_str)?;
+    if leaf.eq_ignore_ascii_case("cmd") {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    if leaf.eq_ignore_ascii_case("bin") {
+        let up = parent.parent()?;
+        if up
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case("mingw64") || n.eq_ignore_ascii_case("usr"))
+        {
+            return up.parent().map(Path::to_path_buf);
+        }
+        return Some(up.to_path_buf());
+    }
+    None
 }
 
 fn git_version_resource(image: &Path) -> anyhow::Result<bool> {
@@ -141,13 +171,8 @@ pub(super) fn known_diff(
     })?;
     let image = dunce::canonicalize(std::ffi::OsString::from_wide(&path[..len as usize]))?;
     let git = crate::platform::GitExecutable::resolve()?;
-    let mut trusted = vec![git.0.clone()];
-    if let Some(base) = git
-        .0
-        .parent()
-        .filter(|p| p.ends_with("cmd") || p.ends_with("bin"))
-        .and_then(Path::parent)
-    {
+    let mut trusted = vec![git.path().to_path_buf()];
+    if let Some(base) = git_install_root(git.path()) {
         trusted.extend(
             [
                 "cmd/git.exe",
@@ -168,7 +193,7 @@ pub(super) fn known_diff(
     #[derive(Deserialize)]
     struct Row {
         #[serde(rename = "ExecutablePath")]
-        executable: Option<std::path::PathBuf>,
+        executable: Option<PathBuf>,
         #[serde(rename = "CommandLine")]
         command: Option<String>,
     }
@@ -196,5 +221,21 @@ mod tests {
         ] {
             assert!(!permitted(&command));
         }
+    }
+
+    #[test]
+    fn resolves_git_install_root_across_cmd_bin_and_mingw64() {
+        assert_eq!(
+            git_install_root(Path::new(r"C:\Program Files\Git\CMD\git.exe")),
+            Some(PathBuf::from(r"C:\Program Files\Git"))
+        );
+        assert_eq!(
+            git_install_root(Path::new(r"C:\Program Files\Git\bin\git.exe")),
+            Some(PathBuf::from(r"C:\Program Files\Git"))
+        );
+        assert_eq!(
+            git_install_root(Path::new(r"C:\Program Files\Git\mingw64\BIN\git.exe")),
+            Some(PathBuf::from(r"C:\Program Files\Git"))
+        );
     }
 }

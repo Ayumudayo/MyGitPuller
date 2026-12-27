@@ -1,4 +1,4 @@
-use super::super::{ExitReason, ProcessOutput};
+use super::super::{ExitReason, ProcessOutput, is_git_override_var};
 use super::{Cancellation, check, millis, owned, wide};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -6,7 +6,8 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, Read, Write},
-    mem::{size_of, size_of_val, zeroed},
+    marker::PhantomData,
+    mem::{offset_of, size_of, size_of_val, zeroed},
     os::windows::io::{AsRawHandle, OwnedHandle},
     path::Path,
     ptr, thread,
@@ -36,15 +37,13 @@ fn quote(arg: &str) -> String {
     result
 }
 
-fn environment() -> Result<Vec<u16>> {
+pub(crate) fn build_child_environment_pairs(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> BTreeMap<String, (OsString, OsString)> {
     let mut entries = BTreeMap::new();
-    for (name, value) in std::env::vars_os() {
+    for (name, value) in vars {
         let key = name.to_string_lossy().to_ascii_uppercase();
-        // Git reads repository, config and executable overrides from the environment.
-        // Keep only the switches that opt out of the system config/attributes.
-        if key.starts_with("GIT_")
-            && !matches!(key.as_str(), "GIT_CONFIG_NOSYSTEM" | "GIT_ATTR_NOSYSTEM")
-        {
+        if is_git_override_var(&key) {
             continue;
         }
         entries.insert(key, (name, value));
@@ -52,6 +51,11 @@ fn environment() -> Result<Vec<u16>> {
     for (k, v) in [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")] {
         entries.insert(k.into(), (k.into(), v.into()));
     }
+    entries
+}
+
+fn environment() -> Result<Vec<u16>> {
+    let entries = build_child_environment_pairs(std::env::vars_os());
     let mut block = Vec::new();
     for (_, (mut k, v)) in entries {
         k.push("=");
@@ -62,11 +66,12 @@ fn environment() -> Result<Vec<u16>> {
     Ok(block)
 }
 
-struct Attributes {
+struct Attributes<'a> {
     storage: Vec<usize>,
+    _handles: PhantomData<&'a [HANDLE]>,
 }
-impl Attributes {
-    fn handles(handles: &[HANDLE]) -> Result<Self> {
+impl<'a> Attributes<'a> {
+    fn handles(handles: &'a [HANDLE]) -> Result<Self> {
         let mut bytes = 0;
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes) };
         ensure!(bytes > 0, "Windows did not size the attribute list");
@@ -74,7 +79,10 @@ impl Attributes {
         check(unsafe {
             InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut bytes)
         })?;
-        let mut list = Self { storage };
+        let mut list = Self {
+            storage,
+            _handles: PhantomData,
+        };
         check(unsafe {
             UpdateProcThreadAttribute(
                 list.ptr(),
@@ -92,7 +100,7 @@ impl Attributes {
         self.storage.as_mut_ptr().cast()
     }
 }
-impl Drop for Attributes {
+impl Drop for Attributes<'_> {
     fn drop(&mut self) {
         unsafe { DeleteProcThreadAttributeList(self.ptr()) }
     }
@@ -172,26 +180,38 @@ impl Job {
             }
             buffer.resize(buffer.len() * 2, 0);
         }
-        let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
-        let pids = unsafe {
-            std::slice::from_raw_parts(
-                list.ProcessIdList.as_ptr(),
-                list.NumberOfProcessIdsInList as usize,
-            )
+        let raw = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        let count = unsafe { ptr::addr_of!((*raw).NumberOfProcessIdsInList).read() as usize };
+        let pid_offset = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let available =
+            size_of_val(buffer.as_slice()).saturating_sub(pid_offset) / size_of::<usize>();
+        ensure!(
+            count <= available,
+            "Windows returned truncated job process list"
+        );
+        let pids_ptr = unsafe { ptr::addr_of!((*raw).ProcessIdList).cast::<usize>() };
+        let pids = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(pids_ptr, count) }
         };
         let mut members = vec![];
-        for pid in pids {
+        for &pid in pids {
             let handle = unsafe {
                 OpenProcess(
                     PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                     0,
-                    *pid as u32,
+                    pid as u32,
                 )
             };
-            if handle.is_null()
-                && io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
-            {
-                continue;
+            if handle.is_null() {
+                let err = io::Error::last_os_error().raw_os_error();
+                if matches!(
+                    err,
+                    Some(x) if x == ERROR_INVALID_PARAMETER as i32 || x == ERROR_ACCESS_DENIED as i32
+                ) {
+                    continue;
+                }
             }
             let handle = owned(handle)?;
             let mut belongs = 0;
@@ -236,9 +256,7 @@ pub fn run_process(
     );
     let app = wide(exe.as_os_str())?;
     let dir = wide(cwd.as_os_str())?;
-    let mut line = OsString::from("\"");
-    line.push(exe);
-    line.push("\"");
+    let mut line = OsString::from(quote(&exe.to_string_lossy()));
     for a in args {
         line.push(" ");
         line.push(quote(a));
@@ -284,7 +302,8 @@ pub fn run_process(
     })?;
     let process = owned(pi.hProcess)?;
     let primary = owned(pi.hThread)?;
-    drop((cin, cout, cerr, attrs));
+    drop(attrs);
+    drop((cin, cout, cerr));
     if let Err(e) =
         check(unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process.as_raw_handle()) })
     {
@@ -355,22 +374,43 @@ pub fn run_process(
         })();
         drop(registration);
         drop(job);
-        let until = Instant::now() + Duration::from_secs(2);
+        let grace_until = Instant::now() + Duration::from_secs(2);
+        let abort_until = grace_until + Duration::from_secs(2);
         let mut drained = true;
         while !(out.is_finished() && err.is_finished() && writer.is_finished()) {
-            if Instant::now() >= until {
+            let now = Instant::now();
+            if now >= grace_until {
                 drained = false;
-                for handle in [
-                    out.as_raw_handle(),
-                    err.as_raw_handle(),
-                    writer.as_raw_handle(),
-                ] {
-                    unsafe { CancelSynchronousIo(handle) };
+                if !out.is_finished() {
+                    unsafe { CancelSynchronousIo(out.as_raw_handle()) };
+                }
+                if !err.is_finished() {
+                    unsafe { CancelSynchronousIo(err.as_raw_handle()) };
+                }
+                if !writer.is_finished() {
+                    unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+                }
+                if now >= abort_until {
+                    break;
                 }
             }
             thread::sleep(Duration::from_millis(1));
         }
-        let (stdout, stderr, written) = (join(out), join(err), join(writer));
+        let stdout = if out.is_finished() {
+            join(out)
+        } else {
+            Ok(Vec::new())
+        };
+        let stderr = if err.is_finished() {
+            join(err)
+        } else {
+            Ok(Vec::new())
+        };
+        let written = if writer.is_finished() {
+            join(writer)
+        } else {
+            Ok(())
+        };
         let (reason, tree_exited) = completion?;
         let (stdout, stderr) = (stdout?, stderr?);
         let mut code = 0;
@@ -388,5 +428,65 @@ pub fn run_process(
             reason,
             tree_exited: tree_exited && drained,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_child_environment_pairs_preserves_ssh_and_tls_while_stripping_repo_overrides() {
+        let pairs = build_child_environment_pairs([
+            (
+                OsString::from("GIT_SSH_COMMAND"),
+                OsString::from("ssh -i C:\\key"),
+            ),
+            (
+                OsString::from("GIT_SSL_CAINFO"),
+                OsString::from("C:\\ca.pem"),
+            ),
+            (
+                OsString::from("GIT_DIR"),
+                OsString::from("C:\\hijack\\.git"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_PARAMETERS"),
+                OsString::from("'core.fsmonitor=true'"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("foo.bar"),
+            ),
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("1")),
+            (OsString::from("GCM_INTERACTIVE"), OsString::from("always")),
+        ]);
+        assert_eq!(
+            pairs
+                .get("GIT_SSH_COMMAND")
+                .map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some("ssh -i C:\\key".to_string())
+        );
+        assert_eq!(
+            pairs
+                .get("GIT_SSL_CAINFO")
+                .map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some("C:\\ca.pem".to_string())
+        );
+        assert!(!pairs.contains_key("GIT_DIR"));
+        assert!(!pairs.contains_key("GIT_CONFIG_PARAMETERS"));
+        assert!(!pairs.contains_key("GIT_CONFIG_KEY_0"));
+        assert_eq!(
+            pairs
+                .get("GIT_TERMINAL_PROMPT")
+                .map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            pairs
+                .get("GCM_INTERACTIVE")
+                .map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some("never".to_string())
+        );
     }
 }

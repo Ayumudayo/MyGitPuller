@@ -1,9 +1,15 @@
 [CmdletBinding()]
-param([string]$OutputDirectory, [int]$Jobs = 6)
+param(
+    [string]$OutputDirectory,
+    [ValidateRange(1, 128)]
+    [int]$Jobs = 6
+)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $project 'artifacts\release' }
-$destination = [IO.Path]::GetFullPath($OutputDirectory)
+if (-not $OutputDirectory) {
+    $OutputDirectory = Join-Path $project 'artifacts\release'
+}
+$destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 Push-Location -LiteralPath $project
 try {
     foreach ($package in @('mygitpuller-cli', 'mygitpuller-gui')) {
@@ -17,5 +23,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $metadata.target_directory "release\$name") -Destination (Join-Path $destination $name) -Force
     }
     Copy-Item -LiteralPath (Join-Path $project 'pull.bat') -Destination (Join-Path $destination 'pull.bat') -Force
-    Get-ChildItem -LiteralPath $destination -File | Select-Object Name,Length
-} finally { Pop-Location }
+    Get-ChildItem -LiteralPath $destination -File | Select-Object Name, Length
+} finally {
+    Pop-Location
+}

@@ -1,7 +1,7 @@
 use crate::{
     config::{atomic, save_json},
     path,
-    redact::redact,
+    redact::{redact, redact_json_value},
     sync::RepoResult,
 };
 use anyhow::Result;
@@ -51,7 +51,11 @@ fn cell(s: &str) -> String {
 }
 fn inline(s: &str) -> String {
     let mark = "\x60".repeat(s.split(|c| c != '\x60').map(str::len).max().unwrap_or(0) + 1);
-    format!("{mark}{s}{mark}")
+    if s.starts_with('\x60') || s.ends_with('\x60') {
+        format!("{mark} {s} {mark}")
+    } else {
+        format!("{mark}{s}{mark}")
+    }
 }
 pub fn markdown(r: &Report) -> String {
     let ok = r.results.iter().filter(|r| r.error.is_none()).count();
@@ -59,7 +63,10 @@ pub fn markdown(r: &Report) -> String {
         "# MyGitPuller\n\n## Run Summary\n- Total Repositories: {}\n- Successful Repositories: {ok}\n- Failed Repositories: {}\n- Total New Commits: {}\n- Canceled: {}\n",
         r.total,
         r.results.len() - ok,
-        r.results.iter().map(|x| x.commits.len()).sum::<usize>(),
+        r.results
+            .iter()
+            .map(RepoResult::new_commits_count)
+            .sum::<usize>(),
         r.was_canceled
     );
     for w in &r.warnings {
@@ -75,7 +82,7 @@ pub fn markdown(r: &Report) -> String {
             "\n## {} {}\n- New Commits: {}\n",
             if x.error.is_some() { "❌" } else { "✅" },
             cell(&x.repo.name),
-            x.commits.len()
+            x.new_commits_count()
         )
         .unwrap();
         let log = x
@@ -133,6 +140,22 @@ pub fn history(root: &Path) -> Result<Vec<PathBuf>> {
     paths.sort_by(|a, b| b.cmp(a));
     Ok(paths)
 }
+pub fn json_report(report: &Report) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(report)?;
+    if !report.verbose {
+        for result in value["results"].as_array_mut().into_iter().flatten() {
+            for op in result["operations"].as_array_mut().into_iter().flatten() {
+                if let Some(fields) = op.as_object_mut() {
+                    fields.remove("Stdout");
+                    fields.remove("Stderr");
+                }
+            }
+        }
+    }
+    redact_json_value(&mut value);
+    Ok(value)
+}
+
 pub fn write(root: &Path, r: &mut Report, format: Format, keep: usize) -> Result<()> {
     if r.results.is_empty() || format == Format::None {
         return Ok(());
@@ -150,8 +173,9 @@ pub fn write(root: &Path, r: &mut Report, format: Format, keep: usize) -> Result
     }
     if matches!(format, Format::Json | Format::Both) {
         let latest = root.join("git_update_report.json");
-        save_json(&root.join(format!("{base}.json")), r)?;
-        save_json(&latest, r)?;
+        let value = json_report(r)?;
+        save_json(&root.join(format!("{base}.json")), &value)?;
+        save_json(&latest, &value)?;
         if r.latest.is_none() {
             r.latest = Some(latest)
         }
@@ -186,8 +210,8 @@ pub fn write(root: &Path, r: &mut Report, format: Format, keep: usize) -> Result
     Ok(())
 }
 pub fn telemetry(report: &Report) -> Result<()> {
-    let trace = std::env::var_os("MYGITPULLER_COMMAND_TRACE_PATH");
-    let summary = std::env::var_os("MYGITPULLER_COMMAND_SUMMARY_PATH");
+    let trace = std::env::var_os("MYGITPULLER_COMMAND_TRACE_PATH").filter(|v| !v.is_empty());
+    let summary = std::env::var_os("MYGITPULLER_COMMAND_SUMMARY_PATH").filter(|v| !v.is_empty());
     if trace.is_none() && summary.is_none() {
         return Ok(());
     }
@@ -246,7 +270,7 @@ pub fn csv(report: &Report) -> String {
             field(&r.repo.name),
             field(&r.repo.path.display().to_string()),
             r.diagnostic,
-            r.commits.len(),
+            r.new_commits_count(),
             r.elapsed_ms,
             field(r.error.as_deref().unwrap_or(""))
         )
@@ -258,6 +282,14 @@ pub fn state_history(
     root: &Path,
     repos: &[crate::inventory::Repository],
 ) -> Result<Vec<RepoResult>> {
+    state_history_preserving(root, repos, |_| false)
+}
+
+pub(crate) fn state_history_preserving(
+    root: &Path,
+    repos: &[crate::inventory::Repository],
+    preserve: impl Fn(&Path) -> bool,
+) -> Result<Vec<RepoResult>> {
     let file = crate::config::state_path(root, "run-state.json")?;
     let Some(st) = crate::config::read_json::<serde_json::Value>(&file)? else {
         return Ok(vec![]);
@@ -268,9 +300,11 @@ pub fn state_history(
         let Some(p) = row["path"].as_str() else {
             continue;
         };
-        let Some(repo) = live.get(&path::identity(Path::new(p))) else {
+        let path = Path::new(p);
+        let live_repo = live.get(&path::identity(path));
+        if live_repo.is_none() && !preserve(path) {
             continue;
-        };
+        }
         let mut r = if let Some(detail) = row.get("result") {
             serde_json::from_value(detail.clone())?
         } else {
@@ -279,12 +313,9 @@ pub fn state_history(
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
             if failed {
-                r.error = Some(
-                    row["message"]
-                        .as_str()
-                        .unwrap_or("Previous run failed")
-                        .into(),
-                );
+                r.error = Some(redact(
+                    row["message"].as_str().unwrap_or("Previous run failed"),
+                ));
                 r.diagnostic = crate::sync::Diagnostic::UnknownGitFailure;
             }
             r.historical_commit_count = row["newCommitsCount"]
@@ -321,7 +352,16 @@ pub fn state_history(
                 .collect();
             r
         };
-        r.repo = (*repo).clone();
+        if let Some(repo) = live_repo {
+            r.repo = (*repo).clone();
+        } else {
+            r.repo.path = path.to_owned();
+            if row.get("result").is_none() {
+                r.repo.name = row["name"].as_str().unwrap_or_default().into();
+                r.repo.category = row["category"].as_str().unwrap_or_default().into();
+                r.repo.remote_url = row["remoteUrl"].as_str().map(str::to_owned);
+            }
+        }
         rows.push(r)
     }
     Ok(rows)

@@ -4,12 +4,12 @@ use crate::{
     path,
     platform::{Cancellation, GitExecutable, NamedMutex},
     report::{self, Format, Report},
-    sync::{RepoResult, Selection, sync_one},
+    sync::{DiskGate, RepoResult, Selection, SyncStep, sync_one_internal},
 };
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -17,18 +17,60 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunOptions {
+    pub compute_ahead_behind: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Progress {
     Mode(crate::SyncMode),
+    /// Repositories discovered so far while the library is being walked.
+    Discovering(usize),
     Found(usize),
-    Started(String),
-    Completed(usize, usize, String),
+    Started {
+        path: PathBuf,
+        name: String,
+    },
+    Step {
+        path: PathBuf,
+        name: String,
+        step: SyncStep,
+    },
+    Completed {
+        done: usize,
+        total: usize,
+        result: Box<RepoResult>,
+    },
 }
 pub fn run(
     root: &Path,
     selection: &Selection,
     dry: bool,
     format: Format,
+    cancel: &Cancellation,
+    configure: impl Fn(&mut LibraryConfig) -> Result<()>,
+    progress: impl Fn(Progress) + Sync,
+) -> Result<Report> {
+    run_with_options(
+        root,
+        selection,
+        dry,
+        format,
+        RunOptions::default(),
+        cancel,
+        configure,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_options(
+    root: &Path,
+    selection: &Selection,
+    dry: bool,
+    format: Format,
+    run_opts: RunOptions,
     cancel: &Cancellation,
     configure: impl Fn(&mut LibraryConfig) -> Result<()>,
     progress: impl Fn(Progress) + Sync,
@@ -46,8 +88,30 @@ pub fn run(
     configure(&mut conf)?;
     conf.default_options.validate()?;
     progress(Progress::Mode(conf.default_options.sync_mode()));
-    let mut inv = Inventory::scan(&root, &conf.excluded_paths, false, cancel)?;
-    let history = match report::state_history(&root, &inv.repos) {
+    let mut scan_exclusions = conf.excluded_paths.clone();
+    scan_exclusions.extend(selection.extra_excludes.iter().cloned());
+    let scan_exclusions = path::exclusions(&scan_exclusions)?;
+    let mut inv = Inventory::scan_with_progress(&root, &scan_exclusions, false, cancel, &|p| {
+        if let crate::inventory::ScanProgress::Discovered(n) = p {
+            progress(Progress::Discovering(n));
+        }
+    })?;
+    let temporary: Vec<_> = path::exclusions(&selection.extra_excludes)?
+        .iter()
+        .map(|p| root.join(p))
+        .collect();
+    let permanent: Vec<_> = conf.excluded_paths.iter().map(|p| root.join(p)).collect();
+    let temporarily_skipped = |repo: &Path| {
+        let overlaps = |rule: &PathBuf| {
+            path::starts_with_identity(repo, rule) || path::starts_with_identity(rule, repo)
+        };
+        !temporary.is_empty()
+            && path::strip_identity_prefix(repo, &root)
+                .is_some_and(|rel| !rel.as_os_str().is_empty())
+            && temporary.iter().any(overlaps)
+            && !permanent.iter().any(overlaps)
+    };
+    let history = match report::state_history_preserving(&root, &inv.repos, temporarily_skipped) {
         Ok(rows) => rows,
         Err(error) if !selection.retry_failed => {
             inv.warnings.push(error.to_string());
@@ -56,6 +120,25 @@ pub fn run(
         Err(error) => return Err(error),
     };
     let selected = selection.select(&inv.repos, &history)?;
+    let hdd = crate::platform::has_seek_penalty(&root) == Some(true);
+    let configured_workers = conf.default_options.max_degree_of_parallelism.max(1) as usize;
+    let effective_workers = if hdd {
+        configured_workers.min(4)
+    } else {
+        configured_workers
+    };
+    let run_started = std::time::Instant::now();
+    tracing::info!(
+        root = %root.display(),
+        mode = ?conf.default_options.sync_mode(),
+        selected = selected.len(),
+        dry_run = dry,
+        configured_workers,
+        effective_workers,
+        hdd,
+        retry_failed = selection.retry_failed,
+        "sync run started"
+    );
     progress(Progress::Found(selected.len()));
     let mut report = Report {
         total: selected.len(),
@@ -67,18 +150,21 @@ pub fn run(
         report.warnings = inv.warnings;
         let options = &conf.default_options;
         let mut steps = vec![if options.sync_mode() == crate::SyncMode::ForceMirror {
-            crate::git::FETCH.join(" ")
+            "ls-remote --symref (resolve remote HEAD and advertised refs); fetch branches and reconcile remote tags".into()
         } else {
             "fetch --all --recurse-submodules=no".into()
         }];
         match options.sync_mode() {
             crate::SyncMode::ForceMirror => {
-                steps.push("verify refs/remotes/origin/HEAD".into());
-                if options.clean_untracked {
-                    steps.push("clean -fdx".into());
+                steps.push("verify fetched default branch against advertised HEAD".into());
+                if !options.clean_untracked {
+                    steps.push("check untracked and ignored paths against the target tree".into());
                 }
-                steps.push("checkout -f -B <default branch> <remote ref> --".into());
-                steps.push("reset --hard <remote ref> --".into());
+                steps.push(
+                    "checkout -f -B <default branch> --no-recurse-submodules <remote ref> --"
+                        .into(),
+                );
+                steps.push("reset --hard --no-recurse-submodules <remote ref> --".into());
                 if options.clean_untracked {
                     steps.push("clean -fdx".into());
                 }
@@ -96,20 +182,19 @@ pub fn run(
             if options.sync_mode() != crate::SyncMode::FetchOnly
                 && r.path.join(".gitmodules").try_exists()?
             {
-                messages.push("submodule sync --recursive".into());
-                messages.push(format!(
-                    "submodule update --recursive{}{}",
-                    if options.init_missing_submodules {
-                        " --init"
-                    } else {
-                        ""
-                    },
-                    if options.sync_mode() == crate::SyncMode::ForceMirror {
-                        " --force"
-                    } else {
-                        ""
-                    }
-                ));
+                if options.sync_mode() == crate::SyncMode::ForceMirror {
+                    messages.push("submodule sync --recursive".into());
+                    messages.push(format!(
+                        "submodule update --recursive{} --force",
+                        if options.init_missing_submodules {
+                            " --init"
+                        } else {
+                            ""
+                        }
+                    ));
+                } else {
+                    messages.push("submodule update --recursive".into());
+                }
                 messages.push(
                     "fetch initialized submodule remotes and inspect recursive status".into(),
                 );
@@ -130,6 +215,11 @@ pub fn run(
     }
     let exe = GitExecutable::resolve()?;
     let started = chrono::Utc::now();
+    let library_total = inv.repos.len()
+        + history
+            .iter()
+            .filter(|row| temporarily_skipped(&row.repo.path))
+            .count();
     let mut merged: BTreeMap<_, _> = history
         .into_iter()
         .map(|r| (path::identity(&r.repo.path), r))
@@ -137,7 +227,7 @@ pub fn run(
     let checkpoint = |rows: &BTreeMap<String, RepoResult>, status: &str, latest: Option<&Path>| {
         report::save_state(
             &root,
-            inv.repos.len(),
+            library_total,
             &rows.values().cloned().collect::<Vec<_>>(),
             status,
             started,
@@ -146,6 +236,7 @@ pub fn run(
     };
     checkpoint(&merged, "running", None)?;
     let next = AtomicUsize::new(0);
+    let disk_gate = hdd.then(|| DiskGate::new(2));
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let repos = &selected;
@@ -154,15 +245,35 @@ pub fn run(
         let next = &next;
         let progress = &progress;
         let root = &root;
-        for _ in 0..selected.len().min(opts.max_degree_of_parallelism as usize) {
+        let disk_gate = disk_gate.as_ref();
+        let compute_ahead_behind = run_opts.compute_ahead_behind;
+        for _ in 0..selected.len().min(effective_workers) {
             let tx = tx.clone();
             scope.spawn(move || {
                 while !cancel.is_canceled() {
                     let Some(repo) = repos.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    progress(Progress::Started(repo.name.clone()));
-                    let result = sync_one(root, repo, opts, exe, cancel);
+                    progress(Progress::Started {
+                        path: repo.path.clone(),
+                        name: repo.name.clone(),
+                    });
+                    let result = sync_one_internal(
+                        root,
+                        repo,
+                        opts,
+                        exe,
+                        cancel,
+                        disk_gate,
+                        compute_ahead_behind,
+                        &|step| {
+                            progress(Progress::Step {
+                                path: repo.path.clone(),
+                                name: repo.name.clone(),
+                                step,
+                            });
+                        },
+                    );
                     if tx.send(result).is_err() {
                         break;
                     }
@@ -172,14 +283,44 @@ pub fn run(
         drop(tx);
         let mut last = std::time::Instant::now();
         for row in rx {
+            if let Some(err) = &row.error {
+                tracing::error!(
+                    repo = %row.repo.name,
+                    path = %row.repo.path.display(),
+                    diagnostic = ?row.diagnostic,
+                    elapsed_ms = row.elapsed_ms,
+                    error = %err,
+                    "repository sync failed"
+                );
+            } else if matches!(
+                row.diagnostic,
+                crate::sync::Diagnostic::Warning
+                    | crate::sync::Diagnostic::StaleLockRemoved
+                    | crate::sync::Diagnostic::Canceled
+            ) {
+                tracing::warn!(
+                    repo = %row.repo.name,
+                    diagnostic = ?row.diagnostic,
+                    elapsed_ms = row.elapsed_ms,
+                    "repository sync finished with warning"
+                );
+            } else {
+                tracing::debug!(
+                    repo = %row.repo.name,
+                    diagnostic = ?row.diagnostic,
+                    new_commits = row.new_commits_count(),
+                    elapsed_ms = row.elapsed_ms,
+                    "repository sync completed"
+                );
+            }
             merged.insert(path::identity(&row.repo.path), row.clone());
-            report.results.push(row);
+            report.results.push(row.clone());
             let done = report.results.len();
-            progress(Progress::Completed(
+            progress(Progress::Completed {
                 done,
-                report.total,
-                report.results[done - 1].repo.name.clone(),
-            ));
+                total: report.total,
+                result: Box::new(row),
+            });
             if last.elapsed() > Duration::from_secs(2) {
                 if let Err(e) = checkpoint(&merged, "running", None) {
                     cancel.cancel();
@@ -192,20 +333,38 @@ pub fn run(
     })?;
     report.was_canceled = cancel.is_canceled();
     report.results.sort_by_key(|r| path::identity(&r.repo.path));
-    report::telemetry(&report)?;
-    report::write(
+    let telemetry = report::telemetry(&report);
+    let written = report::write(
         &root,
         &mut report,
         format,
         conf.default_options.keep_reports,
-    )?;
+    );
     let status = if report.was_canceled {
         "canceled"
-    } else if report.results.iter().any(|x| x.error.is_some()) {
+    } else if merged.values().any(|x| x.error.is_some()) {
         "failed"
     } else {
         "completed"
     };
     checkpoint(&merged, status, report.latest.as_deref())?;
+    written?;
+    telemetry?;
+    let failed = report.results.iter().filter(|x| x.error.is_some()).count();
+    let updated = report
+        .results
+        .iter()
+        .filter(|x| x.error.is_none() && x.new_commits_count() > 0)
+        .count();
+    tracing::info!(
+        root = %root.display(),
+        total = report.total,
+        succeeded = report.results.len().saturating_sub(failed),
+        updated,
+        failed,
+        canceled = report.was_canceled,
+        elapsed_ms = run_started.elapsed().as_millis() as u64,
+        "sync run completed"
+    );
     Ok(report)
 }

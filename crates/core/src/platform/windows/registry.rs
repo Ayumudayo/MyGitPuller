@@ -52,41 +52,51 @@ pub fn register(
 }
 pub fn proven_unrelated(pid: u32, admin: &Path, git_exe: bool) -> Result<bool> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null()
-        && io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
-    {
-        return Ok(true);
+    if h.is_null() {
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(true);
+        }
+        if err == Some(ERROR_ACCESS_DENIED as i32) {
+            return Ok(false);
+        }
     }
     let handle = owned(h)?;
     let started = creation(&handle)?;
-    let registry = ACTIVE.lock().unwrap();
-    for ((_, birth), tracked) in registry.iter() {
-        if started < *birth {
-            continue;
+    let matched_cwd = {
+        let registry = ACTIVE.lock().unwrap();
+        let mut found = None;
+        for ((_, birth), tracked) in registry.iter() {
+            if started < *birth {
+                continue;
+            }
+            let mut member = 0;
+            check(unsafe {
+                IsProcessInJob(
+                    handle.as_raw_handle(),
+                    tracked.job.as_raw_handle(),
+                    &mut member,
+                )
+            })?;
+            if member != 0 {
+                found = Some(tracked.cwd.clone());
+                break;
+            }
         }
-        let mut member = 0;
-        check(unsafe {
-            IsProcessInJob(
-                handle.as_raw_handle(),
-                tracked.job.as_raw_handle(),
-                &mut member,
-            )
-        })?;
-        if member == 0 {
-            continue;
-        }
+        found
+    };
+    if let Some(cwd) = matched_cwd {
         // Job membership proves identity even across PID reuse and equal creation ticks.
         // A non-repository cwd (e.g. clone) has no proven isolation from this checkout.
-        let Ok(repo) = gix::open(&tracked.cwd) else {
+        let Ok(repo) = gix::open(&cwd) else {
             return Ok(false);
         };
         let common = dunce::canonicalize(repo.common_dir())?;
         let admin = dunce::canonicalize(admin)?;
         return Ok(!common.starts_with(&admin)
             && !admin.starts_with(&common)
-            && !admin.starts_with(&tracked.cwd));
+            && !admin.starts_with(&cwd));
     }
-    drop(registry);
     if git_exe {
         super::readonly::known_diff(pid, &handle)
     } else {
