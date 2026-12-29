@@ -9,8 +9,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     path::Path,
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
@@ -67,6 +69,37 @@ fn acquire_disk<'a>(
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KeptFiles {
+    pub modified: usize,
+    pub ignored: usize,
+    pub untracked: usize,
+    pub unpushed_commits: usize,
+    /// First 50 display paths (prefixed with submodule rel path when inside a submodule).
+    pub files: Vec<String>,
+    /// SHA-256 hex digest of the complete sorted file list + unpushed_commits count.
+    pub hash: String,
+}
+impl KeptFiles {
+    pub fn is_empty(&self) -> bool {
+        self.modified == 0 && self.ignored == 0 && self.untracked == 0 && self.unpushed_commits == 0
+    }
+    pub fn total_files(&self) -> usize {
+        self.modified + self.ignored + self.untracked
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CleanPolicy {
+    #[default]
+    Wipe,
+    KeepUnlessApproved {
+        /// `path::identity(&repo_path)` -> approved `KeptFiles.hash`.
+        approved: BTreeMap<String, String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RepoResult {
@@ -81,6 +114,8 @@ pub struct RepoResult {
     pub commits: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub historical_commit_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<KeptFiles>,
     pub operations: Vec<crate::git::Operation>,
 }
 impl RepoResult {
@@ -700,10 +735,204 @@ fn submodules(git: &mut Git<'_>, mode: SyncMode, disk_gate: Option<&DiskGate>) -
     let dir = git.cwd.to_path_buf();
     submodules_recursive(git, &dir, mode, disk_gate, 0, &mut visited)
 }
+fn parse_status_z(output: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut parts = output.split_terminator('\0');
+    while let Some(entry) = parts.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (bytes[0], bytes[1]);
+        let path = &entry[3..];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _orig = parts.next();
+        }
+        if !path.is_empty() {
+            files.push(path.to_owned());
+        }
+    }
+    files
+}
+
+fn parse_clean_dry_run(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(path) = trimmed.strip_prefix("Would remove ")
+            && !path.is_empty()
+        {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct KeptScan {
+    visited: BTreeSet<String>,
+    modified: BTreeSet<String>,
+    ignored: BTreeSet<String>,
+    untracked: BTreeSet<String>,
+}
+
+fn inspect_kept_recursive(
+    git: &mut Git<'_>,
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    scan: &mut KeptScan,
+) -> Result<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let canonical = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !scan.visited.insert(crate::path::identity(&canonical)) {
+        return Ok(());
+    }
+
+    let status = git.command_check_stdout(
+        dir,
+        "worktree-check",
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+        ],
+        &[],
+    )?;
+    for p in parse_status_z(&status) {
+        scan.modified.insert(format!("{prefix}{p}"));
+    }
+
+    if git.options.clean_untracked {
+        let all_clean = git.command_check_stdout(dir, "worktree-check", &["clean", "-ndx"], &[])?;
+        let ign_clean = git.command_check_stdout(dir, "worktree-check", &["clean", "-ndX"], &[])?;
+        let ign_set: BTreeSet<String> = parse_clean_dry_run(&ign_clean).into_iter().collect();
+        for p in &ign_set {
+            scan.ignored.insert(format!("{prefix}{p}"));
+        }
+        for p in parse_clean_dry_run(&all_clean) {
+            if !ign_set.contains(&p) {
+                scan.untracked.insert(format!("{prefix}{p}"));
+            }
+        }
+    }
+
+    if !dir.join(".gitmodules").try_exists()? {
+        return Ok(());
+    }
+    let has_head = gix::open(dir)?.head_id().is_ok();
+    if !has_head {
+        return Ok(());
+    }
+    let tree =
+        git.command_check_stdout(dir, "worktree-check", &["ls-tree", "-r", "-z", "HEAD"], &[])?;
+    let mut gitlinks = Vec::new();
+    for entry in tree.split_terminator('\0') {
+        let (header, name) = entry.split_once('\t').context("Invalid Git tree entry")?;
+        if header.starts_with("160000 commit ") {
+            gitlinks.push(name.to_owned());
+        }
+    }
+    for rel in gitlinks {
+        git.cancel.check()?;
+        let sub_dir = crate::path::below(dir, Path::new(&rel))?;
+        if !sub_dir.join(".git").try_exists()? {
+            continue;
+        }
+        let sub_prefix = format!("{prefix}{rel}/");
+        inspect_kept_recursive(git, &sub_dir, &sub_prefix, depth + 1, scan)?;
+    }
+    Ok(())
+}
+
+fn inspect_kept_files(
+    git: &mut Git<'_>,
+    repo: &gix::Repository,
+    before: &BTreeMap<String, Branch>,
+) -> Result<KeptFiles> {
+    let mut scan = KeptScan::default();
+    let root_dir = git.cwd.to_path_buf();
+    inspect_kept_recursive(git, &root_dir, "", 0, &mut scan)?;
+
+    let has_head = repo.head_id().is_ok();
+    let unpushed_commits = if has_head || git.options.sync_all_branches {
+        let mut args = vec!["rev-list", "--count"];
+        if has_head {
+            args.push("HEAD");
+        }
+        if git.options.sync_all_branches {
+            args.push("--branches");
+        }
+        let before_oids: BTreeSet<&str> = before.values().map(|b| b.oid.as_str()).collect();
+        let mut stdin = String::new();
+        if !before_oids.is_empty() {
+            // `--not` does not apply to `--stdin` entries in Git, so prefix each OID with `^`.
+            for oid in &before_oids {
+                let _ = writeln!(stdin, "^{oid}");
+            }
+            args.push("--stdin");
+        }
+        args.extend(["--not", "--remotes"]);
+        let out = git.command_check_stdout(git.cwd, "worktree-check", &args, stdin.as_bytes())?;
+        out.trim()
+            .parse::<usize>()
+            .with_context(|| format!("Invalid git rev-list --count output: {:?}", out.trim()))?
+    } else {
+        0
+    };
+
+    let mut hasher = Sha256::new();
+    for p in &scan.modified {
+        hasher.update(b"M:");
+        hasher.update(p.as_bytes());
+        hasher.update(b"\n");
+    }
+    for p in &scan.ignored {
+        hasher.update(b"I:");
+        hasher.update(p.as_bytes());
+        hasher.update(b"\n");
+    }
+    for p in &scan.untracked {
+        hasher.update(b"U:");
+        hasher.update(p.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.update(format!("C:{unpushed_commits}\n").as_bytes());
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hash, "{b:02x}");
+    }
+
+    let files = scan
+        .modified
+        .iter()
+        .chain(scan.ignored.iter())
+        .chain(scan.untracked.iter())
+        .take(50)
+        .cloned()
+        .collect();
+
+    Ok(KeptFiles {
+        modified: scan.modified.len(),
+        ignored: scan.ignored.len(),
+        untracked: scan.untracked.len(),
+        unpushed_commits,
+        files,
+        hash,
+    })
+}
+
 fn synchronize(
     git: &mut Git<'_>,
     root: &Path,
     committed: &mut Vec<String>,
+    kept_out: &mut Option<KeptFiles>,
+    clean_policy: &CleanPolicy,
     disk_gate: Option<&DiskGate>,
     on_step: &(dyn Fn(SyncStep) + Sync),
 ) -> Result<()> {
@@ -787,6 +1016,18 @@ fn synchronize(
             {
                 git.command("ref-snapshot", &["symbolic-ref", &head_ref, &target])?;
             }
+            if let CleanPolicy::KeepUnlessApproved { approved } = clean_policy {
+                let _disk = acquire_disk(disk_gate, git.cancel)?;
+                let kept = inspect_kept_files(git, &repo, &before)?;
+                if !kept.is_empty()
+                    && approved.get(&crate::path::identity(git.cwd)) != Some(&kept.hash)
+                {
+                    *kept_out = Some(kept);
+                    git.messages
+                        .push("Kept local files before force mirror".into());
+                    return Ok(());
+                }
+            }
             if !git.options.clean_untracked {
                 protect_untracked(git, git.cwd, &target)?;
             }
@@ -864,7 +1105,17 @@ pub fn sync_one_with_progress(
     cancel: &Cancellation,
     on_step: &(dyn Fn(SyncStep) + Sync),
 ) -> RepoResult {
-    sync_one_internal(root, repo, options, exe, cancel, None, false, on_step)
+    sync_one_internal(
+        root,
+        repo,
+        options,
+        exe,
+        cancel,
+        None,
+        false,
+        &CleanPolicy::Wipe,
+        on_step,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -876,6 +1127,7 @@ pub(crate) fn sync_one_internal(
     cancel: &Cancellation,
     disk_gate: Option<&DiskGate>,
     compute_ahead_behind: bool,
+    clean_policy: &CleanPolicy,
     on_step: &(dyn Fn(SyncStep) + Sync),
 ) -> RepoResult {
     let mut result = RepoResult {
@@ -885,9 +1137,17 @@ pub(crate) fn sync_one_internal(
     };
     let start = Instant::now();
     let mut git = Git::new(exe, &repo.path, options, cancel);
-    result.error = synchronize(&mut git, root, &mut result.commits, disk_gate, on_step)
-        .err()
-        .map(|e| redact(&format!("{e:#}")));
+    result.error = synchronize(
+        &mut git,
+        root,
+        &mut result.commits,
+        &mut result.kept,
+        clean_policy,
+        disk_gate,
+        on_step,
+    )
+    .err()
+    .map(|e| redact(&format!("{e:#}")));
     if !cancel.is_canceled()
         && let Ok(fresh) = crate::inventory::Inventory::inspect_single(
             root,
@@ -1140,5 +1400,139 @@ mod unit_tests {
             Diagnostic::RemoteNotFoundOrNoAccess
         );
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn parse_status_z_handles_renames_copies_and_utf8_paths() {
+        let raw = "R  new_name.rs\0old_name.rs\0C  copy.rs\0src.rs\0 M 한글.txt\0MM both.txt\0";
+        assert_eq!(
+            parse_status_z(raw),
+            vec!["new_name.rs", "copy.rs", "한글.txt", "both.txt"]
+        );
+    }
+
+    #[test]
+    fn parse_clean_dry_run_strips_prefix_and_ignores_other_lines() {
+        let raw = "Would remove .env\r\nSkipping repository nested/\nWould remove 한글.txt\n";
+        assert_eq!(parse_clean_dry_run(raw), vec![".env", "한글.txt"]);
+    }
+
+    #[test]
+    fn kept_check_command_failure_returns_err_without_wiping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FailOnClean {
+            inner: GitExecutable,
+            saw_reset_or_clean_force: AtomicBool,
+        }
+        impl ProcessLauncher for FailOnClean {
+            fn execute(
+                &self,
+                cwd: &Path,
+                args: &[String],
+                input: &[u8],
+                timeout: std::time::Duration,
+                cancel: &Cancellation,
+            ) -> Result<ProcessOutput> {
+                if args.iter().any(|a| a == "reset" || a == "-fdx") {
+                    self.saw_reset_or_clean_force.store(true, Ordering::SeqCst);
+                }
+                self.inner.execute(cwd, args, input, timeout, cancel)
+            }
+            fn execute_c_locale(
+                &self,
+                cwd: &Path,
+                args: &[String],
+                input: &[u8],
+                timeout: std::time::Duration,
+                cancel: &Cancellation,
+            ) -> Result<ProcessOutput> {
+                if args.windows(2).any(|w| w[0] == "clean" && w[1] == "-ndx") {
+                    return Ok(ProcessOutput {
+                        stdout: Vec::new(),
+                        stderr: b"fatal: simulated clean inspection error".to_vec(),
+                        code: 128,
+                        reason: ExitReason::Completed,
+                        tree_exited: true,
+                    });
+                }
+                self.inner
+                    .execute_c_locale(cwd, args, input, timeout, cancel)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let origin = temp.path().join("origin.git");
+        let seed = temp.path().join("seed");
+        std::fs::create_dir(&root).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args([
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "core.hooksPath=NUL",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(
+            temp.path(),
+            &["init", "--bare", "-b", "main", origin.to_str().unwrap()],
+        );
+        run_git(temp.path(), &["init", "-b", "main", seed.to_str().unwrap()]);
+        std::fs::write(seed.join("tracked"), "v1").unwrap();
+        run_git(&seed, &["add", "tracked"]);
+        run_git(&seed, &["commit", "-m", "init"]);
+        run_git(
+            &seed,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run_git(&seed, &["push", "origin", "main"]);
+        let repo_dir = root.join("repo");
+        run_git(
+            &root,
+            &[
+                "clone",
+                origin.to_str().unwrap(),
+                repo_dir.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(repo_dir.join("keep.txt"), "do not delete").unwrap();
+
+        let launcher = FailOnClean {
+            inner: GitExecutable::resolve().unwrap(),
+            saw_reset_or_clean_force: AtomicBool::new(false),
+        };
+        let opts = Options::default();
+        let cancel = Cancellation::new().unwrap();
+        let mut git = Git::new(&launcher, &repo_dir, &opts, &cancel);
+        let mut committed = Vec::new();
+        let mut kept_out = None;
+        let policy = CleanPolicy::KeepUnlessApproved {
+            approved: BTreeMap::new(),
+        };
+        let res = synchronize(
+            &mut git,
+            &root,
+            &mut committed,
+            &mut kept_out,
+            &policy,
+            None,
+            &|_| {},
+        );
+        assert!(res.is_err());
+        assert!(!launcher.saw_reset_or_clean_force.load(Ordering::SeqCst));
+        assert!(repo_dir.join("keep.txt").exists());
+        assert!(kept_out.is_none());
     }
 }

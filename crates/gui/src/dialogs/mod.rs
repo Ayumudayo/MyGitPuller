@@ -193,6 +193,7 @@ struct Draft {
     ok: String,
     locale: Locale,
     danger: bool,
+    high_contrast: bool,
 }
 
 impl Draft {
@@ -256,7 +257,7 @@ impl Draft {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(f.label.clone()),
                     );
                 if let Some(help) = &f.help {
@@ -313,7 +314,7 @@ impl Draft {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(f.label.clone()),
                     );
                 if let Some(help) = &f.help {
@@ -344,7 +345,7 @@ impl Draft {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(f.label.clone()),
                     )
                     .child(Input::new(st).id(("draft-field", i)).disabled(disabled));
@@ -370,7 +371,7 @@ impl Draft {
                 field = field.child(
                     div()
                         .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(f.label.clone()),
                 );
                 let mut opts = div().flex().flex_wrap().gap_1();
@@ -397,7 +398,7 @@ impl Draft {
                 field = field.child(
                     div()
                         .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(f.label.clone()),
                 );
                 let mut list = div()
@@ -447,7 +448,7 @@ impl Draft {
             };
             if let Some((text, is_warn)) = dyn_help(&current) {
                 if is_warn {
-                    let p = crate::theme::palette(cx.theme().is_dark(), false);
+                    let p = crate::theme::palette(cx.theme().is_dark(), self.high_contrast);
                     field = field.child(
                         div()
                             .px_2()
@@ -517,7 +518,7 @@ impl Render for Draft {
             }
             body.into_any_element()
         } else {
-            let p = crate::theme::palette(cx.theme().is_dark(), false);
+            let p = crate::theme::palette(cx.theme().is_dark(), self.high_contrast);
             let mut nav = div()
                 .track_focus(&self.nav_focus)
                 .w(px(196.))
@@ -888,6 +889,7 @@ impl AppStore {
         }
         let owner = cx.weak_entity();
         let locale = self.locale;
+        let high_contrast = theme::high_contrast(self.settings.theme.as_deref());
         let ok = ok.to_owned();
         let title = title.to_owned();
         let first_text_input = std::cell::RefCell::new(None);
@@ -934,6 +936,7 @@ impl AppStore {
                 ok,
                 locale,
                 danger,
+                high_contrast,
             };
             draft.recompute_preview(cx);
             draft
@@ -984,33 +987,72 @@ impl AppStore {
         )
     }
 
-    /// One-time confirmation before the first destructive force-mirror run.
-    pub fn confirm_force_mirror(
+    /// Pre-wipe review dialog shown after a sync stops repositories with local
+    /// files or unpushed commits that force mirror would delete (SPEC §10).
+    pub fn kept_files_dialog(
         &mut self,
-        selection: Selection,
-        retry: bool,
+        repo_paths: Vec<PathBuf>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let l = self.locale;
-        self.form(
-            FormAction {
-                title: l.text(Text::ForceMirrorConfirmTitle),
-                ok: l.text(Text::Sync),
-                danger: true,
-            },
-            vec![],
-            Some(Rc::new(move |_| {
-                l.text(Text::ForceMirrorConfirmBody).into()
-            })),
-            Rc::new(move |_, s, w, cx| {
-                s.settings.force_mirror_acknowledged = true;
-                s.persist_window(w, cx);
-                s.sync(selection.clone(), false, retry, w, cx)
-            }),
-            w,
-            cx,
-        )
+        if w.has_active_dialog(cx) {
+            return;
+        }
+        let Some(data) = &self.loaded else {
+            return;
+        };
+        let requested: BTreeSet<String> = repo_paths
+            .iter()
+            .map(|p| mygitpuller_core::path::identity(p))
+            .collect();
+        let total_repos = data.inventory.repos.len();
+        let mut items: Vec<KeptRepoItem> = Vec::new();
+        for res in &data.history {
+            let id = mygitpuller_core::path::identity(&res.repo.path);
+            if !requested.contains(&id) {
+                continue;
+            }
+            if let Some(kept) = &res.kept
+                && !kept.is_empty()
+            {
+                items.push(KeptRepoItem {
+                    id,
+                    path: res.repo.path.clone(),
+                    name: res.repo.name.clone(),
+                    kept: kept.clone(),
+                    wipe: false,
+                });
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        items.sort_by_key(|a| a.name.to_lowercase());
+        let other_done = total_repos.saturating_sub(items.len());
+        let owner = cx.weak_entity();
+        let locale = self.locale;
+        let high = theme::high_contrast(self.settings.theme.as_deref());
+        let keep_all_focus = cx.focus_handle();
+        let view_focus = keep_all_focus.clone();
+        let view = cx.new(|_| KeptFilesDialogView {
+            owner,
+            locale,
+            high,
+            other_done,
+            items,
+            keep_all_focus: view_focus,
+        });
+        w.open_dialog(cx, move |d, w, _| {
+            let max_w = (w.viewport_size().width - px(48.)).max(px(400.));
+            d.width(px(720.).min(max_w))
+                .close_button(false)
+                .keyboard(true)
+                .overlay_closable(true)
+                .child(view.clone())
+                // Enter and Esc act as "Keep all" (close without syncing).
+                .on_ok(|_, _, _| true)
+        });
+        w.focus(&keep_all_focus, cx);
     }
 
     pub fn root_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1055,5 +1097,354 @@ impl AppStore {
             w,
             cx,
         )
+    }
+}
+
+struct KeptRepoItem {
+    id: String,
+    path: PathBuf,
+    name: String,
+    kept: mygitpuller_core::sync::KeptFiles,
+    wipe: bool,
+}
+
+pub(crate) fn kept_summary(l: Locale, k: &mygitpuller_core::sync::KeptFiles) -> String {
+    let mut parts = Vec::new();
+    if k.modified > 0 {
+        parts.push(l.modified_files_n(k.modified));
+    }
+    if k.ignored > 0 {
+        parts.push(l.ignored_files_n(k.ignored));
+    }
+    if k.untracked > 0 {
+        parts.push(l.untracked_files_n(k.untracked));
+    }
+    if k.unpushed_commits > 0 {
+        parts.push(l.unpushed_commits_n(k.unpushed_commits));
+    }
+    parts.join(", ")
+}
+
+struct KeptFilesDialogView {
+    owner: WeakEntity<AppStore>,
+    locale: Locale,
+    high: bool,
+    other_done: usize,
+    items: Vec<KeptRepoItem>,
+    keep_all_focus: FocusHandle,
+}
+
+impl KeptFilesDialogView {
+    fn submit_wipe(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut sel = Selection::default();
+        let mut approved = std::collections::BTreeMap::new();
+        for item in &self.items {
+            if item.wipe {
+                sel.repositories.insert(item.path.display().to_string());
+                approved.insert(item.id.clone(), item.kept.hash.clone());
+            }
+        }
+        if sel.repositories.is_empty() {
+            return;
+        }
+        let owner = self.owner.clone();
+        w.close_dialog(cx);
+        let _ = owner.update(cx, |s, cx| {
+            if let Err(e) = s.sync_with_approvals(sel, approved, false, false, w, cx) {
+                s.show_error(&e);
+            }
+        });
+    }
+
+    fn preview_files(&self, k: &mygitpuller_core::sync::KeptFiles) -> String {
+        let total = k.total_files();
+        if k.files.is_empty() {
+            return String::new();
+        }
+        let first = k.files[0].clone();
+        if k.files.len() == 1 {
+            let extra = total.saturating_sub(1);
+            if extra > 0 {
+                format!("{first} {}", self.locale.and_n_more_compact(extra))
+            } else {
+                first
+            }
+        } else {
+            let second = &k.files[1];
+            let extra = total.max(k.files.len()).saturating_sub(2);
+            if extra > 0 {
+                format!(
+                    "{first}\n{second} {}",
+                    self.locale.and_n_more_compact(extra)
+                )
+            } else {
+                format!("{first}\n{second}")
+            }
+        }
+    }
+}
+
+impl Render for KeptFilesDialogView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let l = self.locale;
+        let p = theme::palette(cx.theme().is_dark(), self.high);
+        let max_list_h = (w.viewport_size().height - px(260.)).max(px(140.));
+        let wipe_count = self.items.iter().filter(|item| item.wipe).count();
+
+        let mut list = div()
+            .id("kept-files-list")
+            .max_h(max_list_h)
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col();
+
+        for (i, item) in self.items.iter().enumerate() {
+            let on = item.wipe;
+            let files_preview = self.preview_files(&item.kept);
+            let summary = kept_summary(l, &item.kept);
+
+            let keep_btn = div()
+                .id(("kept-keep", i))
+                .test_support()
+                .role(gpui_kit::accesskit::Role::Button)
+                .tab_stop(true)
+                .h(px(36.))
+                .px(px(14.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(if on {
+                    gpui_kit::transparent_black()
+                } else {
+                    rgb(p.fg).into()
+                })
+                .text_color(rgb(if on { p.fg_2 } else { p.bg }))
+                .hover(|s| if on { s.bg(rgb(p.hover)) } else { s })
+                .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.items[i].wipe = false;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        v.items[i].wipe = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(l.text(Text::Keep));
+
+            let wipe_btn = div()
+                .id(("kept-wipe-opt", i))
+                .test_support()
+                .role(gpui_kit::accesskit::Role::Button)
+                .tab_stop(true)
+                .h(px(36.))
+                .px(px(14.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .bg(if on {
+                    rgb(p.bad).into()
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_color(rgb(if on { p.on_bad } else { p.fg_2 }))
+                .hover(|s| if on { s } else { s.bg(rgb(p.hover)) })
+                .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.items[i].wipe = true;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |v, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        v.items[i].wipe = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(l.text(Text::DeleteAndMirror));
+
+            let toggle = div()
+                .flex_shrink_0()
+                .flex()
+                .gap(px(4.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .bg(rgb(p.code))
+                .when(p.is_high_contrast, |d| {
+                    d.border_1().border_color(rgb(p.line_strong))
+                })
+                .child(keep_btn)
+                .child(wipe_btn);
+
+            let mut left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.fg))
+                        .truncate()
+                        .child(item.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(rgb(p.warn_fg))
+                        .child(summary),
+                );
+            if !files_preview.is_empty() {
+                left = left.child(
+                    div()
+                        .mt(px(4.))
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.5))
+                        .line_height(px(20.))
+                        .text_color(rgb(p.muted))
+                        .child(files_preview),
+                );
+            }
+
+            list = list.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(20.))
+                    .py(px(16.))
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .child(left)
+                    .child(toggle),
+            );
+        }
+
+        let note = if wipe_count == 0 {
+            l.text(Text::NoFilesWillBeDeleted).to_owned()
+        } else {
+            l.files_cannot_be_recovered(wipe_count)
+        };
+        let go_label = if wipe_count == 0 {
+            l.text(Text::DeleteAndMirror).to_owned()
+        } else {
+            l.delete_and_mirror_n(wipe_count)
+        };
+
+        let keep_all_btn = div()
+            .id("kept-keep-all")
+            .test_support()
+            .track_focus(&self.keep_all_focus)
+            .tab_stop(true)
+            .role(gpui_kit::accesskit::Role::Button)
+            .h(px(38.))
+            .px(px(14.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.line_strong))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_color(rgb(p.fg))
+            .hover(|s| s.bg(rgb(p.hover)))
+            .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
+            .on_click(|_, w, cx| w.close_dialog(cx))
+            .on_key_down(|e: &KeyDownEvent, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    w.close_dialog(cx);
+                }
+            })
+            .child(l.text(Text::KeepAll));
+
+        let wipe_confirm_btn = div()
+            .id("kept-wipe")
+            .test_support()
+            .role(gpui_kit::accesskit::Role::Button)
+            .tab_stop(wipe_count > 0)
+            .h(px(38.))
+            .px(px(18.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(wipe_count == 0, |d| {
+                d.bg(rgb(p.chip)).text_color(rgb(p.fg)).opacity(0.45)
+            })
+            .when(wipe_count > 0, |d| {
+                d.bg(rgb(p.bad))
+                    .text_color(rgb(p.on_bad))
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_2().border_color(rgb(p.accent)))
+                    .on_click(cx.listener(|v, _, w, cx| v.submit_wipe(w, cx)))
+                    .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            v.submit_wipe(w, cx);
+                        }
+                    }))
+            })
+            .child(go_label);
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pt(px(22.))
+            .border_t_1()
+            .border_color(rgb(p.line))
+            .child(
+                div()
+                    .id("kept-files-note")
+                    .test_support()
+                    .flex_1()
+                    .text_color(rgb(if wipe_count == 0 { p.muted } else { p.bad_fg }))
+                    .child(note),
+            )
+            .child(keep_all_btn)
+            .child(wipe_confirm_btn);
+
+        div()
+            .id("kept-files-dialog")
+            .test_support()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.side))
+            .text_color(rgb(p.fg))
+            .text_size(px(14.))
+            .p(px(12.))
+            .when(p.is_high_contrast, |d| {
+                d.rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(p.line_strong))
+            })
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .line_height(px(31.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(l.repos_left_as_is(self.items.len())),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .mb(px(20.))
+                    .text_color(rgb(p.muted))
+                    .child(l.kept_files_dialog_body(self.other_done)),
+            )
+            .child(list)
+            .child(footer)
     }
 }

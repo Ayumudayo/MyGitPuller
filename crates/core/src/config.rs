@@ -311,6 +311,14 @@ pub struct AppSettings {
     /// Category tree nodes the user collapsed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_categories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_view: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_sort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_wide: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_folds: Vec<String>,
 }
 impl AppSettings {
     pub fn file() -> Result<PathBuf> {

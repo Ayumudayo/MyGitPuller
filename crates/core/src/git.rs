@@ -101,6 +101,7 @@ impl<'a> Git<'a> {
         logical: usize,
         attempt: usize,
         capture_stdout: bool,
+        c_locale: bool,
     ) -> Result<String> {
         self.cancel.check()?;
         let num = NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -108,9 +109,13 @@ impl<'a> Git<'a> {
         let _active_guard = ActiveGuard;
         let now = Utc::now();
         let start = Instant::now();
-        let res = self
-            .exe
-            .execute(dir, args, stdin, self.options.timeout(), self.cancel);
+        let res = if c_locale {
+            self.exe
+                .execute_c_locale(dir, args, stdin, self.options.timeout(), self.cancel)
+        } else {
+            self.exe
+                .execute(dir, args, stdin, self.options.timeout(), self.cancel)
+        };
         drop(_active_guard);
         let (code, reason, tree, stdout, stderr) = match &res {
             Ok(o) => (
@@ -193,7 +198,7 @@ impl<'a> Git<'a> {
     ) -> Result<String> {
         let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
-        self.attempt(dir, category, &args, input, id, 1, true)
+        self.attempt(dir, category, &args, input, id, 1, true, false)
     }
     /// Runs a machine-readable Git inspection command (such as `-z` tree/index listings)
     /// without persisting its raw `stdout` payload into `Operation.stdout` / `run-state.json`.
@@ -206,7 +211,24 @@ impl<'a> Git<'a> {
     ) -> Result<String> {
         let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
-        self.attempt(dir, category, &args, input, id, 1, false)
+        self.attempt(dir, category, &args, input, id, 1, false, false)
+    }
+    /// Runs a C-locale, lock-free, unquoted machine-readable Git inspection command
+    /// without persisting its raw `stdout` payload into `Operation.stdout` / `run-state.json`.
+    pub(crate) fn command_check_stdout(
+        &mut self,
+        dir: &Path,
+        category: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<String> {
+        let mut full = Vec::with_capacity(args.len() + 3);
+        full.push("--no-optional-locks".to_owned());
+        full.push("-c".to_owned());
+        full.push("core.quotePath=false".to_owned());
+        full.extend(args.iter().map(|s| (*s).to_owned()));
+        let id = NUMBER.fetch_add(1, Ordering::Relaxed);
+        self.attempt(dir, category, &full, input, id, 1, false, true)
     }
     pub fn clean_locks(&mut self, repo: &gix::Repository, observed: Option<&Path>) -> Result<bool> {
         if !self.options.stale_git_lock_cleanup
@@ -280,7 +302,7 @@ impl<'a> Git<'a> {
         let fetch = matches!(cat, "fetch" | "submodule-fetch");
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
         for attempt in 1..=4 {
-            let failure = match self.attempt(dir, cat, &selected, input, id, attempt, true) {
+            let failure = match self.attempt(dir, cat, &selected, input, id, attempt, true, false) {
                 Ok(s) => return Ok(s),
                 Err(e) => e,
             };

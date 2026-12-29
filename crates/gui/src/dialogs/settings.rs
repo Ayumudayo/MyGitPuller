@@ -512,7 +512,7 @@ impl AppStore {
         gpui_kit::component::set_locale(self.locale.tag());
         crate::theme::apply(self.settings.theme.as_deref(), cx);
         self.search.update(cx, |input, cx| {
-            input.set_placeholder(self.locale.text(Text::SearchRepositories), w, cx)
+            input.set_placeholder(self.locale.text(Text::SearchAllHint), w, cx)
         });
         if prev_locale != self.locale {
             self.refresh_rows_and_headers(cx);

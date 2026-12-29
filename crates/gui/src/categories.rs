@@ -76,6 +76,7 @@ pub fn tree<'a>(
 }
 
 /// Nodes whose ancestors are all expanded.
+#[cfg(test)]
 pub fn visible<'a>(nodes: &'a [Node], collapsed: &[String]) -> Vec<&'a Node> {
     nodes
         .iter()

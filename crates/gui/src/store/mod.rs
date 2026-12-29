@@ -5,7 +5,8 @@ pub use jobs::{Loaded, Outcome};
 pub use progress::*;
 
 use super::*;
-use crate::watcher::InventoryWatcher;
+use crate::{map_model, reports, watcher::InventoryWatcher};
+use chrono::{DateTime, Utc};
 use mygitpuller_core::{
     config::{self, AppSettings},
     path as libpath,
@@ -25,17 +26,25 @@ pub struct Banner {
     pub error: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LastRunMeta {
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
 pub struct AppStore {
     pub locale: Locale,
     pub settings: AppSettings,
     pub settings_file: Option<PathBuf>,
     pub focus_handle: FocusHandle,
+    pub map_focus_handle: FocusHandle,
     _keystroke_sub: Subscription,
     _escape_sub: Subscription,
     pub search: Entity<InputState>,
+    pub commit_search: Entity<InputState>,
+    pub commit_hide_merges: bool,
+    pub commit_list_state: ListState,
     pub table: Entity<TableState<Rows>>,
-    pub library_split: Entity<ResizableState>,
-    pub detail_split: Entity<ResizableState>,
     pub root: Option<PathBuf>,
     pub loaded: Option<Loaded>,
     pub selected: Option<PathBuf>,
@@ -44,15 +53,27 @@ pub struct AppStore {
     pub checked: BTreeSet<PathBuf>,
     pub category: Option<String>,
     pub filter: Filter,
-    pub tab: usize,
-    pub(super) log_filter: LogFilter,
-    pub sidebar: bool,
+    pub archive_filter: crate::archive::ArchiveFilter,
+    pub map_view: map_model::MapView,
+    pub map_sort: map_model::MapSort,
+    pub map_selection: map_model::MapSelection,
+    pub map_expanded: BTreeSet<String>,
+    pub map_visible_order: Vec<PathBuf>,
+    pub map_focus_index: Option<usize>,
+    pub panel_wide: bool,
+    pub panel_fold_ops: bool,
+    pub panel_fold_info: bool,
+    pub last_run_meta: Option<LastRunMeta>,
+    pub recent_reports: Vec<reports::ReportSummary>,
+    pub last_kept_hashes: BTreeMap<String, String>,
+    pub pending_kept_dialog: Option<Vec<PathBuf>>,
     pub busy: BusyGate,
     /// Becomes `true` immediately for long-running operations (`Syncing`, `Retrying`,
     /// `SwitchingRoot`) or after 200ms for short `Managing`/`Scanning` operations so
     /// 30–70ms edits/refreshes never flash the top command bar.
     pub busy_visible: bool,
     busy_seq: u64,
+    pub canceling: bool,
     /// Set through `show_error` / `show_info`.
     banner: Option<Banner>,
     /// Outcome of the last sync run.
@@ -67,10 +88,6 @@ pub struct AppStore {
     pub pending_root: Option<PathBuf>,
     /// Root being opened before its first scan finishes, shown in the header.
     pub scanning_root: Option<PathBuf>,
-    /// Row counts per filter chip (All, Failed, Warning, Retry, Updated, Clean, Excluded).
-    pub filter_counts: [usize; 7],
-    /// Whether any repository in the loaded library currently has a retryable failure.
-    pub has_retryable: bool,
     pub watcher: Option<InventoryWatcher>,
     watcher_root: Option<PathBuf>,
     run_started: Option<Instant>,
@@ -114,12 +131,21 @@ impl AppStore {
                 }
             })
             .detach();
-            let library_split = cx.new(|_| ResizableState::default());
-            let detail_split = cx.new(|_| ResizableState::default());
-            cx.observe(&library_split, |_, _, cx| cx.notify()).detach();
-            cx.observe(&detail_split, |_, _, cx| cx.notify()).detach();
             cx.observe_window_bounds(window, |_, _, cx| cx.notify())
                 .detach();
+            let map_view = settings
+                .map_view
+                .as_deref()
+                .map(map_model::MapView::from_str_lossy)
+                .unwrap_or_default();
+            let map_sort = settings
+                .map_sort
+                .as_deref()
+                .map(map_model::MapSort::from_str_lossy)
+                .unwrap_or_default();
+            let panel_wide = settings.panel_wide.unwrap_or(false);
+            let panel_fold_ops = settings.panel_folds.iter().any(|f| f == "ops");
+            let panel_fold_info = settings.panel_folds.iter().any(|f| f == "info");
             let table = cx.new(|cx| {
                 TableState::new(
                     Rows {
@@ -144,9 +170,14 @@ impl AppStore {
                 .select_on_modifier_click(false)
             });
             let search = cx.new(|cx| {
-                InputState::new(window, cx).placeholder(locale.text(Text::SearchRepositories))
+                InputState::new(window, cx).placeholder(locale.text(Text::SearchAllHint))
             });
+            let commit_search = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(locale.text(Text::SearchTitleOrAuthor))
+            });
+            let commit_list_state = ListState::new(0, ListAlignment::Top, px(200.));
             let focus_handle = cx.focus_handle();
+            let map_focus_handle = cx.focus_handle().tab_stop(true);
             window.focus(&search.focus_handle(cx), cx);
             cx.subscribe(&table, |s, t, e: &TableEvent, cx| match e {
                 TableEvent::SelectRow(i) => {
@@ -166,6 +197,9 @@ impl AppStore {
                     if let Some(p) = &path {
                         s.selected_paths.insert(p.clone());
                         s.selection_anchor = Some(p.clone());
+                        s.map_selection = map_model::MapSelection::Repos;
+                    } else {
+                        s.map_selection = map_model::MapSelection::None;
                     }
                     let sel = s.selected.clone();
                     let multi = s.selected_paths.clone();
@@ -185,6 +219,7 @@ impl AppStore {
                     s.selected = None;
                     s.selected_paths.clear();
                     s.selection_anchor = None;
+                    s.map_selection = map_model::MapSelection::None;
                     t.update(cx, |table, _| {
                         table.delegate_mut().selected_path = None;
                         table.delegate_mut().selected_paths.clear();
@@ -201,6 +236,12 @@ impl AppStore {
                 }
             })
             .detach();
+            cx.subscribe(&commit_search, |_, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
             let key_weak = cx.weak_entity();
             let _keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
                 if window.has_active_dialog(cx) {
@@ -211,10 +252,9 @@ impl AppStore {
                     return;
                 }
                 let _ = key_weak.update(cx, |s, cx| {
-                    if k.modifiers.control
-                        && k.key.eq_ignore_ascii_case("a")
-                        && !s.search.focus_handle(cx).is_focused(window)
-                    {
+                    let in_input = s.search.focus_handle(cx).is_focused(window)
+                        || s.commit_search.focus_handle(cx).is_focused(window);
+                    if k.modifiers.control && k.key.eq_ignore_ascii_case("a") && !in_input {
                         s.select_all_visible(cx);
                         cx.stop_propagation();
                         return;
@@ -224,7 +264,6 @@ impl AppStore {
                         (true, "r") => Intent::Rescan,
                         (true, "n") => Intent::Add,
                         (true, ",") => Intent::Settings,
-                        (true, "b") => Intent::ToggleSidebar,
                         (true, "f") => {
                             window.focus(&s.search.focus_handle(cx), cx);
                             cx.stop_propagation();
@@ -260,12 +299,14 @@ impl AppStore {
                 settings,
                 settings_file,
                 focus_handle,
+                map_focus_handle,
                 _keystroke_sub,
                 _escape_sub,
                 search,
+                commit_search,
+                commit_hide_merges: false,
+                commit_list_state,
                 table,
-                library_split,
-                detail_split,
                 root: None,
                 loaded: None,
                 selected: None,
@@ -274,12 +315,24 @@ impl AppStore {
                 checked: BTreeSet::new(),
                 category: None,
                 filter: Filter::All,
-                tab: 0,
-                log_filter: LogFilter::default(),
-                sidebar: true,
+                archive_filter: crate::archive::ArchiveFilter::default(),
+                map_view,
+                map_sort,
+                map_selection: map_model::MapSelection::None,
+                map_expanded: BTreeSet::new(),
+                map_visible_order: Vec::new(),
+                map_focus_index: None,
+                panel_wide,
+                panel_fold_ops,
+                panel_fold_info,
+                last_run_meta: None,
+                recent_reports: Vec::new(),
+                last_kept_hashes: BTreeMap::new(),
+                pending_kept_dialog: None,
                 busy: BusyGate::Idle,
                 busy_visible: false,
                 busy_seq: 0,
+                canceling: false,
                 banner: None,
                 sync_banner: None,
                 notices: Vec::new(),
@@ -291,8 +344,6 @@ impl AppStore {
                 pending_refresh: BTreeSet::new(),
                 pending_root: None,
                 scanning_root: None,
-                filter_counts: [0; 7],
-                has_retryable: false,
                 watcher: None,
                 watcher_root: None,
                 run_started: None,
@@ -351,17 +402,20 @@ impl AppStore {
             )
     }
 
-    /// Unclaimed Escape: clear the search text, then stop the running job, then
-    /// drop a multi-selection.
+    /// Unclaimed Escape: Archive/Excluded returns to the map; otherwise clear search,
+    /// cancel running job, or clear selection (SPEC §11).
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.focus_handle(cx).is_focused(window)
-            && !self.search.read(cx).value().is_empty()
-        {
+        if matches!(self.filter, Filter::Archive | Filter::Excluded) {
+            self.act(Intent::ShowMap, window, cx);
+        } else if !self.search.read(cx).value().is_empty() {
             self.search.update(cx, |i, cx| i.set_value("", window, cx));
             self.refresh_rows(cx);
         } else if self.busy != BusyGate::Idle {
             self.act(Intent::Cancel, window, cx);
-        } else if self.selected_paths.len() > 1 {
+        } else if !matches!(self.map_selection, map_model::MapSelection::None)
+            || self.selected.is_some()
+            || !self.selected_paths.is_empty()
+        {
             self.clear_selection(cx);
         }
     }
@@ -444,11 +498,6 @@ impl AppStore {
     fn populate_table_rows(&mut self, rebuild_headers: bool, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().to_lowercase();
         let mut rows = vec![];
-        let mut counts = [0usize; 7];
-        let has_retryable = self
-            .loaded
-            .as_ref()
-            .is_some_and(|d| d.history.iter().any(|r| r.diagnostic.retryable()));
         if let Some(data) = &self.loaded {
             let history: BTreeMap<_, _> = data
                 .history
@@ -468,73 +517,62 @@ impl AppStore {
                     .to_lowercase()
                     .contains(&query)
             };
-            for repo in &data.inventory.repos {
-                if !matches_scope(repo) {
-                    continue;
-                }
-                let h = history.get(&libpath::identity(&repo.path));
-                let status = h.map_or(Diagnostic::Clean, |r| r.diagnostic);
-                for (i, f) in FILTERS.iter().enumerate() {
-                    if (h.is_some() || *f == Filter::All) && f.matches(status) {
-                        counts[i] += 1;
+            if self.filter == Filter::All {
+                for repo in &data.inventory.repos {
+                    let h = history.get(&libpath::identity(&repo.path));
+                    if !map_model::repo_matches_search(repo, h.copied(), &query) {
+                        continue;
                     }
+                    let status = h.map_or(Diagnostic::Clean, |r| r.diagnostic);
+                    rows.push(table::Row {
+                        repo: repo.clone(),
+                        status,
+                        has_result: h.is_some(),
+                        excluded: false,
+                        live: self.progress.live_state(&repo.path),
+                        delta: h.map_or(0, |r| r.new_commits_count()),
+                        message: h.map_or_else(String::new, |r| {
+                            r.error
+                                .clone()
+                                .or_else(|| r.messages.last().cloned())
+                                .unwrap_or_default()
+                        }),
+                        last_at: h.map(|r| r.completed_at),
+                        archive: None,
+                    });
                 }
-                if matches!(self.filter, Filter::Excluded | Filter::Archive)
-                    || (h.is_none() && self.filter != Filter::All)
-                    || !self.filter.matches(status)
-                {
-                    continue;
-                }
-                rows.push(table::Row {
-                    repo: repo.clone(),
-                    status,
-                    has_result: h.is_some(),
-                    excluded: false,
-                    live: self.progress.live_state(&repo.path),
-                    delta: h.map_or(0, |r| r.new_commits_count()),
-                    message: h.map_or_else(String::new, |r| {
-                        r.error
-                            .clone()
-                            .or_else(|| r.messages.last().cloned())
-                            .unwrap_or_default()
-                    }),
-                    last_at: h.map(|r| r.completed_at),
-                    archive: None,
-                });
             }
-            for repo in &data.inventory.excluded_repos {
-                if !matches_scope(repo) {
-                    continue;
-                }
-                counts[6] += 1;
-                if self.filter != Filter::Excluded {
-                    continue;
-                }
-                let rule = mygitpuller_core::inventory::matching_exclusion(
-                    &data.inventory.root,
-                    &repo.path,
-                    &data.config.excluded_paths,
-                );
-                let message = match rule {
-                    Some(rule)
-                        if libpath::identity(&data.inventory.root.join(rule))
-                            != libpath::identity(&repo.path) =>
-                    {
-                        self.locale.excluded_parent_rule(rule)
+            if self.filter == Filter::Excluded {
+                for repo in &data.inventory.excluded_repos {
+                    if !matches_scope(repo) {
+                        continue;
                     }
-                    _ => self.locale.text(Text::ExcludedPreservedNote).to_owned(),
-                };
-                rows.push(table::Row {
-                    repo: repo.clone(),
-                    status: Diagnostic::Clean,
-                    has_result: false,
-                    excluded: true,
-                    live: None,
-                    delta: 0,
-                    message,
-                    last_at: None,
-                    archive: None,
-                });
+                    let rule = mygitpuller_core::inventory::matching_exclusion(
+                        &data.inventory.root,
+                        &repo.path,
+                        &data.config.excluded_paths,
+                    );
+                    let message = match rule {
+                        Some(rule)
+                            if libpath::identity(&data.inventory.root.join(rule))
+                                != libpath::identity(&repo.path) =>
+                        {
+                            self.locale.excluded_parent_rule(rule)
+                        }
+                        _ => self.locale.text(Text::ExcludedPreservedNote).to_owned(),
+                    };
+                    rows.push(table::Row {
+                        repo: repo.clone(),
+                        status: Diagnostic::Clean,
+                        has_result: false,
+                        excluded: true,
+                        live: None,
+                        delta: 0,
+                        message,
+                        last_at: None,
+                        archive: None,
+                    });
+                }
             }
             if self.filter == Filter::Archive {
                 for record in &data.config.removed_repositories {
@@ -568,11 +606,14 @@ impl AppStore {
                 }
             }
         }
+        // Keep map_visible_order synchronized even before the next render pass.
+        if self.filter == Filter::All {
+            let model = self.build_current_map_model(1100.0, cx);
+            self.map_visible_order = model.visible_order;
+        }
         let show_retry_col = rows
             .iter()
             .any(|r| !r.excluded && r.has_result && r.status.retryable());
-        self.filter_counts = counts;
-        self.has_retryable = has_retryable;
         let selected_id = self.selected.as_ref().map(|p| libpath::identity(p));
         let busy = self.is_visual_busy();
         let show_ahead_behind = self.settings.show_ahead_behind.unwrap_or(false);
@@ -608,20 +649,34 @@ impl AppStore {
                     .iter()
                     .position(|r| libpath::identity(&r.repo.path) == id)
             });
-            if selected.is_none() {
+            if selected.is_none() && matches!(self.filter, Filter::Archive | Filter::Excluded) {
                 self.selected = None;
             }
-            let visible_ids: BTreeSet<String> = d
-                .rows
-                .iter()
-                .map(|r| libpath::identity(&r.repo.path))
-                .collect();
-            self.selected_paths
-                .retain(|p| visible_ids.contains(&libpath::identity(p)));
-            if let Some(p) = &self.selected {
-                self.selected_paths.insert(p.clone());
-            } else if let Some(first) = self.selected_paths.iter().next().cloned() {
-                self.selected = Some(first);
+            let visible_ids: BTreeSet<String> =
+                if matches!(self.filter, Filter::Archive | Filter::Excluded) {
+                    d.rows
+                        .iter()
+                        .map(|r| libpath::identity(&r.repo.path))
+                        .collect()
+                } else {
+                    self.map_visible_order
+                        .iter()
+                        .map(|p| libpath::identity(p))
+                        .collect()
+                };
+            if matches!(self.map_selection, map_model::MapSelection::Repos) {
+                self.selected_paths
+                    .retain(|p| visible_ids.contains(&libpath::identity(p)));
+                if let Some(p) = &self.selected
+                    && visible_ids.contains(&libpath::identity(p))
+                {
+                    self.selected_paths.insert(p.clone());
+                } else if let Some(first) = self.selected_paths.iter().next().cloned() {
+                    self.selected = Some(first);
+                } else if self.filter == Filter::All {
+                    self.selected = None;
+                    self.map_selection = map_model::MapSelection::None;
+                }
             }
             d.selected_path = self.selected.clone();
             d.selected_paths = self.selected_paths.clone();
@@ -648,12 +703,49 @@ impl AppStore {
     }
 
     pub fn select_single(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let pid = libpath::identity(&path);
         self.selected = Some(path.clone());
         self.selected_paths.clear();
         self.selected_paths.insert(path.clone());
         self.selection_anchor = Some(path.clone());
+        self.map_selection = map_model::MapSelection::Repos;
+        self.map_focus_index = self
+            .map_visible_order
+            .iter()
+            .position(|p| libpath::identity(p) == pid);
         self.sync_selection_to_table(cx);
         self.probe_selected_dirty(cx);
+        cx.notify();
+    }
+
+    pub fn select_category(&mut self, cat: String, cx: &mut Context<Self>) {
+        if matches!(&self.map_selection, map_model::MapSelection::Category(cur) if cur.eq_ignore_ascii_case(&cat))
+        {
+            self.clear_selection(cx);
+            return;
+        }
+        self.selected = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.map_focus_index = None;
+        self.map_selection = map_model::MapSelection::Category(cat);
+        self.sync_selection_to_table(cx);
+        self.cancel_dirty_probe();
+        cx.notify();
+    }
+
+    pub fn select_issue(&mut self, kind: map_model::IssueKind, cx: &mut Context<Self>) {
+        if self.map_selection == map_model::MapSelection::Issue(kind) {
+            self.clear_selection(cx);
+            return;
+        }
+        self.selected = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.map_focus_index = None;
+        self.map_selection = map_model::MapSelection::Issue(kind);
+        self.sync_selection_to_table(cx);
+        self.cancel_dirty_probe();
         cx.notify();
     }
 
@@ -661,20 +753,25 @@ impl AppStore {
         self.selected = None;
         self.selected_paths.clear();
         self.selection_anchor = None;
+        self.map_selection = map_model::MapSelection::None;
+        self.map_focus_index = None;
         self.sync_selection_to_table(cx);
         self.cancel_dirty_probe();
         cx.notify();
     }
 
     pub fn select_all_visible(&mut self, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = self
-            .table
-            .read(cx)
-            .delegate()
-            .rows
-            .iter()
-            .map(|r| r.repo.path.clone())
-            .collect();
+        let paths: Vec<PathBuf> = if matches!(self.filter, Filter::Archive | Filter::Excluded) {
+            self.table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .map(|r| r.repo.path.clone())
+                .collect()
+        } else {
+            self.map_visible_order.clone()
+        };
         if paths.is_empty() {
             return;
         }
@@ -685,9 +782,144 @@ impl AppStore {
             self.selection_anchor = self.selected.clone();
         }
         self.selected_paths = paths.into_iter().collect();
+        self.map_selection = map_model::MapSelection::Repos;
         self.sync_selection_to_table(cx);
         self.probe_selected_dirty(cx);
         cx.notify();
+    }
+
+    pub fn handle_tile_click(
+        &mut self,
+        path: PathBuf,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let order = self.map_visible_order.clone();
+        let clicked_id = libpath::identity(&path);
+        let clicked_idx = order
+            .iter()
+            .position(|p| libpath::identity(p) == clicked_id);
+        if shift && let Some(row_ix) = clicked_idx {
+            let anchor_idx = self
+                .selection_anchor
+                .as_ref()
+                .or(self.selected.as_ref())
+                .and_then(|anchor| {
+                    let aid = libpath::identity(anchor);
+                    order.iter().position(|p| libpath::identity(p) == aid)
+                })
+                .unwrap_or(row_ix);
+            let (lo, hi) = if anchor_idx <= row_ix {
+                (anchor_idx, row_ix)
+            } else {
+                (row_ix, anchor_idx)
+            };
+            if !ctrl {
+                self.selected_paths.clear();
+            }
+            for p in &order[lo..=hi] {
+                self.selected_paths.insert(p.clone());
+            }
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(order[anchor_idx].clone());
+            }
+            self.selected = Some(path);
+            self.map_selection = map_model::MapSelection::Repos;
+            self.map_focus_index = Some(row_ix);
+        } else if ctrl {
+            if self
+                .selected_paths
+                .iter()
+                .any(|p| libpath::identity(p) == clicked_id)
+            {
+                self.selected_paths
+                    .retain(|p| libpath::identity(p) != clicked_id);
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| libpath::identity(s) == clicked_id)
+                {
+                    self.selected = self.selected_paths.iter().next().cloned();
+                }
+            } else {
+                self.selected_paths.insert(path.clone());
+                self.selected = Some(path.clone());
+            }
+            self.selection_anchor = Some(path);
+            self.map_selection = if self.selected_paths.is_empty() {
+                map_model::MapSelection::None
+            } else {
+                map_model::MapSelection::Repos
+            };
+            self.map_focus_index = clicked_idx;
+        } else {
+            // Single-clicking the already-selected sole tile toggles selection off (SPEC §9).
+            let already_sole = matches!(self.map_selection, map_model::MapSelection::Repos)
+                && self.selected_paths.len() == 1
+                && self
+                    .selected_paths
+                    .iter()
+                    .any(|p| libpath::identity(p) == clicked_id);
+            if already_sole {
+                self.clear_selection(cx);
+                return;
+            }
+            self.selected = Some(path.clone());
+            self.selected_paths.clear();
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path);
+            self.map_selection = map_model::MapSelection::Repos;
+            self.map_focus_index = clicked_idx;
+        }
+        self.sync_selection_to_table(cx);
+        self.probe_selected_dirty(cx);
+        cx.notify();
+    }
+
+    pub fn handle_map_key(
+        &mut self,
+        key: &str,
+        cols: usize,
+        ctrl: bool,
+        shift: bool,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.map_visible_order.len();
+        if len == 0 {
+            return;
+        }
+        let cols = cols.max(1);
+        let cur = self.map_focus_index.unwrap_or(0).min(len - 1);
+        let next = match key {
+            "left" => cur.saturating_sub(1),
+            "right" => (cur + 1).min(len - 1),
+            "up" => cur.saturating_sub(cols),
+            "down" => (cur + cols).min(len - 1),
+            "home" => 0,
+            "end" => len - 1,
+            "enter" | "space" => {
+                let path = self.map_visible_order[cur].clone();
+                self.handle_tile_click(path, ctrl, shift, cx);
+                return;
+            }
+            _ => return,
+        };
+        self.map_focus_index = Some(next);
+        let path = self.map_visible_order[next].clone();
+        if shift {
+            self.handle_tile_click(path, false, true, cx);
+        } else {
+            self.selected = Some(path.clone());
+            self.selected_paths.clear();
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path);
+            self.map_selection = map_model::MapSelection::Repos;
+            self.sync_selection_to_table(cx);
+            self.probe_selected_dirty(cx);
+            cx.notify();
+        }
     }
 
     pub fn handle_row_click(
@@ -733,6 +965,7 @@ impl AppStore {
                 self.selection_anchor = Some(rows[anchor_idx].clone());
             }
             self.selected = Some(clicked);
+            self.map_selection = map_model::MapSelection::Repos;
         } else if ctrl {
             let cid = libpath::identity(&clicked);
             if self
@@ -753,11 +986,17 @@ impl AppStore {
                 self.selected = Some(clicked.clone());
             }
             self.selection_anchor = Some(clicked);
+            self.map_selection = if self.selected_paths.is_empty() {
+                map_model::MapSelection::None
+            } else {
+                map_model::MapSelection::Repos
+            };
         } else {
             self.selected = Some(clicked.clone());
             self.selected_paths.clear();
             self.selected_paths.insert(clicked.clone());
             self.selection_anchor = Some(clicked);
+            self.map_selection = map_model::MapSelection::Repos;
         }
         self.sync_selection_to_table(cx);
         self.probe_selected_dirty(cx);
@@ -766,34 +1005,51 @@ impl AppStore {
 
     pub fn reveal_repo(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         let pid = libpath::identity(&path);
-        let visible = self
-            .table
-            .read(cx)
-            .delegate()
-            .rows
-            .iter()
-            .any(|r| libpath::identity(&r.repo.path) == pid);
-        if !visible {
+        let excluded = self.is_repo_excluded(&path);
+        if excluded {
             self.category = None;
-            self.filter = if self.is_repo_excluded(&path) {
-                Filter::Excluded
-            } else {
-                Filter::All
-            };
+            self.filter = Filter::Excluded;
             self.search.update(cx, |i, cx| i.set_value("", w, cx));
             self.refresh_rows(cx);
+            self.select_single(path, cx);
+            let pos = self
+                .table
+                .read(cx)
+                .delegate()
+                .rows
+                .iter()
+                .position(|r| libpath::identity(&r.repo.path) == pid);
+            if let Some(ix) = pos {
+                self.table.update(cx, |t, cx| t.scroll_to_row(ix, cx));
+            }
+            return;
         }
+        if self.filter != Filter::All {
+            self.filter = Filter::All;
+        }
+        let repo_cat = self.loaded.as_ref().and_then(|d| {
+            d.inventory
+                .repos
+                .iter()
+                .find(|r| libpath::identity(&r.path) == pid)
+                .map(|r| r.category.to_lowercase())
+        });
+        if !self.search.read(cx).value().is_empty() {
+            let visible_now = self
+                .map_visible_order
+                .iter()
+                .any(|p| libpath::identity(p) == pid);
+            if !visible_now {
+                self.search.update(cx, |i, cx| i.set_value("", w, cx));
+            }
+        }
+        if self.map_view == map_model::MapView::Changed
+            && let Some(cat) = repo_cat
+        {
+            self.map_expanded.insert(cat);
+        }
+        self.refresh_rows(cx);
         self.select_single(path, cx);
-        let pos = self
-            .table
-            .read(cx)
-            .delegate()
-            .rows
-            .iter()
-            .position(|r| libpath::identity(&r.repo.path) == pid);
-        if let Some(ix) = pos {
-            self.table.update(cx, |t, cx| t.scroll_to_row(ix, cx));
-        }
     }
 
     fn sync_selection_to_table(&mut self, cx: &mut Context<Self>) {
@@ -876,40 +1132,6 @@ impl AppStore {
             table.delegate_mut().busy = busy;
             cx.notify();
         });
-    }
-
-    pub fn toggle_category(&mut self, node: &str, w: &Window, cx: &mut Context<Self>) {
-        let list = &mut self.settings.collapsed_categories;
-        if let Some(i) = list.iter().position(|c| c.eq_ignore_ascii_case(node)) {
-            list.remove(i);
-        } else {
-            list.push(node.to_owned());
-        }
-        self.persist_window(w, cx);
-        cx.notify();
-    }
-
-    /// Footer summary derived from saved run state when no run happened this session.
-    pub fn history_summary(&self) -> Option<String> {
-        let data = self.loaded.as_ref()?;
-        let latest = data.history.iter().map(|r| r.completed_at).max()?;
-        let failed = data.history.iter().filter(|r| r.error.is_some()).count();
-        let updated = data
-            .history
-            .iter()
-            .filter(|r| r.error.is_none() && r.new_commits_count() > 0)
-            .count();
-        let summary = self.locale.run_summary(
-            data.history.len(),
-            data.history.len() - failed,
-            updated,
-            failed,
-            false,
-        );
-        let when = self
-            .locale
-            .relative_age((chrono::Utc::now() - latest).num_seconds());
-        Some(self.locale.last_run(&when, &summary, None))
     }
 
     pub fn selected_repo(&self) -> Option<&Repository> {

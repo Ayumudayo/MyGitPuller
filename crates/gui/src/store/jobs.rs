@@ -10,7 +10,7 @@ use mygitpuller_core::{
     report::Format,
     runner::{self, Progress, RunOptions},
     submodule_auth::{self, ProbeStatus, SubmoduleProbeReport, SubmoduleSshEntry},
-    sync::Selection,
+    sync::{CleanPolicy, Selection},
 };
 use std::time::Instant;
 pub struct Loaded {
@@ -125,6 +125,7 @@ impl Loaded {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Loaded(Box<Loaded>),
     ExclusionsUpdated {
@@ -152,6 +153,13 @@ pub enum Outcome {
         done: usize,
         failed: Vec<(String, String)>,
         canceled: bool,
+        loaded: Option<Box<Loaded>>,
+    },
+    Purged {
+        done: usize,
+        failed: Vec<(String, String)>,
+        canceled: bool,
+        config: Box<LibraryConfig>,
     },
     ConfigUpdated(Box<LibraryConfig>),
     Info(String),
@@ -186,7 +194,14 @@ impl AppStore {
             self.clear_banners();
             self.notices.clear();
             self.last_run_summary = None;
-            self.log_filter = LogFilter::default();
+            self.last_run_meta = None;
+            self.recent_reports.clear();
+            self.last_kept_hashes.clear();
+            self.pending_kept_dialog = None;
+            self.map_expanded.clear();
+            self.map_selection = map_model::MapSelection::None;
+            self.map_visible_order.clear();
+            self.map_focus_index = None;
             self.selected = None;
             self.selected_paths.clear();
             self.selection_anchor = None;
@@ -220,9 +235,11 @@ impl AppStore {
                 self.selected = None;
             }
         }
+        let report_paths = data.reports.clone();
         self.loaded = Some(data);
         self.refresh_rows(cx);
         self.probe_selected_dirty(cx);
+        self.load_run_meta_and_reports(root.clone(), report_paths, w, cx);
         let need_watch = self
             .watcher_root
             .as_ref()
@@ -352,6 +369,7 @@ impl AppStore {
                     }
                 }
                 let clean_mirror = result.error.is_none()
+                    && result.kept.is_none()
                     && data.config.default_options.sync_mode() == SyncMode::ForceMirror
                     && data.config.default_options.clean_untracked;
                 inv_repo.dirty = if clean_mirror { Some(false) } else { None };
@@ -572,14 +590,28 @@ impl AppStore {
         cx: &mut Context<Self>,
         job: impl FnOnce(&Cancellation, &Sender<UiProgress>) -> anyhow::Result<Outcome> + Send + 'static,
     ) -> anyhow::Result<()> {
+        self.work_with_options(kind, guard, false, w, cx, job)
+    }
+
+    pub fn work_with_options(
+        &mut self,
+        kind: BusyGate,
+        guard: Option<MutationGuard>,
+        force_immediate_visual: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(&Cancellation, &Sender<UiProgress>) -> anyhow::Result<Outcome> + Send + 'static,
+    ) -> anyhow::Result<()> {
         if self.busy != BusyGate::Idle {
             anyhow::bail!("{}", self.locale.text(Text::BusyTryAgain));
         }
         let token = Cancellation::new()?;
         self.busy = kind;
+        self.canceling = false;
         self.busy_seq = self.busy_seq.wrapping_add(1);
         let seq = self.busy_seq;
-        let immediate_visual = self.loaded.is_none()
+        let immediate_visual = force_immediate_visual
+            || self.loaded.is_none()
             || matches!(
                 kind,
                 BusyGate::Syncing | BusyGate::Retrying | BusyGate::SwitchingRoot
@@ -589,6 +621,7 @@ impl AppStore {
         self.progress = ProgressState::default();
         self.run_started = Some(Instant::now());
         if immediate_visual {
+            self.progress.run_started_at = Some(Instant::now());
             self.sync_table_busy(cx);
             cx.notify();
         } else {
@@ -600,6 +633,7 @@ impl AppStore {
                     let _ = view.update(cx, |s, cx| {
                         if s.busy_seq == seq && s.busy != BusyGate::Idle && !s.busy_visible {
                             s.busy_visible = true;
+                            s.progress.run_started_at.get_or_insert_with(Instant::now);
                             s.sync_table_busy(cx);
                             cx.notify();
                         }
@@ -608,6 +642,30 @@ impl AppStore {
             )
             .detach();
         }
+        // Universal 1-second elapsed timer for all active background operations.
+        cx.spawn(
+            async move |view: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let keep_going = view
+                        .update(cx, |s, cx| {
+                            if s.busy_seq == seq && s.busy != BusyGate::Idle {
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            },
+        )
+        .detach();
         let panicked_msg = self.locale.text(Text::BackgroundPanicked);
         let (tx, rx) = async_channel::unbounded();
         let task = cx.background_spawn(async move {
@@ -660,6 +718,7 @@ impl AppStore {
                 let was_visual = s.is_visual_busy();
                 s.busy = BusyGate::Idle;
                 s.busy_visible = false;
+                s.canceling = false;
                 s.busy_seq = s.busy_seq.wrapping_add(1);
                 s.token = None;
                 s.scanning_root = None;
@@ -871,7 +930,20 @@ impl AppStore {
                             }
                             let mut reprobe_selected = false;
                             let mut touched = Vec::with_capacity(r.results.len());
+                            let mut kept_paths = Vec::new();
+                            let mut next_kept = s.last_kept_hashes.clone();
+                            let mut kept_changed = false;
                             for res in &r.results {
+                                let id = libpath::identity(&res.repo.path);
+                                if let Some(kept) = &res.kept {
+                                    if s.last_kept_hashes.get(&id) != Some(&kept.hash) {
+                                        kept_changed = true;
+                                    }
+                                    next_kept.insert(id, kept.hash.clone());
+                                    kept_paths.push(res.repo.path.clone());
+                                } else {
+                                    next_kept.remove(&id);
+                                }
                                 reprobe_selected |= s.upsert_live_result(res.clone());
                                 touched.push(res.repo.path.clone());
                             }
@@ -879,10 +951,25 @@ impl AppStore {
                             if reprobe_selected {
                                 s.probe_selected_dirty(cx);
                             }
+                            if !r.was_canceled {
+                                s.last_kept_hashes = next_kept;
+                                if !kept_paths.is_empty() && kept_changed && !s.close_after {
+                                    if !w.has_active_dialog(cx) {
+                                        s.kept_files_dialog(kept_paths, w, cx);
+                                    } else {
+                                        s.pending_kept_dialog = Some(kept_paths);
+                                    }
+                                }
+                            } else {
+                                // Still drop cleaned repos so future kept files re-prompt.
+                                s.last_kept_hashes
+                                    .retain(|id, _| next_kept.contains_key(id));
+                            }
                             if let Some(data) = &s.loaded {
                                 let inv = data.inventory.clone();
                                 let excluded = data.config.excluded_paths.clone();
                                 let root = inv.root.clone();
+                                let bg_root = root.clone();
                                 let compute_ahead_behind =
                                     s.settings.show_ahead_behind.unwrap_or(false);
                                 let task = cx.background_spawn(async move {
@@ -891,26 +978,37 @@ impl AppStore {
                                         &touched,
                                         compute_ahead_behind,
                                     );
-                                    crate::reports::history(&root).ok()
+                                    let reports = crate::reports::history(&bg_root).ok();
+                                    let meta = read_run_meta(&bg_root);
+                                    let summaries = reports
+                                        .as_deref()
+                                        .map(|p| crate::reports::summarize_recent(p, 5));
+                                    (reports, meta, summaries)
                                 });
                                 cx.spawn(
                                     async move |view: gpui_kit::WeakEntity<Self>,
                                                 cx: &mut gpui_kit::AsyncApp| {
-                                        if let Some(reports) = task.await {
-                                            let _ = view.update(cx, |store, cx| {
-                                                if let Some(d) = &mut store.loaded
-                                                    && libpath::identity(&d.inventory.root)
-                                                        == store
-                                                            .root
-                                                            .as_deref()
-                                                            .map(libpath::identity)
-                                                            .unwrap_or_default()
+                                        let (reports, meta, summaries) = task.await;
+                                        let _ = view.update(cx, |store, cx| {
+                                            if store
+                                                .root
+                                                .as_deref()
+                                                .is_some_and(|r| {
+                                                    libpath::identity(r) == libpath::identity(&root)
+                                                })
+                                            {
+                                                if let (Some(reports), Some(d)) =
+                                                    (reports, &mut store.loaded)
                                                 {
                                                     d.reports = reports;
-                                                    cx.notify();
                                                 }
-                                            });
-                                        }
+                                                store.last_run_meta = meta;
+                                                if let Some(summaries) = summaries {
+                                                    store.recent_reports = summaries;
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
                                     },
                                 )
                                 .detach();
@@ -939,9 +1037,26 @@ impl AppStore {
                         done,
                         failed,
                         canceled,
+                        loaded,
                     }) => {
+                        if let Some(data) = loaded {
+                            s.apply_loaded(*data, false, w, cx);
+                        } else {
+                            s.pending_scan = true;
+                        }
                         s.finish_restore(done, failed, canceled);
-                        s.pending_scan = true;
+                    }
+                    Ok(Outcome::Purged {
+                        done,
+                        failed,
+                        canceled,
+                        config,
+                    }) => {
+                        if let Some(d) = &mut s.loaded {
+                            d.config = *config;
+                        }
+                        s.refresh_rows(cx);
+                        s.finish_purge(done, failed, canceled);
                     }
                 }
                 if let Some(next_root) = s.pending_root.take() {
@@ -968,6 +1083,18 @@ impl AppStore {
     pub fn sync(
         &mut self,
         selection: Selection,
+        dry: bool,
+        retry: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.sync_with_approvals(selection, BTreeMap::new(), dry, retry, w, cx)
+    }
+
+    pub fn sync_with_approvals(
+        &mut self,
+        selection: Selection,
+        approved: BTreeMap<String, String>,
         dry: bool,
         retry: bool,
         w: &mut Window,
@@ -1007,6 +1134,7 @@ impl AppStore {
                     Format::Both,
                     RunOptions {
                         compute_ahead_behind,
+                        clean_policy: CleanPolicy::KeepUnlessApproved { approved },
                     },
                     c,
                     |_| Ok(()),
@@ -1017,26 +1145,129 @@ impl AppStore {
             },
         )?;
         if !dry {
+            self.progress.scope = queued_ids.clone();
             self.progress.queued = queued_ids;
+            self.progress.completed.clear();
+            self.progress.run_started_at = Some(Instant::now());
             self.refresh_rows(cx);
         }
         Ok(())
     }
 
-    pub fn manage(
+    pub fn set_map_view(&mut self, view: map_model::MapView, w: &Window, cx: &mut Context<Self>) {
+        if self.map_view == view {
+            return;
+        }
+        self.map_view = view;
+        self.map_expanded.clear();
+        self.settings.map_view = Some(view.as_str().into());
+        self.refresh_rows(cx);
+        self.persist_window(w, cx);
+    }
+
+    pub fn set_map_sort(&mut self, sort: map_model::MapSort, w: &Window, cx: &mut Context<Self>) {
+        if self.map_sort == sort {
+            return;
+        }
+        self.map_sort = sort;
+        self.map_expanded.clear();
+        self.settings.map_sort = Some(sort.as_str().into());
+        self.refresh_rows(cx);
+        self.persist_window(w, cx);
+    }
+
+    pub fn toggle_panel_wide(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.panel_wide = !self.panel_wide;
+        self.settings.panel_wide = Some(self.panel_wide);
+        self.persist_window(w, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_panel_fold(&mut self, fold_id: &str, w: &Window, cx: &mut Context<Self>) {
+        let on = match fold_id {
+            "ops" => {
+                self.panel_fold_ops = !self.panel_fold_ops;
+                self.panel_fold_ops
+            }
+            "info" => {
+                self.panel_fold_info = !self.panel_fold_info;
+                self.panel_fold_info
+            }
+            _ => return,
+        };
+        if on {
+            if !self.settings.panel_folds.iter().any(|s| s == fold_id) {
+                self.settings.panel_folds.push(fold_id.to_owned());
+            }
+        } else {
+            self.settings.panel_folds.retain(|s| s != fold_id);
+        }
+        self.persist_window(w, cx);
+        cx.notify();
+    }
+
+    pub fn load_run_meta_and_reports(
         &mut self,
+        root: PathBuf,
+        report_paths: Vec<PathBuf>,
         w: &mut Window,
         cx: &mut Context<Self>,
-        job: impl FnOnce(&Path, &Cancellation) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let task = cx.background_spawn(async move {
+            let meta = read_run_meta(&root);
+            let summaries = crate::reports::summarize_recent(&report_paths, 5);
+            (root, meta, summaries)
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let (done_root, meta, summaries) = task.await;
+            let _ = view.update(cx, |s, cx| {
+                if s.root
+                    .as_deref()
+                    .is_some_and(|cur| libpath::identity(cur) == libpath::identity(&done_root))
+                {
+                    s.last_run_meta = meta;
+                    s.recent_reports = summaries;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn manage_with_progress(
+        &mut self,
+        action: ManageAction,
+        label: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(&Path, &Cancellation, &Sender<UiProgress>) -> anyhow::Result<()>
+        + Send
+        + 'static,
     ) -> anyhow::Result<()> {
         let Some(root) = self.root.clone() else {
             return Ok(());
         };
         let guard = self.watcher.as_ref().map(|w| w.begin(vec![root.clone()]));
-        self.work(BusyGate::Managing, guard, w, cx, move |c, _| {
-            job(&root, c)?;
+        self.work_with_options(BusyGate::Managing, guard, true, w, cx, move |c, tx| {
+            let _ = tx.try_send(UiProgress::Manage {
+                action,
+                done: 0,
+                total: 1,
+                current: label.clone(),
+                sub_count: None,
+            });
+            job(&root, c, tx)?;
             Ok(Outcome::Changed)
-        })
+        })?;
+        self.progress.apply(&UiProgress::Manage {
+            action,
+            done: 0,
+            total: 1,
+            current: String::new(),
+            sub_count: None,
+        });
+        cx.notify();
+        Ok(())
     }
 
     /// Switches the library's default sync mode from the command-bar chip.
@@ -1287,58 +1518,295 @@ impl AppStore {
             }
             watcher.begin_with_exact(guarded, exact_parents)
         });
-        let result = self.work(BusyGate::Managing, guard, w, cx, move |cancel, _| {
-            let mut removed_ids: BTreeSet<String> = BTreeSet::new();
-            let mut failure: Option<(String, Option<PathBuf>)> = None;
-            for p in &targets {
-                cancel.check()?;
-                let selector = p.display().to_string();
-                match mygitpuller_core::management::remove(&root, &selector, cancel) {
-                    Ok(_) => {
-                        removed_ids.insert(libpath::identity(p));
-                    }
-                    Err(e) => {
-                        failure = Some((redact(&format!("{e:#}")), Some(p.clone())));
-                        break;
+        let initial_name = targets
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let total = targets.len();
+        let result =
+            self.work_with_options(BusyGate::Managing, guard, true, w, cx, move |cancel, tx| {
+                let mut removed_ids: BTreeSet<String> = BTreeSet::new();
+                let mut failure: Option<(String, Option<PathBuf>)> = None;
+                for (idx, p) in targets.iter().enumerate() {
+                    cancel.check()?;
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string());
+                    let _ = tx.try_send(UiProgress::Manage {
+                        action: ManageAction::Removing,
+                        done: idx,
+                        total,
+                        current: name.clone(),
+                        sub_count: None,
+                    });
+                    let selector = p.display().to_string();
+                    match mygitpuller_core::management::remove(&root, &selector, cancel) {
+                        Ok(_) => {
+                            removed_ids.insert(libpath::identity(p));
+                            let _ = tx.try_send(UiProgress::Manage {
+                                action: ManageAction::Removing,
+                                done: idx + 1,
+                                total,
+                                current: name,
+                                sub_count: None,
+                            });
+                        }
+                        Err(e) => {
+                            failure = Some((redact(&format!("{e:#}")), Some(p.clone())));
+                            break;
+                        }
                     }
                 }
-            }
-            let loaded = if !removed_ids.is_empty() {
-                let cfg = LibraryConfig::load(&root)?;
-                let mut stamps =
-                    Inventory::load_cache_entry(&cfg.library_root, &cfg.excluded_paths)
-                        .map(|c| c.stamps)
-                        .unwrap_or_default();
-                stamps.remove_ids(&removed_ids);
-                let mut inv = existing;
-                inv.repos
-                    .retain(|r| !removed_ids.contains(&libpath::identity(&r.path)));
-                inv.rebuild_duplicate_warnings();
-                let _ = inv.save_cache_with_stamps(&cfg.excluded_paths, &stamps);
-                let history = report::state_history(&inv.root, &inv.repos).unwrap_or_else(|e| {
-                    inv.warnings.push(e.to_string());
-                    Vec::new()
+                let loaded = if !removed_ids.is_empty() {
+                    let cfg = LibraryConfig::load(&root)?;
+                    let mut stamps =
+                        Inventory::load_cache_entry(&cfg.library_root, &cfg.excluded_paths)
+                            .map(|c| c.stamps)
+                            .unwrap_or_default();
+                    stamps.remove_ids(&removed_ids);
+                    let mut inv = existing;
+                    inv.repos
+                        .retain(|r| !removed_ids.contains(&libpath::identity(&r.path)));
+                    inv.rebuild_duplicate_warnings();
+                    let _ = inv.save_cache_with_stamps(&cfg.excluded_paths, &stamps);
+                    let history =
+                        report::state_history(&inv.root, &inv.repos).unwrap_or_else(|e| {
+                            inv.warnings.push(e.to_string());
+                            Vec::new()
+                        });
+                    Some(Box::new(Loaded {
+                        config: cfg,
+                        inventory: inv,
+                        history,
+                        reports,
+                    }))
+                } else {
+                    None
+                };
+                let banner = (!removed_ids.is_empty())
+                    .then(|| locale.removed_repos_notice(removed_ids.len()));
+                Ok(Outcome::ReposRemoved {
+                    loaded,
+                    banner,
+                    error: failure,
+                })
+            });
+        match result {
+            Ok(()) => {
+                self.progress.apply(&UiProgress::Manage {
+                    action: ManageAction::Removing,
+                    done: 0,
+                    total,
+                    current: initial_name,
+                    sub_count: None,
                 });
-                Some(Box::new(Loaded {
-                    config: cfg,
-                    inventory: inv,
-                    history,
-                    reports,
-                }))
-            } else {
-                None
-            };
-            let banner =
-                (!removed_ids.is_empty()).then(|| locale.removed_repos_notice(removed_ids.len()));
-            Ok(Outcome::ReposRemoved {
-                loaded,
-                banner,
-                error: failure,
-            })
+                cx.notify();
+            }
+            Err(e) => {
+                self.show_error(&e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Permanently deletes archived repositories with live per-item and per-file
+    /// progress feedback, updating `LibraryConfig` in place without a full rescan.
+    pub fn purge_archived(
+        &mut self,
+        selected: Vec<(
+            mygitpuller_core::config::RemovedRecord,
+            crate::table::ArchiveState,
+        )>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selected.is_empty() || self.busy != BusyGate::Idle {
+            return;
+        }
+        let Some(data) = &self.loaded else { return };
+        let root = data.config.library_root.clone();
+        let total = selected.len();
+        let first_name = selected[0].0.name.clone();
+        let targets: Vec<(String, String)> = selected
+            .into_iter()
+            .map(|(r, _)| (r.name, r.removed_path.display().to_string()))
+            .collect();
+        let guard = self.watcher.as_ref().map(|watcher| {
+            let mut guarded = Vec::new();
+            for file in ["config.json", "removed", "trash"] {
+                if let Ok(p) = config::state_path(&root, file) {
+                    guarded.push(p);
+                }
+            }
+            watcher.begin(guarded)
         });
-        if let Err(e) = result {
-            self.show_error(&e);
-            cx.notify();
+        let result =
+            self.work_with_options(BusyGate::Managing, guard, true, w, cx, move |cancel, tx| {
+                let mut done = 0usize;
+                let mut failed = Vec::new();
+                for (idx, (name, path)) in targets.iter().enumerate() {
+                    if cancel.is_canceled() {
+                        break;
+                    }
+                    let _ = tx.try_send(UiProgress::Manage {
+                        action: ManageAction::Purging,
+                        done: idx,
+                        total,
+                        current: name.clone(),
+                        sub_count: None,
+                    });
+                    let mut on_progress = |files: usize| {
+                        let _ = tx.try_send(UiProgress::Manage {
+                            action: ManageAction::Purging,
+                            done: idx,
+                            total,
+                            current: name.clone(),
+                            sub_count: Some(files),
+                        });
+                    };
+                    match mygitpuller_core::management::purge_with_progress(
+                        &root,
+                        path,
+                        cancel,
+                        &mut on_progress,
+                    ) {
+                        Ok(()) => {
+                            done += 1;
+                            let _ = tx.try_send(UiProgress::Manage {
+                                action: ManageAction::Purging,
+                                done: idx + 1,
+                                total,
+                                current: name.clone(),
+                                sub_count: None,
+                            });
+                        }
+                        Err(_) if cancel.is_canceled() => break,
+                        Err(e) => failed.push((name.clone(), redact(&format!("{e:#}")))),
+                    }
+                }
+                let config = LibraryConfig::load(&root)?;
+                Ok(Outcome::Purged {
+                    done,
+                    failed,
+                    canceled: cancel.is_canceled(),
+                    config: Box::new(config),
+                })
+            });
+        match result {
+            Ok(()) => {
+                self.progress.apply(&UiProgress::Manage {
+                    action: ManageAction::Purging,
+                    done: 0,
+                    total,
+                    current: first_name,
+                    sub_count: None,
+                });
+                cx.notify();
+            }
+            Err(e) => {
+                self.show_error(&e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Restores archived repositories to their original locations with live progress,
+    /// refreshing only the restored destination paths instead of rescanning the library.
+    pub fn restore_archived(
+        &mut self,
+        targets: Vec<(String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() || self.busy != BusyGate::Idle {
+            return;
+        }
+        let Some(data) = &self.loaded else { return };
+        let root = data.config.library_root.clone();
+        let existing = data.inventory.clone();
+        let compute_ahead_behind = self.settings.show_ahead_behind.unwrap_or(false);
+        let scan_workers = self.settings.effective_scan_workers_for(Some(&root));
+        let total = targets.len();
+        let first_name = targets[0].0.clone();
+        let guard = self.watcher.as_ref().map(|watcher| {
+            let mut guarded = vec![root.clone()];
+            for file in ["config.json", "removed", "inventory-cache.json"] {
+                if let Ok(p) = config::state_path(&root, file) {
+                    guarded.push(p);
+                }
+            }
+            watcher.begin(guarded)
+        });
+        let result =
+            self.work_with_options(BusyGate::Managing, guard, true, w, cx, move |cancel, tx| {
+                let mut done = 0usize;
+                let mut failed = Vec::new();
+                let mut restored_paths = Vec::new();
+                for (idx, (name, path)) in targets.iter().enumerate() {
+                    if cancel.is_canceled() {
+                        break;
+                    }
+                    let _ = tx.try_send(UiProgress::Manage {
+                        action: ManageAction::Restoring,
+                        done: idx,
+                        total,
+                        current: name.clone(),
+                        sub_count: None,
+                    });
+                    match mygitpuller_core::management::restore(&root, path, None, None, cancel) {
+                        Ok(dest) => {
+                            done += 1;
+                            restored_paths.push(dest);
+                            let _ = tx.try_send(UiProgress::Manage {
+                                action: ManageAction::Restoring,
+                                done: idx + 1,
+                                total,
+                                current: name.clone(),
+                                sub_count: None,
+                            });
+                        }
+                        Err(_) if cancel.is_canceled() => break,
+                        Err(e) => failed.push((name.clone(), redact(&format!("{e:#}")))),
+                    }
+                }
+                let loaded = if !restored_paths.is_empty() {
+                    Loaded::refresh_subset(
+                        &root,
+                        &existing,
+                        &restored_paths,
+                        compute_ahead_behind,
+                        scan_workers,
+                        cancel,
+                    )
+                    .ok()
+                    .map(Box::new)
+                } else {
+                    None
+                };
+                Ok(Outcome::Restored {
+                    done,
+                    failed,
+                    canceled: cancel.is_canceled(),
+                    loaded,
+                })
+            });
+        match result {
+            Ok(()) => {
+                self.progress.apply(&UiProgress::Manage {
+                    action: ManageAction::Restoring,
+                    done: 0,
+                    total,
+                    current: first_name,
+                    sub_count: None,
+                });
+                cx.notify();
+            }
+            Err(e) => {
+                self.show_error(&e);
+                cx.notify();
+            }
         }
     }
 
@@ -1408,4 +1876,25 @@ impl AppStore {
             cx.notify();
         }
     }
+}
+
+fn read_run_meta(root: &Path) -> Option<LastRunMeta> {
+    let file = config::state_path(root, "run-state.json").ok()?;
+    let value: serde_json::Value = config::read_json(&file).ok().flatten()?;
+    let parse_dt = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+    };
+    let started_at = parse_dt("startedAt");
+    let completed_at = parse_dt("completedAt");
+    if started_at.is_none() && completed_at.is_none() {
+        return None;
+    }
+    Some(LastRunMeta {
+        started_at,
+        completed_at,
+    })
 }

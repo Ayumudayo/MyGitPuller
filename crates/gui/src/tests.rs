@@ -54,7 +54,8 @@ fn search_stays_visible_and_preserves_hangul_across_scale_changes(cx: &mut TestA
 #[gpui_kit::test]
 fn selection_survives_virtual_scroll_sort_and_category_filters(cx: &mut TestAppContext) {
     use crate::{
-        BusyGate, Diagnostic, Filter, Intent, Inventory, LibraryConfig, RepoResult, Repository,
+        BusyGate, Diagnostic, Filter, Inventory, LibraryConfig, RepoResult, Repository,
+        map_model::{MapSelection, MapSort, MapView},
         store::Loaded,
     };
     use std::path::PathBuf;
@@ -98,26 +99,24 @@ fn selection_survives_virtual_scroll_sort_and_category_filters(cx: &mut TestAppC
                     warnings: vec![],
                 },
             });
-            s.checked.extend([first.clone(), last.clone()]);
+            s.selected_paths.extend([first.clone(), last.clone()]);
+            s.map_selection = MapSelection::Repos;
             s.refresh_rows(cx);
-            s.table.update(cx, |t, cx| {
-                t.scroll_to_row(239, cx);
-                t.delegate_mut().sort = (1, false);
-                t.delegate_mut().order();
-            });
         });
         w.render_frame(cx);
         view.update(cx, |s, cx| {
-            assert_eq!(s.visible_retry(cx).len(), 2);
-            s.category = Some("odd".into());
+            assert_eq!(s.selected_paths.len(), 2);
+            s.set_map_sort(MapSort::Changed, w, cx);
+            assert!(s.selected_paths.contains(&first));
+            assert!(s.selected_paths.contains(&last));
+            s.set_map_view(MapView::Changed, w, cx);
+            assert_eq!(s.selected_paths.len(), 2);
+            let odd = s.category_direct_repo_paths("odd");
+            assert_eq!(odd.len(), 120);
+            assert!(odd.contains(&last));
+            s.filter = Filter::Excluded;
             s.refresh_rows(cx);
-            assert_eq!(s.visible_retry(cx), [last.display().to_string()].into());
-            s.act(Intent::SelectVisible, w, cx);
-            assert_eq!(s.visible_retry(cx).len(), 120);
-            assert!(s.checked.contains(&first));
-            s.filter = Filter::Clean;
-            s.refresh_rows(cx);
-            assert!(s.visible_retry(cx).is_empty());
+            assert_eq!(s.table.read(cx).delegate().rows.len(), 0);
             s.busy = BusyGate::Syncing;
             s.scan(root.clone(), w, cx);
             assert_eq!(s.busy, BusyGate::Syncing);
@@ -314,7 +313,8 @@ fn loaded_layout_keeps_search_table_and_detail_visible_across_scales(cx: &mut Te
     let (handle, view, paths) = open_loaded_store(cx, 6);
     cx.update_window(handle, |_, _, cx| {
         view.update(cx, |s, cx| {
-            s.selected = Some(paths[0].clone());
+            s.select_single(paths[0].clone(), cx);
+            s.map_selection = crate::map_model::MapSelection::Repos;
             s.refresh_rows(cx);
         });
     })
@@ -324,25 +324,44 @@ fn loaded_layout_keeps_search_table_and_detail_visible_across_scales(cx: &mut Te
         cx.simulate_window_resize(handle, size(px(width / scale), px(height / scale)));
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
+            let cmd = w.find("command-bar");
             let search = w.find("repository-search");
-            let table = w.find("table");
-            let detail_tab = w.find(("detail-tab", 0usize));
-            let row_sync = w.find("row-sync");
+            let map = w.find("map-pane");
+            let detail = w.find("detail-body");
+            let widen = w.find("panel-widen");
+            assert!(cmd.visible());
             assert!(search.visible());
-            assert!(table.visible());
-            assert!(detail_tab.visible());
-            assert!(row_sync.visible());
+            assert!(map.visible());
+            assert!(detail.visible());
+            assert!(widen.visible());
             assert!(search.bounds().size.height > px(0.));
-            assert!(table.bounds().size.height > px(100.));
-            assert!(table.bounds().top() >= search.bounds().bottom());
-            assert!(detail_tab.bounds().top() >= table.bounds().bottom());
-            // Row actions sit in the detail header (possibly wrapped to its second
-            // line on narrow windows) instead of floating at the bottom of the pane.
-            assert!(row_sync.bounds().top() >= detail_tab.bounds().top() - px(1.));
-            assert!(row_sync.bounds().top() < detail_tab.bounds().bottom() + px(48.));
-            assert!(row_sync.bounds().bottom() <= w.viewport_size().height);
-            // The list gets the larger share of the split by default.
-            assert!(table.bounds().size.height > detail_tab.bounds().size.height * 3.);
+            assert!(map.bounds().top() >= cmd.bounds().bottom() - px(1.));
+            assert!(detail.bounds().left() >= map.bounds().right() - px(1.));
+            assert!(widen.bounds().right() <= w.viewport_size().width);
+            assert!(detail.bounds().bottom() <= w.viewport_size().height + px(1.));
+
+            // Ensure all 6 English command bar controls fit inside viewport width with no overlap.
+            let sync = w.find("sync").bounds();
+            let add = w.find("add-repo").bounds();
+            let mode = w.find("mode-chip").bounds();
+            let hist = w.find("history-menu").bounds();
+            let settings = w.find("settings").bounds();
+            let srch = search.bounds();
+            assert!(sync.right() <= add.left() + px(1.), "sync overlaps add");
+            assert!(add.right() <= srch.left() + px(1.), "add overlaps search");
+            assert!(srch.right() <= mode.left() + px(1.), "search overlaps mode");
+            assert!(
+                mode.right() <= hist.left() + px(1.),
+                "mode overlaps history"
+            );
+            assert!(
+                hist.right() <= settings.left() + px(1.),
+                "history overlaps settings"
+            );
+            assert!(
+                settings.right() <= w.viewport_size().width + px(1.),
+                "settings clipped at {width}"
+            );
         })
         .unwrap();
     }
@@ -434,22 +453,19 @@ fn busy_close_request_replaces_active_modal_with_close_prompt(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn global_shortcuts_work_with_selected_table_row(cx: &mut TestAppContext) {
     use crate::{BusyGate, Cancellation};
-    use gpui_kit::Focusable;
-    let (handle, view, paths) = open_loaded_store(cx, 3);
+    let (handle, view, _) = open_loaded_store(cx, 3);
     let token = Cancellation::new().unwrap();
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |s, cx| {
-            s.selected = Some(paths[0].clone());
             s.refresh_rows(cx);
-            let table_focus = s.table.read(cx).focus_handle(cx);
-            w.focus(&table_focus, cx);
-            assert!(s.sidebar);
+            let map_focus = s.map_focus_handle.clone();
+            w.focus(&map_focus, cx);
         });
         w.render_frame(cx);
-        w.press("ctrl-b", cx);
+        w.press("right", cx);
         w.render_frame(cx);
         view.update(cx, |s, _| {
-            assert!(!s.sidebar);
+            assert_eq!(s.selected_paths.len(), 1);
             s.busy = BusyGate::Syncing;
             s.token = Some(token.clone());
         });
@@ -596,13 +612,13 @@ fn first_scan_shows_progress_panel_instead_of_onboarding(cx: &mut TestAppContext
         });
         w.render_frame(cx);
         assert!(w.try_find("loading-progress").is_some());
-        assert!(w.try_find("run-progress").is_some());
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
 fn bell_opens_a_notification_list_popover(cx: &mut TestAppContext) {
+    use crate::Intent;
     use crate::store::{Notice, NoticeLevel, NoticeSource};
     let (handle, view, _) = open_loaded_store(cx, 2);
     cx.update_window(handle, |_, w, cx| {
@@ -618,7 +634,7 @@ fn bell_opens_a_notification_list_popover(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         assert!(w.try_find("notice-list").is_none());
-        w.click("bell", cx);
+        view.update(cx, |s, cx| s.act(Intent::ShowNotifications, w, cx));
         w.render_frame(cx);
         assert!(w.try_find("notice-list").is_some());
         assert!(w.try_find(("notice", 0usize)).is_some());
@@ -632,7 +648,8 @@ fn bell_opens_a_notification_list_popover(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppContext) {
     use crate::{
-        Diagnostic, Filter, Inventory, LibraryConfig, RepoResult, Repository, store::Loaded,
+        Diagnostic, Intent, Inventory, LibraryConfig, RepoResult, Repository,
+        map_model::MapSelection, store::Loaded,
     };
     use std::path::PathBuf;
     let (handle, view) = cx.update(|cx| {
@@ -665,6 +682,7 @@ fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppC
         RepoResult {
             repo: repos[1].clone(),
             diagnostic: Diagnostic::Updated,
+            commits: vec!["abcdef1 feat (dev)".into()],
             ..Default::default()
         },
     ];
@@ -672,7 +690,10 @@ fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppC
         view.update(cx, |s, cx| {
             s.root = Some(root.clone());
             s.loaded = Some(Loaded {
-                config: LibraryConfig::default(),
+                config: LibraryConfig {
+                    categories: vec!["empty".into()],
+                    ..Default::default()
+                },
                 reports: vec![],
                 history,
                 inventory: Inventory {
@@ -683,26 +704,26 @@ fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppC
                 },
             });
             s.refresh_rows(cx);
-            // All, Failed, Warning, Retry, Updated, Clean, Excluded
-            assert_eq!(s.filter_counts, [4, 1, 0, 1, 1, 0, 0]);
-            s.category = Some("TOOLS".into());
-            s.refresh_rows(cx);
-            let names: Vec<_> = s
-                .table
-                .read(cx)
-                .delegate()
-                .rows
-                .iter()
-                .map(|r| r.repo.name.clone())
-                .collect();
-            assert_eq!(names, vec!["rg", "fd"]);
-            assert_eq!(s.filter_counts[0], 2);
-            s.filter = Filter::Failed;
-            s.refresh_rows(cx);
-            assert_eq!(s.table.read(cx).delegate().rows.len(), 1);
+            let model = s.build_current_map_model(w.viewport_size().width.as_f32(), cx);
+            assert!(model.counts.invariant_ok());
+            assert_eq!(model.counts.total, 4);
+            assert_eq!(model.counts.issues, 1);
+            assert_eq!(model.counts.new_commits, 1);
+            assert_eq!(model.counts.never_synced, 2);
+
+            // Category selection uses DIRECT repositories only (not subtree!).
+            let direct = s.category_direct_repo_paths("tools");
+            assert_eq!(direct.len(), 1);
+            assert!(direct[0].ends_with("rg"));
+
+            // 0-target category sync MUST NOT start a full library sync!
+            s.map_selection = MapSelection::Category("empty".into());
+            assert!(s.category_direct_repo_paths("empty").is_empty());
+            s.act(Intent::SyncCategory, w, cx);
+            assert_eq!(s.busy, crate::BusyGate::Idle);
         });
         w.render_frame(cx);
-        assert!(w.try_find(("category", 0usize)).is_some());
+        assert!(w.try_find(("cat-label", 0usize)).is_some());
     })
     .unwrap();
 }
@@ -710,22 +731,81 @@ fn filter_chips_count_rows_and_categories_select_their_subtree(cx: &mut TestAppC
 #[gpui_kit::test]
 fn first_force_mirror_sync_asks_for_one_time_confirmation(cx: &mut TestAppContext) {
     use crate::Intent;
-    let (handle, view, _) = open_loaded_store(cx, 2);
+    use mygitpuller_core::sync::{Diagnostic, KeptFiles, RepoResult};
+    let (handle, view, paths) = open_loaded_store(cx, 3);
     cx.update_window(handle, |_, w, cx| {
+        // Under E-plan, starting sync does NOT open confirm_force_mirror beforehand.
         view.update(cx, |s, cx| {
-            assert!(!s.settings.force_mirror_acknowledged);
-            s.act(Intent::Sync, w, cx);
+            let d = s.loaded.as_mut().unwrap();
+            d.history[0] = RepoResult {
+                repo: d.inventory.repos[0].clone(),
+                diagnostic: Diagnostic::Warning,
+                kept: Some(KeptFiles {
+                    modified: 2,
+                    files: vec!["src/a.rs".into(), "src/b.rs".into()],
+                    hash: "hash-0".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            d.history[1] = RepoResult {
+                repo: d.inventory.repos[1].clone(),
+                diagnostic: Diagnostic::Warning,
+                kept: Some(KeptFiles {
+                    ignored: 1,
+                    files: vec![".env".into()],
+                    hash: "hash-1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            // Open kept_files_dialog with stopped repos.
+            s.kept_files_dialog(vec![paths[0].clone(), paths[1].clone()], w, cx);
         });
         w.render_frame(cx);
         assert!(w.has_active_dialog(cx));
-        assert!(w.try_find("commit-draft").is_some());
-        assert!(w.try_find(("draft-field", 0usize)).is_none());
-        w.click("cancel-draft", cx);
+        assert!(w.try_find("kept-files-dialog").is_some());
+        assert!(w.try_find("kept-keep-all").is_some());
+        assert!(w.try_find("kept-wipe").is_some());
+        assert_eq!(w.find("kept-keep-all").focused(), Some(true));
+
+        // Escape acts as "Keep all" (closes without syncing).
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        assert!(!w.has_active_dialog(cx));
+        assert_eq!(view.read(cx).busy, crate::BusyGate::Idle);
+
+        // Re-open, toggle ONLY repo 0 to wipe, verify Enter/Esc vs button behavior.
+        view.update(cx, |s, cx| {
+            s.kept_files_dialog(vec![paths[0].clone(), paths[1].clone()], w, cx);
+        });
+        w.render_frame(cx);
+        w.click(("kept-wipe-opt", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("kept-files-note").is_some());
+        // Click red wipe button -> only repo 0 is submitted (busy leaves Idle).
+        w.click("kept-wipe", cx);
         w.render_frame(cx);
         assert!(!w.has_active_dialog(cx));
-        view.update(cx, |s, _| {
-            assert!(!s.settings.force_mirror_acknowledged);
-            assert_eq!(s.busy, crate::BusyGate::Idle);
+        view.update(cx, |s, cx| {
+            assert_eq!(s.progress.scope.len(), 1);
+            assert!(
+                s.progress
+                    .scope
+                    .contains(&mygitpuller_core::path::identity(&paths[0]))
+            );
+            assert!(
+                !s.progress
+                    .scope
+                    .contains(&mygitpuller_core::path::identity(&paths[1]))
+            );
+            if let Some(t) = &s.token {
+                t.cancel();
+            }
+            s.act(Intent::Cancel, w, cx);
         });
     })
     .unwrap();
@@ -771,74 +851,162 @@ fn settings_dialog_opens_during_scan_and_saves_default_terminal(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn retry_column_and_controls_appear_only_when_retryable_failures_exist(cx: &mut TestAppContext) {
-    use crate::{Diagnostic, Intent};
+    use crate::{
+        Diagnostic, Intent,
+        map_model::{IssueKind, MapSelection},
+    };
     let (handle, view, paths) = open_loaded_store(cx, 3);
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        view.update(cx, |s, cx| {
-            assert!(!s.has_retryable);
-            assert!(!s.table.read(cx).delegate().show_check);
-        });
-        assert!(w.try_find("check-visible").is_none());
-        assert!(w.try_find("retry-checked").is_none());
+        // No issues -> no issue cards shown.
+        assert!(w.try_find(("issue-card", 0usize)).is_none());
 
-        // Turn one repository into a retryable failure.
+        // StaleLockRemoved is NOT an issue card.
         view.update(cx, |s, cx| {
             let h = &mut s.loaded.as_mut().unwrap().history[0];
-            h.diagnostic = Diagnostic::NetworkTimeout;
-            h.error = Some("timed out".into());
+            h.diagnostic = Diagnostic::StaleLockRemoved;
             s.refresh_rows(cx);
         });
         w.render_frame(cx);
-        view.update(cx, |s, cx| {
-            assert!(s.has_retryable);
-            assert!(s.table.read(cx).delegate().show_check);
-        });
-        assert!(w.try_find("check-visible").is_some());
-        assert!(w.try_find("retry-checked").is_none());
+        assert!(w.try_find(("issue-card", 0usize)).is_none());
 
-        // Select visible retryable failures -> contextual Retry Selected button appears.
+        // Add two AuthenticationFailure repos (`retryable() == false`).
         view.update(cx, |s, cx| {
-            s.act(Intent::SelectVisible, w, cx);
-            assert!(s.checked.contains(&paths[0]));
-        });
-        w.render_frame(cx);
-        assert!(w.try_find("retry-checked").is_some());
-
-        // Switching to a filter with no retryable rows hides the retry checkbox column completely.
-        view.update(cx, |s, cx| {
-            s.filter = crate::Filter::Clean;
+            for i in 0..2 {
+                let h = &mut s.loaded.as_mut().unwrap().history[i];
+                h.diagnostic = Diagnostic::AuthenticationFailure;
+                h.error = Some("Permission denied".into());
+            }
             s.refresh_rows(cx);
-            assert!(!s.table.read(cx).delegate().show_check);
         });
         w.render_frame(cx);
-        assert!(w.try_find("check-visible").is_none());
+        assert!(w.try_find(("issue-card", 0usize)).is_some());
+        w.click(("issue-card", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            view.read(cx).map_selection,
+            MapSelection::Issue(IssueKind::AuthenticationFailure)
+        );
+        assert!(w.try_find("issue-retry").is_some());
+        assert_eq!(
+            view.read(cx)
+                .issue_repo_paths(IssueKind::AuthenticationFailure)
+                .len(),
+            2
+        );
+
+        // RetryIssue MUST trigger sync even for non-retryable Diagnostic::AuthenticationFailure.
+        w.click("issue-retry", cx);
+        w.render_frame(cx);
+        view.update(cx, |s, cx| {
+            assert_eq!(s.progress.scope.len(), 2);
+            assert!(
+                s.progress
+                    .scope
+                    .contains(&mygitpuller_core::path::identity(&paths[0]))
+            );
+            assert!(
+                s.progress
+                    .scope
+                    .contains(&mygitpuller_core::path::identity(&paths[1]))
+            );
+            if let Some(t) = &s.token {
+                t.cancel();
+            }
+            s.act(Intent::Cancel, w, cx);
+        });
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
 fn structured_detail_pane_renders_summary_and_all_three_tabs(cx: &mut TestAppContext) {
-    let (handle, view, paths) = open_loaded_store(cx, 2);
+    use crate::map_model::{IssueKind, MapSelection};
+    use crate::store::{ActiveRepo, Phase};
+    use mygitpuller_core::sync::{Diagnostic, SyncStep};
+    use std::time::{Duration, Instant};
+
+    let (handle, view, paths) = open_loaded_store(cx, 3);
+    cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
-        // Unselected -> KPI cards rendered, clickable to filter.
-        assert!(w.try_find(("summary-kpi", 0usize)).is_some());
+        // State 10: None -> Last sync panel
+        assert!(w.try_find("summary-view").is_some());
+
+        // State 1: Single repo with >30 commits (virtualized + search + hide merges)
         view.update(cx, |s, cx| {
-            s.selected = Some(paths[0].clone());
             let h = &mut s.loaded.as_mut().unwrap().history[0];
-            h.commits.push("abcdef1 Initial commit (Maru)".into());
-            s.refresh_rows(cx);
+            h.diagnostic = Diagnostic::Updated;
+            h.commits = (0..45)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        format!("{i:07x} Merge branch feature-{i} (bot)")
+                    } else {
+                        format!("{i:07x} Fix issue #{i} (alice)")
+                    }
+                })
+                .collect();
+            s.select_single(paths[0].clone(), cx);
+            s.map_selection = MapSelection::Repos;
+            cx.notify();
         });
         w.render_frame(cx);
-        for tab in 0..3 {
-            view.update(cx, |s, cx| {
-                s.tab = tab;
-                cx.notify();
-            });
-            w.render_frame(cx);
-            assert!(w.try_find(("detail-tab", tab)).is_some());
-        }
+        assert!(w.try_find("detail-commits").is_some());
+        assert!(w.try_find("commit-search").is_some());
+        assert!(w.try_find("commit-hide-merges").is_some());
+        assert!(w.try_find("commit-virtual-list").is_some());
+
+        // Toggle wide panel & folds
+        let narrow_w = w.find("detail-body").bounds().size.width;
+        w.click("panel-widen", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).panel_wide);
+        assert!(w.find("detail-body").bounds().size.width > narrow_w);
+        w.click("fold-ops", cx);
+        w.click("fold-info", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).panel_fold_ops);
+        assert!(view.read(cx).panel_fold_info);
+
+        // State 6: Running repo with 6-step list
+        view.update(cx, |s, cx| {
+            let id = mygitpuller_core::path::identity(&paths[0]);
+            s.progress.phase = Phase::Syncing;
+            s.progress.active.insert(
+                id,
+                ActiveRepo {
+                    path: paths[0].clone(),
+                    name: "repo-000".into(),
+                    lane: 0,
+                    step: SyncStep::Fetch,
+                    started_at: Instant::now() - Duration::from_secs(8),
+                    step_started_at: Instant::now() - Duration::from_secs(5),
+                    finished_steps: vec![(SyncStep::LockCheck, Duration::from_millis(120))],
+                },
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("detail-step-list").is_some());
+        assert!(w.try_find("detail-cancel").is_some());
+
+        // Clear running state -> test Category (7) and Issue (8)
+        view.update(cx, |s, cx| {
+            s.progress.active.clear();
+            s.progress.phase = Phase::Idle;
+            s.map_selection = MapSelection::Category("even".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("category-detail").is_some());
+
+        view.update(cx, |s, cx| {
+            s.loaded.as_mut().unwrap().history[1].diagnostic = Diagnostic::NetworkTimeout;
+            s.map_selection = MapSelection::Issue(IssueKind::NetworkTimeout);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("issue-detail").is_some());
     })
     .unwrap();
 }
@@ -848,21 +1016,15 @@ fn ctrl_and_shift_selection_drives_multi_selection_inspector_and_reveal(cx: &mut
     let (handle, view, _) = open_loaded_store(cx, 5);
     cx.update_window(handle, |_, w, cx| {
         let visible = view.update(cx, |s, cx| {
-            let visible: Vec<_> = s
-                .table
-                .read(cx)
-                .delegate()
-                .rows
-                .iter()
-                .map(|r| r.repo.path.clone())
-                .collect();
-            s.handle_row_click(0, false, false, cx);
+            let visible = s.map_visible_order.clone();
+            assert_eq!(visible.len(), 5);
+            s.handle_tile_click(visible[0].clone(), false, false, cx);
             assert_eq!(s.selected_paths.len(), 1);
-            // Ctrl+click row 2 toggles it into selection.
-            s.handle_row_click(2, true, false, cx);
+            // Ctrl+click tile 2 toggles it into selection.
+            s.handle_tile_click(visible[2].clone(), true, false, cx);
             assert_eq!(s.selected_paths.len(), 2);
-            // Shift+click row 4 selects contiguous range 2..=4 (from anchor 2).
-            s.handle_row_click(4, false, true, cx);
+            // Shift+click tile 4 selects contiguous range 2..=4 (from anchor 2).
+            s.handle_tile_click(visible[4].clone(), false, true, cx);
             assert_eq!(s.selected_paths.len(), 3);
             assert!(s.selected_paths.contains(&visible[2]));
             assert!(s.selected_paths.contains(&visible[3]));
@@ -872,7 +1034,7 @@ fn ctrl_and_shift_selection_drives_multi_selection_inspector_and_reveal(cx: &mut
         w.render_frame(cx);
         assert!(w.try_find("multi-selection-view").is_some());
 
-        // Reveal repo clears multi-selection and selects the target row.
+        // Reveal repo clears multi-selection and selects the target tile.
         view.update(cx, |s, cx| {
             s.reveal_repo(visible[1].clone(), w, cx);
             assert_eq!(s.selected_paths.len(), 1);
@@ -1096,9 +1258,8 @@ fn excluded_tab_isolates_excluded_repos_from_all_and_failed_and_supports_round_t
                 ],
             });
             s.refresh_rows(cx);
-            assert_eq!(s.filter_counts[0], 2); // All
-            assert_eq!(s.filter_counts[1], 1); // Failed
-            assert_eq!(s.filter_counts[6], 0); // Excluded
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.repos.len(), 2);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.excluded_repos.len(), 0);
             s.select_single(dead_repo.path.clone(), cx);
             s.act(Intent::ExcludeSelection, w, cx);
         });
@@ -1121,10 +1282,9 @@ fn excluded_tab_isolates_excluded_repos_from_all_and_failed_and_supports_round_t
 
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |s, cx| {
-            // PlayerScope is no longer in All or Failed; it lives exclusively in Excluded.
-            assert_eq!(s.filter_counts[0], 1);
-            assert_eq!(s.filter_counts[1], 0);
-            assert_eq!(s.filter_counts[6], 1);
+            // PlayerScope is no longer in active repos; it lives exclusively in Excluded.
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.repos.len(), 1);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.excluded_repos.len(), 1);
             assert!(s.is_repo_excluded(&dead_repo.path));
             s.filter = Filter::Excluded;
             s.refresh_rows(cx);
@@ -1159,8 +1319,8 @@ fn excluded_tab_isolates_excluded_repos_from_all_and_failed_and_supports_round_t
 
     cx.update_window(handle, |_, _, cx| {
         view.update(cx, |s, _| {
-            assert_eq!(s.filter_counts[0], 2);
-            assert_eq!(s.filter_counts[6], 0);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.repos.len(), 2);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.excluded_repos.len(), 0);
             assert!(!s.is_repo_excluded(&dead_repo.path));
         });
     })
@@ -1233,7 +1393,7 @@ fn remove_repos_updates_inventory_in_place_and_surfaces_error_banner_on_lock(
                 history: vec![],
             });
             s.refresh_rows(cx);
-            assert_eq!(s.filter_counts[0], 2);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.repos.len(), 2);
             s.remove_repos(vec![drop_me.clone()], w, cx);
         });
         w.render_frame(cx);
@@ -1256,7 +1416,7 @@ fn remove_repos_updates_inventory_in_place_and_surfaces_error_banner_on_lock(
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |s, _| {
             assert!(!drop_me.exists());
-            assert_eq!(s.filter_counts[0], 1);
+            assert_eq!(s.loaded.as_ref().unwrap().inventory.repos.len(), 1);
             assert!(!s.active_banner().unwrap().error);
         });
         w.render_frame(cx);
@@ -1553,8 +1713,7 @@ fn add_button_is_visible_and_archive_opens_as_a_table_view(cx: &mut TestAppConte
             "add button is in the command bar"
         );
         assert!(w.try_find("more").is_none(), "the overflow menu is gone");
-        assert!(w.try_find("sidebar-archive").is_some());
-        assert!(w.try_find("sidebar-reports").is_some());
+        assert!(w.try_find("history-menu").is_some());
 
         view.update(cx, |s, cx| {
             let config = &mut s.loaded.as_mut().unwrap().config;
@@ -1648,7 +1807,7 @@ fn escape_clears_search_or_closes_menus_before_canceling(cx: &mut TestAppContext
         assert_eq!(s.search.read(cx).value().as_ref(), "");
         assert_eq!(s.table.read(cx).delegate().rows.len(), 3);
 
-        w.click("root", cx);
+        w.click("history-menu", cx);
         w.render_frame(cx);
     })
     .unwrap();
@@ -1673,6 +1832,7 @@ fn sync_scope_follows_the_category_and_ignores_the_search(cx: &mut TestAppContex
     let (handle, view, paths) = open_loaded_store(cx, 5);
     cx.update_window(handle, |_, w, cx| {
         view.update(cx, |s, cx| {
+            // Under E-plan, main sync button / F5 ALWAYS covers the entire library.
             assert_eq!(s.sync_scope_count(), 5);
             s.search.update(cx, |i, cx| i.set_value("repo-001", w, cx));
             s.refresh_rows(cx);
@@ -1682,10 +1842,9 @@ fn sync_scope_follows_the_category_and_ignores_the_search(cx: &mut TestAppContex
                 vec![paths[1].display().to_string()]
             );
             s.search.update(cx, |i, cx| i.set_value("", w, cx));
-            s.category = Some("even".into());
-            s.refresh_rows(cx);
-            assert_eq!(s.sync_scope_count(), 3);
-            assert_eq!(s.visible_sync(cx).len(), 3);
+            s.map_selection = crate::map_model::MapSelection::Category("even".into());
+            assert_eq!(s.sync_scope_count(), 5);
+            assert_eq!(s.category_direct_repo_paths("even").len(), 3);
             // The archive lists nothing that can be synchronized.
             s.show_archive(cx);
             assert_eq!(s.sync_scope_count(), 5);
@@ -1754,6 +1913,7 @@ fn bulk_restore_continues_past_a_failure_and_reports_it(cx: &mut TestAppContext)
         done,
         failed,
         canceled,
+        loaded: _,
     } = outcome
     else {
         panic!("unexpected outcome");
@@ -1832,4 +1992,417 @@ fn escape_closes_settings_after_switching_away_from_a_focused_input(cx: &mut Tes
     cx.run_until_parked();
     cx.update_window(handle, |_, w, cx| assert!(!w.has_active_dialog(cx)))
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn fixture_320_repos_renders_across_viewports_in_ko_and_en(cx: &mut TestAppContext) {
+    use crate::{Diagnostic, Inventory, LibraryConfig, RepoResult, Repository, store::Loaded};
+    use std::path::PathBuf;
+
+    for locale in [Locale::Ko, Locale::En] {
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+                AppStore::open(locale, w, cx)
+            })
+            .unwrap()
+        });
+        let root = PathBuf::from(r"C:\fixture-320");
+        let cats = ["Alpha", "Alpha/Sub", "Beta", "Gamma", "Delta", "Epsilon"];
+        let repos: Vec<_> = (0..320)
+            .map(|i| Repository {
+                name: format!("plugin-{i:03}"),
+                path: root.join(format!("plugin-{i:03}")),
+                category: cats[i % cats.len()].into(),
+                branch: Some("main".into()),
+                head: Some("1234567".into()),
+                ..Default::default()
+            })
+            .collect();
+        let history: Vec<_> = repos
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let (diag, commits) = match i % 20 {
+                    0 => (Diagnostic::NetworkTimeout, vec![]),
+                    1 => (Diagnostic::SubmoduleFailure, vec![]),
+                    2..=4 => (
+                        Diagnostic::Updated,
+                        (0..(i % 9 + 1))
+                            .map(|c| format!("{c:07x} Update #{c} (dev)"))
+                            .collect(),
+                    ),
+                    _ => (Diagnostic::Clean, vec![]),
+                };
+                RepoResult {
+                    repo: r.clone(),
+                    diagnostic: diag,
+                    error: (diag == Diagnostic::NetworkTimeout).then(|| "timed out".into()),
+                    commits,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |s, cx| {
+                s.root = Some(root.clone());
+                s.loaded = Some(Loaded {
+                    config: LibraryConfig::default(),
+                    reports: vec![],
+                    history,
+                    inventory: Inventory {
+                        root: root.clone(),
+                        repos,
+                        excluded_repos: vec![],
+                        warnings: vec![],
+                    },
+                });
+                s.refresh_rows(cx);
+            });
+        })
+        .unwrap();
+
+        for (w_px, h_px) in [(1440., 1080.), (1100., 720.), (960., 640.)] {
+            cx.simulate_window_resize(handle, size(px(w_px), px(h_px)));
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                let model = view
+                    .read(cx)
+                    .build_current_map_model(w.viewport_size().width.as_f32(), cx);
+                assert!(model.counts.invariant_ok());
+                assert_eq!(model.counts.total, 320);
+
+                // Verify command bar controls stay non-overlapping and inside viewport bounds.
+                let sync = w.find("sync").bounds();
+                let add = w.find("add-repo").bounds();
+                let srch = w.find("repository-search").bounds();
+                let mode = w.find("mode-chip").bounds();
+                let hist = w.find("history-menu").bounds();
+                let settings = w.find("settings").bounds();
+                assert!(
+                    sync.right() <= add.left() + px(1.),
+                    "{locale:?} {w_px}: sync/add"
+                );
+                assert!(
+                    add.right() <= srch.left() + px(1.),
+                    "{locale:?} {w_px}: add/srch"
+                );
+                assert!(
+                    srch.right() <= mode.left() + px(1.),
+                    "{locale:?} {w_px}: srch/mode"
+                );
+                assert!(
+                    mode.right() <= hist.left() + px(1.),
+                    "{locale:?} {w_px}: mode/hist"
+                );
+                assert!(
+                    hist.right() <= settings.left() + px(1.),
+                    "{locale:?} {w_px}: hist/settings"
+                );
+                assert!(
+                    settings.right() <= w.viewport_size().width + px(1.),
+                    "{locale:?} {w_px}: settings clipped"
+                );
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn map_keyboard_navigation_arrows_enter_escape(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_loaded_store(cx, 6);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            let focus = s.map_focus_handle.clone();
+            w.focus(&focus, cx);
+        });
+        w.render_frame(cx);
+        w.press("right", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).selected_paths.len(), 1);
+        let first_sel = view.read(cx).selected.clone();
+
+        w.press("right", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).selected_paths.len(), 1);
+        assert_ne!(view.read(cx).selected, first_sel);
+
+        // Enter toggles off the currently selected sole tile.
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selected_paths.is_empty());
+
+        // Enter again re-selects it, then Escape clears selection.
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).selected_paths.len(), 1);
+
+        // Escape clears selection when idle and search is empty.
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).selected_paths.is_empty());
+        assert_eq!(
+            view.read(cx).map_selection,
+            crate::map_model::MapSelection::None
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn kept_files_dialog_skips_when_empty_and_persists_last_hashes(cx: &mut TestAppContext) {
+    use mygitpuller_core::sync::{Diagnostic, KeptFiles, RepoResult};
+    let (handle, view, paths) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        // No kept repos -> dialog must NOT open.
+        view.update(cx, |s, cx| {
+            s.kept_files_dialog(vec![paths[0].clone()], w, cx);
+        });
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+
+        // Add kept repo and verify pending_kept_dialog opens via defer when idle and no dialog active.
+        view.update(cx, |s, cx| {
+            let d = s.loaded.as_mut().unwrap();
+            d.history[0] = RepoResult {
+                repo: d.inventory.repos[0].clone(),
+                diagnostic: Diagnostic::Warning,
+                kept: Some(KeptFiles {
+                    untracked: 1,
+                    files: vec!["notes.txt".into()],
+                    hash: "h-1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            s.pending_kept_dialog = Some(vec![paths[0].clone()]);
+            cx.notify();
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.has_active_dialog(cx));
+        assert!(w.try_find("kept-files-dialog").is_some());
+        assert!(view.read(cx).pending_kept_dialog.is_none());
+        w.click("kept-keep-all", cx);
+        w.render_frame(cx);
+        assert!(!w.has_active_dialog(cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn managing_activity_bar_shows_progress_in_archive_and_map_views(cx: &mut TestAppContext) {
+    use crate::store::{BusyGate, ManageAction, UiProgress};
+    use crate::{Cancellation, Filter, Intent};
+    let (handle, view, _) = open_loaded_store(cx, 3);
+    let token = Cancellation::new().unwrap();
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.locale = Locale::Ko;
+            s.busy = BusyGate::Managing;
+            s.busy_visible = true;
+            s.token = Some(token.clone());
+            s.progress.apply(&UiProgress::Manage {
+                action: ManageAction::Purging,
+                done: 1,
+                total: 3,
+                current: "BossMod".into(),
+                sub_count: Some(420),
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("activity-bar").is_some());
+        assert!(w.try_find("activity-cancel").is_some());
+        assert!(w.try_find("cancel").is_some());
+        let txt = view.read(cx).progress_text();
+        assert!(txt.contains("영구 삭제하는 중"), "{txt}");
+        assert!(txt.contains("BossMod"), "{txt}");
+        assert!(txt.contains("420"), "{txt}");
+
+        // Switch to Archive view -> activity bar stays visible above Archive pane.
+        view.update(cx, |s, cx| {
+            s.filter = Filter::Archive;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("activity-bar").is_some());
+
+        // Clicking cancel enters canceling state and cancels the token.
+        view.update(cx, |s, cx| s.act(Intent::Cancel, w, cx));
+        w.render_frame(cx);
+        assert!(token.is_canceled());
+        assert!(view.read(cx).canceling);
+        assert_eq!(view.read(cx).progress_text(), "취소하는 중…");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn purge_archived_updates_in_place_and_cleans_missing_archive(cx: &mut TestAppContext) {
+    use crate::store::Loaded;
+    use crate::table::ArchiveState;
+    use mygitpuller_core::{
+        config::{LibraryConfig, RemovedRecord},
+        inventory::{Inventory, ScanOptions},
+        management,
+        path::CanonicalPath,
+        platform::Cancellation,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CanonicalPath::existing(dir.path())
+        .unwrap()
+        .as_path()
+        .to_owned();
+    let repo_dir = root.join("Plugins").join("Gone");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cancel = Cancellation::new().unwrap();
+    let archive_path = management::remove(&root, &repo_dir.display().to_string(), &cancel).unwrap();
+    let missing_path = root.join(".mygitpuller").join("removed").join("MissingOne");
+    let mut cfg = LibraryConfig::load(&root).unwrap();
+    cfg.removed_repositories.push(RemovedRecord {
+        name: "MissingOne".into(),
+        category: "Plugins".into(),
+        original_path: root.join("Plugins").join("MissingOne"),
+        removed_path: missing_path.clone(),
+        remote_url: None,
+        removed_at: chrono::Utc::now().to_rfc3339(),
+        delete_pending: false,
+    });
+    cfg.save(&cancel).unwrap();
+    let inv = Inventory::scan_with_options(
+        &root,
+        &[],
+        ScanOptions {
+            details: true,
+            compute_dirty: false,
+            compute_ahead_behind: false,
+            workers: 2,
+            include_excluded: true,
+        },
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            AppStore::open(Locale::Ko, w, cx)
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.root = Some(root.clone());
+            let selected: Vec<_> = cfg
+                .removed_repositories
+                .iter()
+                .map(|r| (r.clone(), ArchiveState::of(r)))
+                .collect();
+            s.loaded = Some(Loaded {
+                config: cfg,
+                inventory: inv,
+                reports: vec![],
+                history: vec![],
+            });
+            s.show_archive(cx);
+            s.purge_archived(selected, w, cx);
+            assert!(s.is_visual_busy());
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("activity-bar").is_some());
+    })
+    .unwrap();
+
+    for _ in 0..80 {
+        cx.run_until_parked();
+        let done = cx
+            .update_window(handle, |_, _, cx| {
+                view.read(cx).busy == crate::BusyGate::Idle
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, _| {
+            assert!(!archive_path.exists());
+            assert_eq!(s.archive_count(), 0);
+            assert!(!s.pending_scan);
+            let banner = s.active_banner().unwrap();
+            assert!(!banner.error);
+            assert!(banner.text.contains("2개"), "{}", banner.text);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn archive_side_by_side_layout_renders_cleanly_at_1440_and_960(cx: &mut TestAppContext) {
+    use mygitpuller_core::config::RemovedRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let removed = dir.path().join(".mygitpuller").join("removed");
+    let restorable = removed.join("Restorable");
+    let in_use = removed.join("InUse");
+    let occupied = dir.path().join("Plugins").join("InUse");
+    for p in [&restorable, &in_use, &occupied] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let rec = |name: &str, rp: std::path::PathBuf| RemovedRecord {
+        name: name.into(),
+        category: "Plugins".into(),
+        original_path: dir.path().join("Plugins").join(name),
+        removed_path: rp,
+        remote_url: Some(format!("https://github.com/example/{name}.git")),
+        removed_at: chrono::Utc::now().to_rfc3339(),
+        delete_pending: false,
+    };
+    let (handle, view, _) = open_loaded_store(cx, 2);
+    cx.update_window(handle, |_, w, cx| {
+        view.update(cx, |s, cx| {
+            s.loaded.as_mut().unwrap().config.removed_repositories = vec![
+                rec("Restorable", restorable.clone()),
+                rec("InUse", in_use.clone()),
+                rec("Missing", removed.join("Missing")),
+            ];
+            s.show_archive(cx);
+            s.select_single(restorable.clone(), cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    for (width, height) in [(1440., 1080.), (960., 640.)] {
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let list = w.find("archive-list-root").bounds();
+            let panel = w.find("archive-detail-panel").bounds();
+            assert!(w.try_find(("archive-row", 0usize)).is_some());
+            assert!(w.try_find("archive-detail").is_some());
+            assert!(w.try_find("archive-back").is_some());
+            assert!(w.try_find("panel-widen").is_some());
+            assert!(list.right() <= panel.left() + px(1.));
+            assert!(panel.right() <= w.viewport_size().width + px(1.));
+        })
+        .unwrap();
+    }
 }

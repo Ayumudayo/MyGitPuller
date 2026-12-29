@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{map_model::MapSelection, *};
 
 impl AppStore {
     pub(crate) fn visible_retry(&self, cx: &App) -> BTreeSet<String> {
@@ -14,6 +14,13 @@ impl AppStore {
 
     /// Synchronizable repositories the search and filters currently show.
     pub(crate) fn visible_sync(&self, cx: &App) -> BTreeSet<String> {
+        if self.filter == Filter::All {
+            return self
+                .map_visible_order
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+        }
         self.table
             .read(cx)
             .delegate()
@@ -24,20 +31,9 @@ impl AppStore {
             .collect()
     }
 
-    /// Repositories the main sync button and F5 cover: the selected category's
-    /// subtree or the whole library, regardless of the search text and filters.
+    /// Total non-excluded repositories in the library (the main sync button & F5 scope).
     pub(crate) fn sync_scope_count(&self) -> usize {
-        self.loaded.as_ref().map_or(0, |d| {
-            d.inventory
-                .repos
-                .iter()
-                .filter(|r| {
-                    self.category
-                        .as_ref()
-                        .is_none_or(|c| category_contains(c, &r.category))
-                })
-                .count()
-        })
+        self.loaded.as_ref().map_or(0, |d| d.inventory.repos.len())
     }
 
     pub(crate) fn act(&mut self, intent: Intent, w: &mut Window, cx: &mut Context<Self>) {
@@ -48,16 +44,19 @@ impl AppStore {
                     | Intent::Copy
                     | Intent::CopyPath
                     | Intent::CopyRemoteUrl
-                    | Intent::ToggleSidebar
+                    | Intent::CopyIssueList
                     | Intent::Settings
                     | Intent::OpenLogs
                     | Intent::Folder
+                    | Intent::OpenCategoryFolder
                     | Intent::Terminal
                     | Intent::TerminalPick
                     | Intent::Remote
                     | Intent::ArchiveOpenFolder
                     | Intent::ArchiveOpenRemote
                     | Intent::ArchiveOpenOriginal
+                    | Intent::ShowNotifications
+                    | Intent::ShowMap
             )
         {
             return;
@@ -66,16 +65,116 @@ impl AppStore {
         match intent {
             Intent::Cancel => {
                 if let Some(t) = &self.token {
-                    t.cancel()
+                    self.canceling = true;
+                    t.cancel();
                 }
             }
-            Intent::ToggleSidebar => self.sidebar = !self.sidebar,
             Intent::Rescan => {
                 if let Some(p) = self.root.clone() {
                     self.scan(p, w, cx)
                 }
             }
             Intent::Root => self.root_dialog(w, cx),
+            Intent::ShowExcluded => {
+                self.filter = Filter::Excluded;
+                self.category = None;
+                self.clear_selection(cx);
+                self.refresh_rows(cx);
+            }
+            Intent::ShowMap => {
+                self.filter = Filter::All;
+                self.category = None;
+                self.clear_selection(cx);
+                self.refresh_rows(cx);
+            }
+            Intent::ShowNotifications => self.notifications_dialog(w, cx),
+            Intent::SyncCategory => {
+                if let MapSelection::Category(cat) = self.map_selection.clone() {
+                    let paths = self.category_direct_repo_paths(&cat);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    let sel = Selection {
+                        repositories: paths.into_iter().map(|p| p.display().to_string()).collect(),
+                        ..Selection::default()
+                    };
+                    if let Err(e) = self.sync(sel, false, false, w, cx) {
+                        self.show_error(&e);
+                    }
+                }
+            }
+            Intent::OpenCategoryFolder => {
+                if let MapSelection::Category(cat) = self.map_selection.clone()
+                    && let Some(root) = self.root.clone()
+                {
+                    let target = if cat.is_empty() { root } else { root.join(cat) };
+                    self.open_folder(&target);
+                }
+            }
+            Intent::RenameCategory => {
+                if let MapSelection::Category(cat) = self.map_selection.clone()
+                    && !cat.is_empty()
+                {
+                    self.rename_category_dialog(cat, w, cx);
+                }
+            }
+            Intent::RetryIssue => {
+                if let MapSelection::Issue(kind) = self.map_selection.clone() {
+                    let paths = self.issue_repo_paths(kind);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    // Intentionally ignores Diagnostic::retryable() (SPEC §5).
+                    let sel = Selection {
+                        repositories: paths.into_iter().map(|p| p.display().to_string()).collect(),
+                        ..Selection::default()
+                    };
+                    if let Err(e) = self.sync(sel, false, true, w, cx) {
+                        self.show_error(&e);
+                    }
+                }
+            }
+            Intent::ExcludeIssue => {
+                if let MapSelection::Issue(kind) = self.map_selection.clone() {
+                    let paths = self.issue_repo_paths(kind);
+                    if !paths.is_empty() {
+                        self.set_exclusions(paths, true, w, cx);
+                    }
+                }
+            }
+            Intent::CopyIssueList => {
+                if let MapSelection::Issue(kind) = self.map_selection.clone() {
+                    let paths = self.issue_repo_paths(kind);
+                    let text = if let Some(data) = &self.loaded {
+                        let ids: BTreeSet<String> = paths
+                            .iter()
+                            .map(|p| mygitpuller_core::path::identity(p))
+                            .collect();
+                        data.inventory
+                            .repos
+                            .iter()
+                            .filter(|r| ids.contains(&mygitpuller_core::path::identity(&r.path)))
+                            .map(|r| format!("{}\t{}", r.name, r.path.display()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }
+            Intent::ReviewKeptFiles => {
+                let paths = self.kept_repo_paths_for_review();
+                if !paths.is_empty() {
+                    self.kept_files_dialog(paths, w, cx);
+                }
+            }
             Intent::Sync
             | Intent::SyncSelection
             | Intent::SyncVisible
@@ -147,17 +246,11 @@ impl AppStore {
                         }
                         retry_mode = true;
                     }
-                    _ => sel.category = self.category.clone(),
+                    // Intent::Sync and Intent::Preview always target the whole library
+                    // regardless of selected category or search query (SPEC §7).
+                    _ => sel.category = None,
                 }
                 let preview = matches!(intent, Intent::Preview | Intent::PreviewSelection);
-                let force = self
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|d| d.config.default_options.sync_mode() == SyncMode::ForceMirror);
-                if !preview && force && !self.settings.force_mirror_acknowledged {
-                    self.confirm_force_mirror(sel, retry_mode, w, cx);
-                    return;
-                }
                 if let Err(e) = self.sync(sel, preview, retry_mode, w, cx) {
                     self.show_error(&e);
                 }
@@ -364,152 +457,58 @@ impl AppStore {
             return l.text(Text::SelectRepositoryPrompt).into();
         };
         let result = self.selected_result();
-        match self.tab {
-            0 => {
-                let mut out = format!(
-                    "{}\n{}  {}  →  {}\n{}",
-                    repo.path.display(),
-                    repo.branch.as_deref().unwrap_or("HEAD"),
-                    repo.head.as_deref().unwrap_or("—"),
-                    repo.upstream.as_deref().unwrap_or("—"),
-                    repo.remote_url.as_deref().unwrap_or("—")
-                );
-                let changes = match repo.dirty {
-                    Some(true) => l.text(Text::DirtyWorktree),
-                    Some(false) => l.text(Text::CleanWorktree),
-                    None => "—",
-                };
-                out.push_str(&format!(
-                    "\n{changes} · ↑ {} / ↓ {}",
-                    repo.ahead.map_or("—".into(), |n| n.to_string()),
-                    repo.behind.map_or("—".into(), |n| n.to_string())
-                ));
-                if let Some(r) = result {
-                    let msg = l.diagnostic(r.diagnostic);
-                    out.push_str(&format!("\n\n[{}] {}", msg.title, msg.description));
-                    if !msg.action.is_empty() {
-                        out.push_str(&format!("\n{}", msg.action));
-                    }
-                    if let Some(err) = &r.error {
-                        out.push_str(&format!("\n{err}"));
-                    }
-                    if !r.messages.is_empty() {
-                        out.push('\n');
-                        out.push_str(&r.messages.join("\n"));
-                    }
-                    if !r.lock_events.is_empty() {
-                        out.push_str(&format!("\n\n{}", l.text(Text::LockEventsHeading)));
-                        for ev in &r.lock_events {
-                            let outcome = l.lock_outcome(ev.outcome);
-                            if let Some(detail) = &ev.detail {
-                                out.push_str(&format!(
-                                    "\n- {outcome}: {} ({detail})",
-                                    ev.path.display()
-                                ));
-                            } else {
-                                out.push_str(&format!("\n- {outcome}: {}", ev.path.display()));
-                            }
-                        }
-                    }
-                    if r.error.is_some()
-                        || matches!(
-                            r.diagnostic,
-                            Diagnostic::Warning | Diagnostic::StaleLockRemoved
-                        )
-                    {
-                        if r.error.is_some() {
-                            let policy = if r.diagnostic.retryable() {
-                                l.text(Text::RetryAvailable)
-                            } else {
-                                l.text(Text::ResolveAndSyncOne)
-                            };
-                            out.push_str(&format!("\n{policy}"));
-                        }
-                        if let Some(op) =
-                            r.operations.iter().rev().find(|op| op.outcome != "success")
-                        {
-                            out.push_str(&format!("\n{}\n{}", op.command, op.stderr));
-                        }
-                    }
-                } else {
-                    out.push_str(&format!("\n\n{}", l.text(Text::NotRun)));
-                }
-                out
+        let mut out = format!(
+            "{}\n{}  {}  →  {}\n{}",
+            repo.path.display(),
+            repo.branch.as_deref().unwrap_or("HEAD"),
+            repo.head.as_deref().unwrap_or("—"),
+            repo.upstream.as_deref().unwrap_or("—"),
+            repo.remote_url.as_deref().unwrap_or("—")
+        );
+        let changes = match repo.dirty {
+            Some(true) => l.text(Text::DirtyWorktree),
+            Some(false) => l.text(Text::CleanWorktree),
+            None => "—",
+        };
+        out.push_str(&format!(
+            "\n{changes} · ↑ {} / ↓ {}",
+            repo.ahead.map_or("—".into(), |n| n.to_string()),
+            repo.behind.map_or("—".into(), |n| n.to_string())
+        ));
+        if let Some(r) = result {
+            let msg = l.diagnostic(r.diagnostic);
+            out.push_str(&format!("\n\n[{}] {}", msg.title, msg.description));
+            if !msg.action.is_empty() {
+                out.push_str(&format!("\n{}", msg.action));
             }
-            1 => match result {
-                None => l.text(Text::NoLogYet).into(),
-                Some(r) => {
-                    let mut parts = vec![];
-                    if matches!(self.log_filter, LogFilter::All | LogFilter::Commits) {
-                        parts.extend(r.commits.iter().cloned());
-                    }
-                    if self.log_filter == LogFilter::All {
-                        parts.extend(r.messages.iter().cloned());
-                    }
-                    for op in &r.operations {
-                        match self.log_filter {
-                            LogFilter::All => {
-                                let mut chunk = op.command.clone();
-                                if !op.stdout.is_empty() {
-                                    chunk.push_str(&format!("\n[stdout]\n{}", op.stdout));
-                                }
-                                if !op.stderr.is_empty() {
-                                    chunk.push_str(&format!("\n[stderr]\n{}", op.stderr));
-                                }
-                                parts.push(chunk);
-                            }
-                            LogFilter::Stdout if !op.stdout.is_empty() => {
-                                parts.push(format!("{}\n{}", op.command, op.stdout))
-                            }
-                            LogFilter::Stderr if !op.stderr.is_empty() => {
-                                parts.push(format!("{}\n{}", op.command, op.stderr))
-                            }
-                            _ => (),
-                        }
-                    }
-                    if parts.is_empty() {
-                        l.text(Text::None).into()
+            if let Some(err) = &r.error {
+                out.push_str(&format!("\n{err}"));
+            }
+            if !r.messages.is_empty() {
+                out.push('\n');
+                out.push_str(&r.messages.join("\n"));
+            }
+            if !r.commits.is_empty() {
+                out.push('\n');
+                out.push_str(&r.commits.join("\n"));
+            }
+            if !r.lock_events.is_empty() {
+                out.push_str(&format!("\n\n{}", l.text(Text::LockEventsHeading)));
+                for ev in &r.lock_events {
+                    let outcome = l.lock_outcome(ev.outcome);
+                    if let Some(detail) = &ev.detail {
+                        out.push_str(&format!("\n- {outcome}: {} ({detail})", ev.path.display()));
                     } else {
-                        parts.join("\n\n")
+                        out.push_str(&format!("\n- {outcome}: {}", ev.path.display()));
                     }
                 }
-            },
-            _ => match result {
-                None => l.text(Text::NoLogYet).into(),
-                Some(r) if r.operations.is_empty() => l.text(Text::None).into(),
-                Some(r) => {
-                    let header = format!(
-                        "{} | {} | {} | {} | {} | {} | {}",
-                        l.text(Text::CategoryCol),
-                        l.text(Text::ElapsedCol),
-                        l.text(Text::ExitCol),
-                        l.text(Text::TreeExitedCol),
-                        l.text(Text::WorkingDirCol),
-                        l.text(Text::CommandCol),
-                        l.text(Text::LastSync),
-                    );
-                    let mut lines = vec![header];
-                    for o in &r.operations {
-                        lines.push(format!(
-                            "{} | {:.0} ms | {} | {} | {} | {} | {}",
-                            o.category,
-                            o.elapsed_milliseconds,
-                            o.exit_code,
-                            if o.tree_exited {
-                                l.text(Text::Yes)
-                            } else {
-                                l.text(Text::No)
-                            },
-                            o.working_directory.display(),
-                            o.command,
-                            o.started_at
-                                .with_timezone(&chrono::Local)
-                                .format("%H:%M:%S")
-                        ));
-                    }
-                    lines.join("\n")
-                }
-            },
+            }
+            if let Some(op) = r.operations.iter().rev().find(|op| op.outcome != "success") {
+                out.push_str(&format!("\n{}\n{}", op.command, op.stderr));
+            }
+        } else {
+            out.push_str(&format!("\n\n{}", l.text(Text::NotSyncedYet)));
         }
+        out
     }
 }

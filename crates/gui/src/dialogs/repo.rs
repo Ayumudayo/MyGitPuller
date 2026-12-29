@@ -86,6 +86,7 @@ impl AppStore {
         let paths: Vec<String> = repos.iter().map(|r| r.path.display().to_string()).collect();
         let names: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
         let title = l.move_selected(repos.len());
+        let preview_names = names.clone();
         self.form(
             FormAction {
                 title: title.trim_end_matches('…'),
@@ -100,22 +101,75 @@ impl AppStore {
                 } else {
                     dest.to_owned()
                 };
-                format!("{header}\n{}", names.join(", "))
+                format!("{header}\n{}", preview_names.join(", "))
             })),
             Rc::new(move |v, s, w, cx| {
                 let cat = v[0].clone();
                 let paths = paths.clone();
-                s.manage(w, cx, move |root, c| {
-                    for p in &paths {
-                        c.check()?;
-                        management::move_repository(root, p, &cat, c)?;
-                    }
-                    Ok(())
-                })
+                let total = paths.len();
+                let names_bg = names.clone();
+                let first_name = names_bg.first().cloned().unwrap_or_default();
+                s.manage_with_progress(
+                    store::ManageAction::Moving,
+                    first_name,
+                    w,
+                    cx,
+                    move |root, c, tx| {
+                        for (idx, p) in paths.iter().enumerate() {
+                            c.check()?;
+                            let name = names_bg.get(idx).cloned().unwrap_or_default();
+                            let _ = tx.try_send(store::UiProgress::Manage {
+                                action: store::ManageAction::Moving,
+                                done: idx,
+                                total,
+                                current: name,
+                                sub_count: None,
+                            });
+                            management::move_repository(root, p, &cat, c)?;
+                        }
+                        Ok(())
+                    },
+                )
             }),
             w,
             cx,
         )
+    }
+
+    pub fn rename_category_dialog(
+        &mut self,
+        category: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let l = self.locale;
+        if category.trim().is_empty() {
+            return;
+        }
+        let old = category.clone();
+        self.form(
+            FormAction {
+                title: l.text(Text::RenameShort),
+                ok: l.text(Text::Rename),
+                danger: false,
+            },
+            vec![Field::text(l.text(Text::NewName), category)],
+            None,
+            Rc::new(move |v, s, w, cx| {
+                let new_name = v[0].trim().to_owned();
+                ensure!(!new_name.is_empty(), "{}", l.text(Text::CategoryRequired));
+                let old_name = old.clone();
+                s.manage_with_progress(
+                    store::ManageAction::Moving,
+                    old_name.clone(),
+                    w,
+                    cx,
+                    move |root, c, _| management::rename_category(root, &old_name, &new_name, c),
+                )
+            }),
+            w,
+            cx,
+        );
     }
 
     pub fn edit_repo(&mut self, intent: Intent, w: &mut Window, cx: &mut Context<Self>) {
@@ -170,11 +224,17 @@ impl AppStore {
                     if op == "rename" {
                         ensure!(!new.trim().is_empty(), "{}", l.text(Text::CategoryRequired));
                     }
-                    s.manage(w, cx, move |root, c| match op.as_str() {
-                        "create" => management::create_category(root, &cat, c),
-                        "rename" => management::rename_category(root, &cat, &new, c),
-                        _ => management::delete_empty_category(root, &cat, c),
-                    })
+                    s.manage_with_progress(
+                        store::ManageAction::Moving,
+                        cat.clone(),
+                        w,
+                        cx,
+                        move |root, c, _| match op.as_str() {
+                            "create" => management::create_category(root, &cat, c),
+                            "rename" => management::rename_category(root, &cat, &new, c),
+                            _ => management::delete_empty_category(root, &cat, c),
+                        },
+                    )
                 }),
                 w,
                 cx,
@@ -260,24 +320,40 @@ impl AppStore {
                 if let Some(r) = &selected {
                     let cat = v[0].clone();
                     let p = r.path.display().to_string();
-                    s.manage(w, cx, move |root, c| {
-                        management::move_repository(root, &p, &cat, c).map(drop)
-                    })
+                    let label = r.name.clone();
+                    s.manage_with_progress(
+                        store::ManageAction::Moving,
+                        label,
+                        w,
+                        cx,
+                        move |root, c, _| management::move_repository(root, &p, &cat, c).map(drop),
+                    )
                 } else {
                     let cat = v[1].clone();
                     let url = v[0].trim().to_owned();
                     ensure!(!url.is_empty(), "{}", l.text(Text::UrlRequired));
                     let name = v[2].trim().to_owned();
-                    s.manage(w, cx, move |root, c| {
-                        management::clone_repo(
-                            root,
-                            &url,
-                            &cat,
-                            (!name.is_empty()).then_some(name.as_str()),
-                            c,
-                        )
-                        .map(drop)
-                    })
+                    let label = if name.is_empty() {
+                        url.clone()
+                    } else {
+                        name.clone()
+                    };
+                    s.manage_with_progress(
+                        store::ManageAction::Cloning,
+                        label,
+                        w,
+                        cx,
+                        move |root, c, _| {
+                            management::clone_repo(
+                                root,
+                                &url,
+                                &cat,
+                                (!name.is_empty()).then_some(name.as_str()),
+                                c,
+                            )
+                            .map(drop)
+                        },
+                    )
                 }
             }),
             w,
@@ -392,16 +468,27 @@ impl AppStore {
                 let name = v[1].trim().to_owned();
                 let selector = selector.clone();
                 let cat_arg = (cat != default_cat).then_some(cat);
-                s.manage(w, cx, move |root, c| {
-                    management::restore(
-                        root,
-                        &selector,
-                        cat_arg.as_deref(),
-                        (!name.is_empty()).then_some(name.as_str()),
-                        c,
-                    )
-                    .map(drop)
-                })
+                let label = if name.is_empty() {
+                    record.name.clone()
+                } else {
+                    name.clone()
+                };
+                s.manage_with_progress(
+                    store::ManageAction::Restoring,
+                    label,
+                    w,
+                    cx,
+                    move |root, c, _| {
+                        management::restore(
+                            root,
+                            &selector,
+                            cat_arg.as_deref(),
+                            (!name.is_empty()).then_some(name.as_str()),
+                            c,
+                        )
+                        .map(drop)
+                    },
+                )
             }),
             w,
             cx,
@@ -415,39 +502,52 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let l = self.locale;
+        let all_missing = !selected.is_empty()
+            && selected
+                .iter()
+                .all(|(_, state)| *state == ArchiveState::Missing);
         let targets: Vec<String> = selected
             .iter()
             .map(|(r, _)| r.removed_path.display().to_string())
             .collect();
-        let summary = format!(
-            "{}\n{}",
-            l.text(Text::PurgeWarningSummary),
-            targets.join("\n")
-        );
-        let title = if targets.len() == 1 {
+        let summary = if all_missing {
+            format!(
+                "{}\n{}",
+                l.text(Text::ArchiveMissingHeadline),
+                targets.join("\n")
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                l.text(Text::PurgeWarningSummary),
+                targets.join("\n")
+            )
+        };
+        let title = if all_missing {
+            l.text(Text::ArchiveCleanRecord).to_owned()
+        } else if targets.len() == 1 {
             l.text(Text::Purge).to_owned()
         } else {
             l.purge_selected(targets.len())
                 .trim_end_matches('…')
                 .to_owned()
         };
+        let ok = if all_missing {
+            l.text(Text::ArchiveCleanRecord)
+        } else {
+            l.text(Text::Purge)
+        };
         self.form(
             FormAction {
                 title: &title,
-                ok: l.text(Text::Purge),
-                danger: true,
+                ok,
+                danger: !all_missing,
             },
             vec![],
             Some(Rc::new(move |_| summary.clone())),
             Rc::new(move |_, s, w, cx| {
-                let targets = targets.clone();
-                s.manage(w, cx, move |root, c| {
-                    for p in &targets {
-                        c.check()?;
-                        management::purge(root, p, c)?;
-                    }
-                    Ok(())
-                })
+                s.purge_archived(selected.clone(), w, cx);
+                Ok(())
             }),
             w,
             cx,

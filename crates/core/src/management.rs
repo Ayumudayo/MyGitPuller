@@ -478,6 +478,17 @@ pub fn move_repository(
     Ok(dest)
 }
 fn remove_tree(p: &Path, cancel: &Cancellation) -> Result<()> {
+    let mut removed = 0usize;
+    let mut last_emit = std::time::Instant::now();
+    remove_tree_counted(p, cancel, &mut removed, &mut last_emit, &mut |_| {})
+}
+fn remove_tree_counted(
+    p: &Path,
+    cancel: &Cancellation,
+    removed: &mut usize,
+    last_emit: &mut std::time::Instant,
+    on_progress: &mut dyn FnMut(usize),
+) -> Result<()> {
     cancel.check()?;
     let meta = fs::symlink_metadata(p)?;
     if path::reparse(&meta) {
@@ -486,11 +497,19 @@ fn remove_tree(p: &Path, cancel: &Cancellation) -> Result<()> {
         } else {
             retry_sharing(cancel, || fs::remove_file(p))?;
         }
+        *removed += 1;
+        if *removed == 1
+            || (*removed).is_multiple_of(64)
+            || last_emit.elapsed() >= Duration::from_millis(120)
+        {
+            *last_emit = std::time::Instant::now();
+            on_progress(*removed);
+        }
         return Ok(());
     }
     if meta.is_dir() {
         for e in fs::read_dir(p)? {
-            remove_tree(&e?.path(), cancel)?;
+            remove_tree_counted(&e?.path(), cancel, removed, last_emit, on_progress)?;
         }
     }
     platform::clear_readonly_if_needed(p, &meta)?;
@@ -499,9 +518,25 @@ fn remove_tree(p: &Path, cancel: &Cancellation) -> Result<()> {
     } else {
         retry_sharing(cancel, || fs::remove_file(p))?;
     }
+    *removed += 1;
+    if *removed == 1
+        || (*removed).is_multiple_of(64)
+        || last_emit.elapsed() >= Duration::from_millis(120)
+    {
+        *last_emit = std::time::Instant::now();
+        on_progress(*removed);
+    }
     Ok(())
 }
 pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
+    purge_with_progress(root, selector, cancel, &mut |_| {})
+}
+pub fn purge_with_progress(
+    root: &Path,
+    selector: &str,
+    cancel: &Cancellation,
+    on_progress: &mut dyn FnMut(usize),
+) -> Result<()> {
     let root = dunce::canonicalize(root)?;
     let _lease = mutex(&root, cancel)?;
     let mut c = LibraryConfig::load(&root)?;
@@ -516,6 +551,27 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
         );
         path::below(&trash, &rel)?
     } else {
+        let base = state_path(&c.library_root, "removed")?;
+        let rel = path::strip_identity_prefix(&r.removed_path, &base).with_context(|| {
+            format!(
+                "Archived path {} is outside archive directory {}",
+                r.removed_path.display(),
+                base.display()
+            )
+        })?;
+        let candidate = path::below(&base, &rel)?;
+        if !candidate.try_exists()? {
+            c.removed_repositories
+                .retain(|entry| path::identity(&entry.removed_path) != path::identity(&candidate));
+            let res = c.save(cancel);
+            if res.is_ok() {
+                tracing::info!(
+                    path = %candidate.display(),
+                    "removed stale record for missing archived repository"
+                );
+            }
+            return res;
+        }
         let src = stored(&c, &r)?;
         fs::create_dir_all(&trash)?;
         let staging = tempfile::tempdir_in(&trash)?;
@@ -536,8 +592,13 @@ pub fn purge(root: &Path, selector: &str, cancel: &Cancellation) -> Result<()> {
         dest
     };
     if dest.try_exists()? {
-        remove_tree(&dest, cancel)
+        let mut removed = 0usize;
+        let mut last_emit = std::time::Instant::now();
+        remove_tree_counted(&dest, cancel, &mut removed, &mut last_emit, on_progress)
             .with_context(|| format!("Finishing deletion: {}", dest.display()))?;
+        if removed > 0 {
+            on_progress(removed);
+        }
     }
     let staging = dest
         .parent()

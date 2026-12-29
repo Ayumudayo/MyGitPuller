@@ -54,8 +54,14 @@ pub(crate) fn build_child_environment_pairs(
     entries
 }
 
-fn environment() -> Result<Vec<u16>> {
-    let entries = build_child_environment_pairs(std::env::vars_os());
+fn environment(c_locale: bool) -> Result<Vec<u16>> {
+    let mut entries = build_child_environment_pairs(std::env::vars_os());
+    if c_locale {
+        for key in ["LANGUAGE", "LANG", "LC_MESSAGES"] {
+            entries.remove(key);
+        }
+        entries.insert("LC_ALL".into(), ("LC_ALL".into(), "C".into()));
+    }
     let mut block = Vec::new();
     for (_, (mut k, v)) in entries {
         k.push("=");
@@ -249,6 +255,29 @@ pub fn run_process(
     timeout: Duration,
     cancel: &Cancellation,
 ) -> Result<ProcessOutput> {
+    run_process_with_env(exe, cwd, args, input, timeout, cancel, false)
+}
+
+pub fn run_process_c_locale(
+    exe: &Path,
+    cwd: &Path,
+    args: &[String],
+    input: &[u8],
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Result<ProcessOutput> {
+    run_process_with_env(exe, cwd, args, input, timeout, cancel, true)
+}
+
+fn run_process_with_env(
+    exe: &Path,
+    cwd: &Path,
+    args: &[String],
+    input: &[u8],
+    timeout: Duration,
+    cancel: &Cancellation,
+    c_locale: bool,
+) -> Result<ProcessOutput> {
     cancel.check()?;
     ensure!(
         exe.is_absolute() && cwd.is_absolute(),
@@ -262,7 +291,7 @@ pub fn run_process(
         line.push(quote(a));
     }
     let mut cmd = wide(&line)?;
-    let env = environment()?;
+    let env = environment(c_locale)?;
     let (cin, mut stdin) = pipe(true)?;
     let (cout, stdout) = pipe(false)?;
     let (cerr, stderr) = pipe(false)?;

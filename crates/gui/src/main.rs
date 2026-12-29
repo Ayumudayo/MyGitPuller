@@ -6,9 +6,9 @@ mod categories;
 mod chrome;
 mod detail;
 mod dialogs;
-mod notifications;
+mod map;
+mod map_model;
 mod reports;
-mod sidebar;
 mod store;
 mod table;
 #[cfg(test)]
@@ -21,14 +21,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{SelectableText, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, WindowExt,
-    button::{Button, ButtonVariants, DropdownButton},
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    popover::Popover,
     progress::Progress,
-    resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     spinner::Spinner,
-    table::{DataTable, TableEvent, TableState},
+    table::{TableEvent, TableState},
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -43,6 +41,7 @@ use mygitpuller_core::{
 };
 use mygitpuller_i18n::{Locale, LocalePreference, Text};
 use std::{
+    cell::RefCell,
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -74,7 +73,6 @@ pub const USED_ICONS: &[IconName] = &[
     IconName::Info,
     IconName::Lock,
     IconName::Minus,
-    IconName::PanelLeft,
     IconName::Play,
     IconName::Plus,
     IconName::RefreshCw,
@@ -95,61 +93,34 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-pub const FILTERS: [Filter; 6] = [
-    Filter::All,
-    Filter::Failed,
-    Filter::Warning,
-    Filter::Retry,
-    Filter::Updated,
-    Filter::Clean,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     All,
-    Failed,
-    Warning,
-    Retry,
-    Updated,
-    Clean,
     Excluded,
     /// Archived (removed) repositories from `LibraryConfig.removed_repositories`.
     Archive,
-}
-
-impl Filter {
-    fn matches(self, d: Diagnostic) -> bool {
-        match self {
-            Self::All => true,
-            Self::Failed => !matches!(
-                d,
-                Diagnostic::Clean
-                    | Diagnostic::Updated
-                    | Diagnostic::StaleLockRemoved
-                    | Diagnostic::Warning
-            ),
-            Self::Warning => matches!(d, Diagnostic::Warning | Diagnostic::StaleLockRemoved),
-            Self::Retry => d.retryable(),
-            Self::Updated => d == Diagnostic::Updated,
-            Self::Clean => d == Diagnostic::Clean,
-            Self::Excluded | Self::Archive => false,
-        }
-    }
 }
 
 fn status_text(l: Locale, d: Diagnostic) -> &'static str {
     l.diagnostic(d).title
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Root,
     Rescan,
     Sync,
     SyncSelection,
     SyncVisible,
+    SyncCategory,
+    OpenCategoryFolder,
+    RenameCategory,
     Retry,
     RetrySelection,
+    RetryIssue,
+    ExcludeIssue,
+    CopyIssueList,
+    ReviewKeptFiles,
     Single,
     RetrySingle,
     Preview,
@@ -157,6 +128,9 @@ pub enum Intent {
     Cancel,
     Add,
     Removed,
+    ShowExcluded,
+    ShowMap,
+    ShowNotifications,
     Settings,
     Reports,
     OpenLogs,
@@ -170,7 +144,6 @@ pub enum Intent {
     IncludeSelection,
     Remove,
     RemoveSelection,
-    ToggleSidebar,
     SelectVisible,
     Copy,
     CopyPath,
@@ -186,40 +159,48 @@ pub enum Intent {
     ArchiveOpenOriginal,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum LogFilter {
-    #[default]
-    All,
-    Commits,
-    Stdout,
-    Stderr,
-}
-
-impl LogFilter {
-    fn label(self, l: Locale) -> &'static str {
-        match self {
-            Self::All => l.text(Text::All),
-            Self::Commits => l.text(Text::CommitsFilter),
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
+fn update_window_title(w: &mut Window, root: Option<&Path>) {
+    thread_local! {
+        static LAST_TITLE: RefCell<String> = const { RefCell::new(String::new()) };
     }
-}
-
-fn clamp_ratio(value: Option<f32>, min: f32, max: f32, default: f32) -> f32 {
-    value
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-        .clamp(min, max)
+    let title = match root
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => format!("MyGitPuller — {name}"),
+        None => "MyGitPuller".to_owned(),
+    };
+    LAST_TITLE.with(|last| {
+        let mut last = last.borrow_mut();
+        if *last != title {
+            w.set_window_title(&title);
+            *last = title;
+        }
+    });
 }
 
 impl Render for AppStore {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        update_window_title(w, self.root.as_deref().or(self.scanning_root.as_deref()));
+
+        if self.pending_kept_dialog.is_some() && !w.has_active_dialog(cx) && !self.close_after {
+            cx.defer_in(w, |s, w, cx| {
+                if !w.has_active_dialog(cx)
+                    && !s.close_after
+                    && let Some(paths) = s.pending_kept_dialog.take()
+                {
+                    s.kept_files_dialog(paths, w, cx);
+                }
+            });
+        }
+
         let l = self.locale;
         let loaded = self.loaded.is_some();
         let idle = !self.is_visual_busy();
-        let repo_total = self.loaded.as_ref().map_or(0, |d| d.inventory.repos.len());
         let banner = self.active_banner();
+        let high = theme::high_contrast(self.settings.theme.as_deref());
+        let p = theme::palette(cx.theme().is_dark(), high);
 
         let mut root = div()
             .id("app-root")
@@ -227,26 +208,24 @@ impl Render for AppStore {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.command_bar(cx));
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.fg))
+            .text_size(px(14.))
+            .child(self.command_bar(cx))
+            .when_some(self.activity_bar(cx), |r, bar| r.child(bar));
 
         if let Some(store::Banner {
             text: msg,
             error: is_err,
         }) = banner.clone()
         {
-            let p = theme::palette(
-                cx.theme().is_dark(),
-                theme::high_contrast(self.settings.theme.as_deref()),
-            );
             let bar = div()
                 .id("banner-bar")
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .py_1()
+                .px(px(20.))
+                .py(px(6.))
                 .when(is_err, |d| {
                     d.bg(rgb(p.badges[3].0))
                         .text_color(rgb(p.badges[3].1))
@@ -254,8 +233,10 @@ impl Render for AppStore {
                         .border_color(rgb(p.badges[3].1))
                 })
                 .when(!is_err, |d| {
-                    d.bg(cx.theme().secondary)
-                        .text_color(cx.theme().secondary_foreground)
+                    d.bg(rgb(p.fold))
+                        .text_color(rgb(p.fg))
+                        .border_b_1()
+                        .border_color(rgb(p.line))
                 })
                 .child(
                     Icon::new(if is_err {
@@ -288,168 +269,80 @@ impl Render for AppStore {
             root = root.child(bar);
         }
 
-        let mut filters = div()
-            .id("filter-bar")
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .child(self.icon_btn(
-                "sidebar",
-                IconName::PanelLeft,
-                l.text(Text::SidebarShortcut),
-                Intent::ToggleSidebar,
-                true,
-                cx,
-            ));
-        for (i, (f, key)) in FILTERS
-            .into_iter()
-            .zip([
-                Text::All,
-                Text::Failed,
-                Text::Warning,
-                Text::Retryable,
-                Text::Updated,
-                Text::Clean,
-            ])
-            .enumerate()
-        {
-            let b = Button::new(("filter", i))
-                .label(format!("{} {}", l.text(key), self.filter_counts[i]))
-                .compact()
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.filter = f;
-                    s.refresh_rows(cx)
-                }));
-            filters = filters.child(if f == self.filter {
-                b.secondary()
-            } else {
-                b.ghost()
-            })
-        }
-        let excluded_btn = Button::new(("filter", 6usize))
-            .icon(Icon::new(IconName::EyeOff))
-            .label(format!(
-                "{} {}",
-                l.text(Text::Excluded),
-                self.filter_counts[6]
-            ))
-            .compact()
-            .on_click(cx.listener(|s, _, _, cx| {
-                s.filter = Filter::Excluded;
-                s.refresh_rows(cx);
-            }));
-        filters = filters
-            .child(div().w(px(1.)).h(px(16.)).mx_1().bg(cx.theme().border))
-            .child(if self.filter == Filter::Excluded {
-                excluded_btn.secondary()
-            } else {
-                excluded_btn.ghost()
-            });
-        let (visible_retryable, all_retryable_checked) = {
-            let rows = &self.table.read(cx).delegate().rows;
-            let mut total = 0usize;
-            let mut all_checked = true;
-            for r in rows.iter().filter(|r| r.has_result && r.status.retryable()) {
-                total += 1;
-                if !self.checked.contains(&r.repo.path) {
-                    all_checked = false;
-                }
-            }
-            (total, total > 0 && all_checked)
-        };
-        let checked_retry_count = self.visible_retry(cx).len();
-        filters = filters
-            .child(
-                div().min_w(px(160.)).flex_1().child(
-                    Input::new(&self.search)
-                        .id("repository-search")
-                        .prefix(Icon::new(IconName::Search))
-                        .cleanable(true),
-                ),
-            )
-            .when(visible_retryable > 0, |bar| {
-                let label = if all_retryable_checked {
-                    l.text(Text::ClearRetryable)
-                } else {
-                    l.text(Text::SelectRetryable)
-                };
-                bar.child(
-                    self.btn(
-                        "check-visible",
-                        label,
-                        None,
-                        Intent::SelectVisible,
-                        idle,
-                        cx,
-                    )
-                    .ghost(),
-                )
-                .when(checked_retry_count > 0, |bar| {
-                    bar.child(
-                        Button::new("retry-checked")
-                            .compact()
-                            .secondary()
-                            .icon(Icon::new(IconName::RotateCcw))
-                            .label(l.retry_selected(checked_retry_count))
-                            .disabled(!idle)
-                            .on_click(cx.listener(|s, _, w, cx| s.act(Intent::Retry, w, cx))),
-                    )
-                })
-            });
-
         let scanning = matches!(self.busy, BusyGate::Scanning | BusyGate::SwitchingRoot);
         let mut main = div()
             .id("main-content")
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            .flex();
+
         if loaded {
-            let panel = self.pane(w, banner.is_some(), cx).into_any_element();
-            let side = self.sidebar_tree(cx);
-            let view = cx.weak_entity();
-            let sidebar_ratio = clamp_ratio(self.settings.sidebar_ratio, 0.12, 0.40, 0.18);
-            main = main.child(
-                h_resizable("library-split")
-                    .with_state(&self.library_split)
+            if self.filter == Filter::Archive {
+                let list = self.render_archive_list(w, cx).into_any_element();
+                let panel = self.render_archive_panel(w, cx);
+                main = main
                     .child(
-                        resizable_panel()
-                            .visible(self.sidebar)
-                            .size(w.viewport_size().width * sidebar_ratio)
-                            .size_range(px(140.)..px(420.))
-                            .child(side),
+                        div()
+                            .id("archive-pane")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(list),
                     )
-                    .child(resizable_panel().min_h_0().child(panel))
-                    .on_resize(move |state, w, cx| {
-                        if let [a, b] = state.read(cx).sizes().as_slice() {
-                            let ratio =
-                                (a.as_f32() / (a.as_f32() + b.as_f32()).max(1.)).clamp(0.12, 0.40);
-                            let _ = view.update(cx, |s, cx| {
-                                if s.sidebar {
-                                    s.settings.sidebar_ratio = Some(ratio);
-                                    s.persist_window(w, cx);
-                                }
-                            });
-                        }
-                    }),
-            );
+                    .child(panel);
+            } else if self.filter == Filter::Excluded {
+                let list = self.render_excluded_list(w, cx).into_any_element();
+                let panel = self.render_excluded_panel(w, cx);
+                main = main
+                    .child(
+                        div()
+                            .id("excluded-pane")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(list),
+                    )
+                    .child(panel);
+            } else {
+                let map = self.render_map(w, cx).into_any_element();
+                let detail = self.render_detail_panel(w, cx);
+                main = main
+                    .child(
+                        div()
+                            .id("map-pane")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(map),
+                    )
+                    .child(detail);
+            }
         } else if scanning || (!idle && (self.root.is_some() || self.scanning_root.is_some())) {
             main = main.child(self.loading_panel(cx));
         } else {
             main = main
-                .flex()
                 .flex_col()
                 .gap_3()
                 .justify_center()
                 .items_center()
                 .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(l.text(Text::NoRoot)),
+                    img(LOGO.clone())
+                        .id("onboarding-logo")
+                        .size(px(48.))
+                        .flex_shrink_0(),
                 )
+                .child(div().text_color(rgb(p.muted)).child(l.text(Text::NoRoot)))
                 .child(
                     self.btn(
                         "onboarding",
@@ -463,19 +356,19 @@ impl Render for AppStore {
                 )
                 .when(!self.settings.recent_library_roots.is_empty(), |m| {
                     let mut recent = div().flex().flex_col().items_center().gap_1();
-                    for (i, p) in self
+                    for (i, rp) in self
                         .settings
                         .recent_library_roots
                         .iter()
                         .take(5)
                         .enumerate()
                     {
-                        let target = p.clone();
+                        let target = rp.clone();
                         recent = recent.child(
                             Button::new(("onboarding-recent", i))
                                 .compact()
                                 .ghost()
-                                .label(p.display().to_string())
+                                .label(rp.display().to_string())
                                 .on_click(
                                     cx.listener(move |s, _, w, cx| s.scan(target.clone(), w, cx)),
                                 ),
@@ -485,72 +378,7 @@ impl Render for AppStore {
                 });
         }
 
-        let percent = if idle { None } else { self.progress.percent() };
-        let status = if idle {
-            let lead = format!("{} · {}", l.text(Text::Idle), l.count(repo_total));
-            match self
-                .last_run_summary
-                .clone()
-                .or_else(|| self.history_summary())
-            {
-                Some(run) => format!("{lead} · {run}"),
-                None => lead,
-            }
-        } else {
-            self.progress_text()
-        };
-        let has_reports = self.loaded.as_ref().is_some_and(|d| !d.reports.is_empty());
-        let active_detail = if !idle {
-            self.progress.active_summary(l).or_else(|| {
-                (!self.progress.current.is_empty()).then(|| self.progress.current.clone())
-            })
-        } else {
-            None
-        };
-        let footer = div()
-            .id("status-footer")
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_sm()
-            .when(!idle, |bar| bar.child(Spinner::new()))
-            .child(
-                div()
-                    .id("status-text")
-                    .truncate()
-                    .when(idle && has_reports, |t| {
-                        t.cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(cx.listener(|s, _, w, cx| s.act(Intent::Reports, w, cx)))
-                    })
-                    .child(status),
-            )
-            .when_some(active_detail, |bar, text| {
-                bar.child(
-                    div()
-                        .id("active-workers")
-                        .min_w_0()
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(text),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(percent, |bar, percent| {
-                bar.child(
-                    div().w(px(240.)).child(
-                        Progress::new("run-progress")
-                            .accessibility_label(l.text(Text::Running))
-                            .value(percent),
-                    ),
-                )
-            });
-
-        root.child(filters).child(main).child(footer)
+        root.child(main)
     }
 }
 

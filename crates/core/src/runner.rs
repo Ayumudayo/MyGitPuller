@@ -4,11 +4,11 @@ use crate::{
     path,
     platform::{Cancellation, GitExecutable, NamedMutex},
     report::{self, Format, Report},
-    sync::{DiskGate, RepoResult, Selection, SyncStep, sync_one_internal},
+    sync::{CleanPolicy, DiskGate, RepoResult, Selection, SyncStep, sync_one_internal},
 };
 use anyhow::Result;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -17,9 +17,10 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub compute_ahead_behind: bool,
+    pub clean_policy: CleanPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +248,7 @@ pub fn run_with_options(
         let root = &root;
         let disk_gate = disk_gate.as_ref();
         let compute_ahead_behind = run_opts.compute_ahead_behind;
+        let clean_policy = &run_opts.clean_policy;
         for _ in 0..selected.len().min(effective_workers) {
             let tx = tx.clone();
             scope.spawn(move || {
@@ -266,6 +268,7 @@ pub fn run_with_options(
                         cancel,
                         disk_gate,
                         compute_ahead_behind,
+                        clean_policy,
                         &|step| {
                             progress(Progress::Step {
                                 path: repo.path.clone(),
@@ -282,7 +285,7 @@ pub fn run_with_options(
         }
         drop(tx);
         let mut last = std::time::Instant::now();
-        for row in rx {
+        for mut row in rx {
             if let Some(err) = &row.error {
                 tracing::error!(
                     repo = %row.repo.name,
@@ -313,7 +316,23 @@ pub fn run_with_options(
                     "repository sync completed"
                 );
             }
-            merged.insert(path::identity(&row.repo.path), row.clone());
+            let id = path::identity(&row.repo.path);
+            if row.error.is_none()
+                && let Some(prev) = merged.get(&id)
+                && prev.kept.is_some()
+                && !prev.commits.is_empty()
+            {
+                let mut seen: BTreeSet<String> = row.commits.iter().cloned().collect();
+                for commit in &prev.commits {
+                    if seen.insert(commit.clone()) {
+                        row.commits.push(commit.clone());
+                    }
+                }
+                if !row.commits.is_empty() && row.diagnostic == crate::sync::Diagnostic::Clean {
+                    row.diagnostic = crate::sync::Diagnostic::Updated;
+                }
+            }
+            merged.insert(id, row.clone());
             report.results.push(row.clone());
             let done = report.results.len();
             progress(Progress::Completed {

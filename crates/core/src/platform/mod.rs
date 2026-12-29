@@ -11,7 +11,7 @@ use windows as backend;
 
 pub use backend::{
     Cancellation, NamedMutex, app_config_dir, enable_ansi_stdout, has_seek_penalty,
-    high_contrast_enabled, open_folder, open_terminal, run_process,
+    high_contrast_enabled, open_folder, open_terminal, run_process, run_process_c_locale,
 };
 
 #[cfg(not(windows))]
@@ -46,6 +46,17 @@ pub trait ProcessLauncher {
         timeout: Duration,
         cancel: &Cancellation,
     ) -> anyhow::Result<ProcessOutput>;
+
+    fn execute_c_locale(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        input: &[u8],
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> anyhow::Result<ProcessOutput> {
+        self.execute(cwd, args, input, timeout, cancel)
+    }
 }
 
 pub trait LockOwnerProbe {
@@ -215,6 +226,17 @@ impl ProcessLauncher for GitExecutable {
         cancel: &Cancellation,
     ) -> anyhow::Result<ProcessOutput> {
         run_process(&self.0, cwd, args, input, timeout, cancel)
+    }
+
+    fn execute_c_locale(
+        &self,
+        cwd: &Path,
+        args: &[String],
+        input: &[u8],
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> anyhow::Result<ProcessOutput> {
+        run_process_c_locale(&self.0, cwd, args, input, timeout, cancel)
     }
 }
 

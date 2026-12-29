@@ -5,7 +5,7 @@ mod readonly;
 mod registry;
 pub use desktop::{open_folder, open_terminal};
 pub(crate) use lock::{LockLease, git_present, lease_lock};
-pub use process::run_process;
+pub use process::{run_process, run_process_c_locale};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};

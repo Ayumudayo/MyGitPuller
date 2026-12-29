@@ -172,6 +172,29 @@ pub fn run_process(
     timeout: Duration,
     cancel: &Cancellation,
 ) -> Result<ProcessOutput> {
+    run_process_with_env(exe, cwd, args, input, timeout, cancel, false)
+}
+
+pub fn run_process_c_locale(
+    exe: &Path,
+    cwd: &Path,
+    args: &[String],
+    input: &[u8],
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Result<ProcessOutput> {
+    run_process_with_env(exe, cwd, args, input, timeout, cancel, true)
+}
+
+fn run_process_with_env(
+    exe: &Path,
+    cwd: &Path,
+    args: &[String],
+    input: &[u8],
+    timeout: Duration,
+    cancel: &Cancellation,
+    c_locale: bool,
+) -> Result<ProcessOutput> {
     cancel.check()?;
     let mut cmd = Command::new(exe);
     cmd.current_dir(cwd)
@@ -185,59 +208,85 @@ pub fn run_process(
             cmd.env_remove(k);
         }
     }
+    if c_locale {
+        cmd.env_remove("LANGUAGE")
+            .env_remove("LANG")
+            .env_remove("LC_MESSAGES")
+            .env("LC_ALL", "C");
+    }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use io::Write;
-        let _ = stdin.write_all(input);
-    }
+    let out = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            use io::Read;
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).map(|_| buf)
+        })
+    });
+    let err = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            use io::Read;
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).map(|_| buf)
+        })
+    });
+    let writer = child.stdin.take().map(|mut pipe| {
+        let data = input.to_vec();
+        std::thread::spawn(move || {
+            use io::Write;
+            pipe.write_all(&data)
+        })
+    });
     let started = Instant::now();
-    let reason = loop {
+    let (reason, status) = loop {
         if cancel.is_canceled() {
             let _ = child.kill();
-            break ExitReason::Canceled;
+            break (ExitReason::Canceled, child.wait()?);
         }
         if let Some(status) = child.try_wait()? {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                use io::Read;
-                let _ = out.read_to_end(&mut stdout);
-            }
-            if let Some(mut err) = child.stderr.take() {
-                use io::Read;
-                let _ = err.read_to_end(&mut stderr);
-            }
-            return Ok(ProcessOutput {
-                stdout,
-                stderr,
-                code: status.code().unwrap_or(1) as u32,
-                reason: ExitReason::Completed,
-                tree_exited: true,
-            });
+            break (ExitReason::Completed, status);
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
-            break ExitReason::TimedOut;
+            break (ExitReason::TimedOut, child.wait()?);
         }
         cancel.wait(Duration::from_millis(10));
     };
-    let status = child.wait()?;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        use io::Read;
-        let _ = out.read_to_end(&mut stdout);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        use io::Read;
-        let _ = err.read_to_end(&mut stderr);
+    let stdout = out
+        .map(|h| {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("Git stdout pipe worker panicked"))?
+                .context("Git stdout pipe I/O")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let stderr = err
+        .map(|h| {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("Git stderr pipe worker panicked"))?
+                .context("Git stderr pipe I/O")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let written = writer
+        .map(|h| {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("Git stdin pipe worker panicked"))?
+                .context("Git stdin pipe I/O")
+        })
+        .transpose();
+    let code = status.code().unwrap_or(1) as u32;
+    if let Err(e) = written
+        && code == 0
+        && reason == ExitReason::Completed
+    {
+        bail!("Git stdin: {e:#}");
     }
     Ok(ProcessOutput {
         stdout,
         stderr,
-        code: status.code().unwrap_or(1) as u32,
+        code,
         reason,
         tree_exited: true,
     })

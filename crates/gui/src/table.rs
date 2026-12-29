@@ -153,6 +153,337 @@ fn styled_menu_item(
     .on_click(on_click)
 }
 
+/// Context menu shared between the table rows and the repository map tiles.
+#[derive(Clone)]
+pub(crate) struct RepoMenuTarget {
+    pub path: PathBuf,
+    pub is_excluded: bool,
+    pub has_remote: bool,
+    pub has_result: bool,
+    pub status: Diagnostic,
+    pub selected_ids: BTreeSet<String>,
+    pub retry_count: usize,
+    pub url_count: usize,
+}
+
+pub(crate) fn repo_context_menu(
+    mut menu: PopupMenu,
+    view: WeakEntity<AppStore>,
+    locale: Locale,
+    high_contrast: bool,
+    busy: bool,
+    target: &RepoMenuTarget,
+) -> PopupMenu {
+    let l = locale;
+    let path = target.path.clone();
+    let pid = libpath::identity(&path);
+    let is_excluded = target.is_excluded;
+    let in_multi = target.selected_ids.len() > 1 && target.selected_ids.contains(&pid);
+
+    if in_multi {
+        let count = target.selected_ids.len();
+        let retry_count = target.retry_count;
+        let url_count = target.url_count;
+        let item =
+            |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled: bool| {
+                let view = view.clone();
+                styled_menu_item(
+                    label,
+                    icon,
+                    tone,
+                    high_contrast,
+                    disabled,
+                    move |_, w, cx| {
+                        let _ = view.update(cx, |s, cx| s.act(action, w, cx));
+                    },
+                )
+            };
+        if is_excluded {
+            return menu
+                .item(item(
+                    l.include_selected(count),
+                    IconName::ArchiveRestore,
+                    MenuTone::Primary,
+                    Intent::IncludeSelection,
+                    busy,
+                ))
+                .separator()
+                .item(item(
+                    l.copy_paths_count(count),
+                    IconName::Copy,
+                    MenuTone::Normal,
+                    Intent::CopyPath,
+                    false,
+                ))
+                .item(item(
+                    l.copy_urls_count(url_count.max(1)),
+                    IconName::Copy,
+                    MenuTone::Normal,
+                    Intent::CopyRemoteUrl,
+                    url_count == 0,
+                ));
+        }
+        menu = menu
+            .item(item(
+                l.sync_selected(count),
+                IconName::Play,
+                MenuTone::Primary,
+                Intent::SyncSelection,
+                busy,
+            ))
+            .item(item(
+                l.preview_selected(count),
+                IconName::Eye,
+                MenuTone::Normal,
+                Intent::PreviewSelection,
+                busy,
+            ));
+        if retry_count > 0 {
+            menu = menu.item(item(
+                l.retry_selected_subset(retry_count),
+                IconName::RotateCcw,
+                MenuTone::Normal,
+                Intent::RetrySelection,
+                busy,
+            ));
+        }
+        return menu
+            .separator()
+            .item(item(
+                l.copy_paths_count(count),
+                IconName::Copy,
+                MenuTone::Normal,
+                Intent::CopyPath,
+                false,
+            ))
+            .item(item(
+                l.copy_urls_count(url_count.max(1)),
+                IconName::Copy,
+                MenuTone::Normal,
+                Intent::CopyRemoteUrl,
+                url_count == 0,
+            ))
+            .separator()
+            .item(item(
+                l.move_selected(count),
+                IconName::Folder,
+                MenuTone::Normal,
+                Intent::MoveSelection,
+                busy,
+            ))
+            .separator()
+            .item(item(
+                l.exclude_selected(count),
+                IconName::EyeOff,
+                MenuTone::Warning,
+                Intent::ExcludeSelection,
+                busy,
+            ))
+            .item(item(
+                l.remove_selected(count),
+                IconName::Trash,
+                MenuTone::Danger,
+                Intent::RemoveSelection,
+                busy,
+            ));
+    }
+
+    let retryable = !is_excluded && target.has_result && target.status.retryable();
+    let has_remote = target.has_remote;
+    let item =
+        |label: &'static str, icon: IconName, tone: MenuTone, action: Intent, disabled: bool| {
+            let view = view.clone();
+            let path = path.clone();
+            styled_menu_item(
+                label,
+                icon,
+                tone,
+                high_contrast,
+                disabled,
+                move |_, w, cx| {
+                    let _ = view.update(cx, |s, cx| {
+                        s.select_single(path.clone(), cx);
+                        s.act(action, w, cx);
+                    });
+                },
+            )
+        };
+    if is_excluded {
+        return menu
+            .item(item(
+                l.text(Text::IncludeInSync),
+                IconName::ArchiveRestore,
+                MenuTone::Primary,
+                Intent::IncludeSelection,
+                busy,
+            ))
+            .separator()
+            .item(item(
+                l.text(Text::OpenFolder),
+                IconName::FolderOpen,
+                MenuTone::Normal,
+                Intent::Folder,
+                false,
+            ))
+            .item(item(
+                l.text(Text::Terminal),
+                IconName::Terminal,
+                MenuTone::Normal,
+                Intent::Terminal,
+                false,
+            ))
+            .item(item(
+                l.text(Text::OtherTerminal),
+                IconName::Terminal,
+                MenuTone::Normal,
+                Intent::TerminalPick,
+                false,
+            ))
+            .item(item(
+                l.text(Text::Remote),
+                IconName::ExternalLink,
+                MenuTone::Normal,
+                Intent::Remote,
+                !has_remote,
+            ))
+            .separator()
+            .item(item(
+                l.text(Text::CopyPath),
+                IconName::Copy,
+                MenuTone::Normal,
+                Intent::CopyPath,
+                false,
+            ))
+            .item(item(
+                l.text(Text::CopyRemoteUrl),
+                IconName::Copy,
+                MenuTone::Normal,
+                Intent::CopyRemoteUrl,
+                !has_remote,
+            ));
+    }
+    let is_sub_fail = target.has_result && target.status == Diagnostic::SubmoduleFailure;
+    let show_sub_https = is_sub_fail
+        || (target.has_result && target.status == Diagnostic::AuthenticationFailure)
+        || path.join(".gitmodules").is_file();
+    menu = menu.item(item(
+        l.text(Text::SyncThisRepository),
+        IconName::Play,
+        MenuTone::Primary,
+        Intent::Single,
+        busy,
+    ));
+    if retryable {
+        menu = menu.item(item(
+            l.text(Text::Retry),
+            IconName::RotateCcw,
+            MenuTone::Normal,
+            Intent::RetrySingle,
+            busy,
+        ));
+    }
+    if is_sub_fail {
+        menu = menu.item(item(
+            l.text(Text::SwitchSubmodulesHttps),
+            IconName::RefreshCw,
+            MenuTone::Warning,
+            Intent::SwitchSubmodulesHttps,
+            busy,
+        ));
+    }
+    menu = menu
+        .item(item(
+            l.text(Text::Preview),
+            IconName::Eye,
+            MenuTone::Normal,
+            Intent::PreviewSelection,
+            busy,
+        ))
+        .separator()
+        .item(item(
+            l.text(Text::OpenFolder),
+            IconName::FolderOpen,
+            MenuTone::Normal,
+            Intent::Folder,
+            false,
+        ))
+        .item(item(
+            l.text(Text::Terminal),
+            IconName::Terminal,
+            MenuTone::Normal,
+            Intent::Terminal,
+            false,
+        ))
+        .item(item(
+            l.text(Text::OtherTerminal),
+            IconName::Terminal,
+            MenuTone::Normal,
+            Intent::TerminalPick,
+            false,
+        ))
+        .item(item(
+            l.text(Text::Remote),
+            IconName::ExternalLink,
+            MenuTone::Normal,
+            Intent::Remote,
+            !has_remote,
+        ))
+        .separator()
+        .item(item(
+            l.text(Text::CopyPath),
+            IconName::Copy,
+            MenuTone::Normal,
+            Intent::CopyPath,
+            false,
+        ))
+        .item(item(
+            l.text(Text::CopyRemoteUrl),
+            IconName::Copy,
+            MenuTone::Normal,
+            Intent::CopyRemoteUrl,
+            !has_remote,
+        ))
+        .separator()
+        .item(item(
+            l.text(Text::MoveCategory),
+            IconName::Folder,
+            MenuTone::Normal,
+            Intent::Move,
+            busy,
+        ))
+        .item(item(
+            l.text(Text::CheckLocks),
+            IconName::Lock,
+            MenuTone::Normal,
+            Intent::Locks,
+            busy,
+        ));
+    if show_sub_https && !is_sub_fail {
+        menu = menu.item(item(
+            l.text(Text::SwitchSubmodulesHttps),
+            IconName::RefreshCw,
+            MenuTone::Normal,
+            Intent::SwitchSubmodulesHttps,
+            busy,
+        ));
+    }
+    menu.separator()
+        .item(item(
+            l.text(Text::ExcludeFromSync),
+            IconName::EyeOff,
+            MenuTone::Warning,
+            Intent::ExcludeSelection,
+            busy,
+        ))
+        .item(item(
+            l.text(Text::Remove),
+            IconName::Trash,
+            MenuTone::Danger,
+            Intent::Remove,
+            busy,
+        ))
+}
+
 #[derive(Clone)]
 pub struct Row {
     pub repo: Repository,
@@ -629,19 +960,15 @@ impl TableDelegate for Rows {
     fn context_menu(
         &mut self,
         row: usize,
-        mut menu: PopupMenu,
+        menu: PopupMenu,
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let Some(row_data) = self.rows.get(row) else {
             return menu;
         };
-        let l = self.locale;
         let path = row_data.repo.path.clone();
         let pid = libpath::identity(&path);
-        let busy = self.busy;
-        let high_contrast = self.high_contrast;
-        let is_excluded = row_data.excluded;
         let in_multi = self.selected_paths.len() > 1
             && self
                 .selected_paths
@@ -652,15 +979,13 @@ impl TableDelegate for Rows {
             return self.archive_context_menu(menu, row, state, in_multi);
         }
 
-        if in_multi {
-            let count = self.selected_paths.len();
-            let selected_ids: BTreeSet<String> = self
-                .selected_paths
-                .iter()
-                .map(|p| libpath::identity(p))
-                .collect();
-            let retry_count = self
-                .rows
+        let selected_ids: BTreeSet<String> = self
+            .selected_paths
+            .iter()
+            .map(|p| libpath::identity(p))
+            .collect();
+        let retry_count = if in_multi {
+            self.rows
                 .iter()
                 .filter(|r| {
                     !r.excluded
@@ -668,320 +993,39 @@ impl TableDelegate for Rows {
                         && r.has_result
                         && r.status.retryable()
                 })
-                .count();
-            let url_count = self
-                .rows
+                .count()
+        } else {
+            0
+        };
+        let url_count = if in_multi {
+            self.rows
                 .iter()
                 .filter(|r| {
                     selected_ids.contains(&libpath::identity(&r.repo.path))
                         && r.repo.remote_url.is_some()
                 })
-                .count();
-            let view = self.view.clone();
-            let item =
-                |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled: bool| {
-                    let view = view.clone();
-                    styled_menu_item(
-                        label,
-                        icon,
-                        tone,
-                        high_contrast,
-                        disabled,
-                        move |_, w, cx| {
-                            let _ = view.update(cx, |s, cx| s.act(action, w, cx));
-                        },
-                    )
-                };
-            if is_excluded {
-                return menu
-                    .item(item(
-                        l.include_selected(count),
-                        IconName::ArchiveRestore,
-                        MenuTone::Primary,
-                        Intent::IncludeSelection,
-                        busy,
-                    ))
-                    .separator()
-                    .item(item(
-                        l.copy_paths_count(count),
-                        IconName::Copy,
-                        MenuTone::Normal,
-                        Intent::CopyPath,
-                        false,
-                    ))
-                    .item(item(
-                        l.copy_urls_count(url_count.max(1)),
-                        IconName::Copy,
-                        MenuTone::Normal,
-                        Intent::CopyRemoteUrl,
-                        url_count == 0,
-                    ));
-            }
-            menu = menu
-                .item(item(
-                    l.sync_selected(count),
-                    IconName::Play,
-                    MenuTone::Primary,
-                    Intent::SyncSelection,
-                    busy,
-                ))
-                .item(item(
-                    l.preview_selected(count),
-                    IconName::Eye,
-                    MenuTone::Normal,
-                    Intent::PreviewSelection,
-                    busy,
-                ));
-            if retry_count > 0 {
-                menu = menu.item(item(
-                    l.retry_selected_subset(retry_count),
-                    IconName::RotateCcw,
-                    MenuTone::Normal,
-                    Intent::RetrySelection,
-                    busy,
-                ));
-            }
-            return menu
-                .separator()
-                .item(item(
-                    l.copy_paths_count(count),
-                    IconName::Copy,
-                    MenuTone::Normal,
-                    Intent::CopyPath,
-                    false,
-                ))
-                .item(item(
-                    l.copy_urls_count(url_count.max(1)),
-                    IconName::Copy,
-                    MenuTone::Normal,
-                    Intent::CopyRemoteUrl,
-                    url_count == 0,
-                ))
-                .separator()
-                .item(item(
-                    l.move_selected(count),
-                    IconName::Folder,
-                    MenuTone::Normal,
-                    Intent::MoveSelection,
-                    busy,
-                ))
-                .separator()
-                .item(item(
-                    l.exclude_selected(count),
-                    IconName::EyeOff,
-                    MenuTone::Warning,
-                    Intent::ExcludeSelection,
-                    busy,
-                ))
-                .item(item(
-                    l.remove_selected(count),
-                    IconName::Trash,
-                    MenuTone::Danger,
-                    Intent::RemoveSelection,
-                    busy,
-                ));
-        }
-
-        let retryable = !is_excluded && row_data.has_result && row_data.status.retryable();
-        let has_remote = row_data.repo.remote_url.is_some();
-        let view = self.view.clone();
-        let item = |label: &'static str,
-                    icon: IconName,
-                    tone: MenuTone,
-                    action: Intent,
-                    disabled: bool| {
-            let view = view.clone();
-            let path = path.clone();
-            styled_menu_item(
-                label,
-                icon,
-                tone,
-                high_contrast,
-                disabled,
-                move |_, w, cx| {
-                    let _ = view.update(cx, |s, cx| {
-                        s.select_single(path.clone(), cx);
-                        s.act(action, w, cx);
-                    });
-                },
-            )
+                .count()
+        } else {
+            0
         };
-        if is_excluded {
-            return menu
-                .item(item(
-                    l.text(Text::IncludeInSync),
-                    IconName::ArchiveRestore,
-                    MenuTone::Primary,
-                    Intent::IncludeSelection,
-                    busy,
-                ))
-                .separator()
-                .item(item(
-                    l.text(Text::OpenFolder),
-                    IconName::FolderOpen,
-                    MenuTone::Normal,
-                    Intent::Folder,
-                    false,
-                ))
-                .item(item(
-                    l.text(Text::Terminal),
-                    IconName::Terminal,
-                    MenuTone::Normal,
-                    Intent::Terminal,
-                    false,
-                ))
-                .item(item(
-                    l.text(Text::OtherTerminal),
-                    IconName::Terminal,
-                    MenuTone::Normal,
-                    Intent::TerminalPick,
-                    false,
-                ))
-                .item(item(
-                    l.text(Text::Remote),
-                    IconName::ExternalLink,
-                    MenuTone::Normal,
-                    Intent::Remote,
-                    !has_remote,
-                ))
-                .separator()
-                .item(item(
-                    l.text(Text::CopyPath),
-                    IconName::Copy,
-                    MenuTone::Normal,
-                    Intent::CopyPath,
-                    false,
-                ))
-                .item(item(
-                    l.text(Text::CopyRemoteUrl),
-                    IconName::Copy,
-                    MenuTone::Normal,
-                    Intent::CopyRemoteUrl,
-                    !has_remote,
-                ));
-        }
-        let is_sub_fail = row_data.has_result && row_data.status == Diagnostic::SubmoduleFailure;
-        let show_sub_https = is_sub_fail
-            || (row_data.has_result && row_data.status == Diagnostic::AuthenticationFailure)
-            || path.join(".gitmodules").is_file();
-        menu = menu.item(item(
-            l.text(Text::SyncThisRepository),
-            IconName::Play,
-            MenuTone::Primary,
-            Intent::Single,
-            busy,
-        ));
-        if retryable {
-            menu = menu.item(item(
-                l.text(Text::Retry),
-                IconName::RotateCcw,
-                MenuTone::Normal,
-                Intent::RetrySingle,
-                busy,
-            ));
-        }
-        if is_sub_fail {
-            menu = menu.item(item(
-                l.text(Text::SwitchSubmodulesHttps),
-                IconName::RefreshCw,
-                MenuTone::Warning,
-                Intent::SwitchSubmodulesHttps,
-                busy,
-            ));
-        }
-        menu = menu
-            .item(item(
-                l.text(Text::Preview),
-                IconName::Eye,
-                MenuTone::Normal,
-                Intent::PreviewSelection,
-                busy,
-            ))
-            .separator()
-            .item(item(
-                l.text(Text::OpenFolder),
-                IconName::FolderOpen,
-                MenuTone::Normal,
-                Intent::Folder,
-                false,
-            ))
-            .item(item(
-                l.text(Text::Terminal),
-                IconName::Terminal,
-                MenuTone::Normal,
-                Intent::Terminal,
-                false,
-            ))
-            .item(item(
-                l.text(Text::OtherTerminal),
-                IconName::Terminal,
-                MenuTone::Normal,
-                Intent::TerminalPick,
-                false,
-            ))
-            .item(item(
-                l.text(Text::Remote),
-                IconName::ExternalLink,
-                MenuTone::Normal,
-                Intent::Remote,
-                !has_remote,
-            ))
-            .separator()
-            .item(item(
-                l.text(Text::CopyPath),
-                IconName::Copy,
-                MenuTone::Normal,
-                Intent::CopyPath,
-                false,
-            ))
-            .item(item(
-                l.text(Text::CopyRemoteUrl),
-                IconName::Copy,
-                MenuTone::Normal,
-                Intent::CopyRemoteUrl,
-                !has_remote,
-            ))
-            .separator()
-            .item(item(
-                l.text(Text::MoveCategory),
-                IconName::Folder,
-                MenuTone::Normal,
-                Intent::Move,
-                busy,
-            ))
-            .item(item(
-                l.text(Text::CheckLocks),
-                IconName::Lock,
-                MenuTone::Normal,
-                Intent::Locks,
-                busy,
-            ));
-        if show_sub_https && !is_sub_fail {
-            menu = menu.item(item(
-                l.text(Text::SwitchSubmodulesHttps),
-                IconName::RefreshCw,
-                MenuTone::Normal,
-                Intent::SwitchSubmodulesHttps,
-                busy,
-            ));
-        }
-        menu = menu
-            .separator()
-            .item(item(
-                l.text(Text::ExcludeFromSync),
-                IconName::EyeOff,
-                MenuTone::Warning,
-                Intent::ExcludeSelection,
-                busy,
-            ))
-            .item(item(
-                l.text(Text::Remove),
-                IconName::Trash,
-                MenuTone::Danger,
-                Intent::Remove,
-                busy,
-            ));
-        menu
+        let target = RepoMenuTarget {
+            path,
+            is_excluded: row_data.excluded,
+            has_remote: row_data.repo.remote_url.is_some(),
+            has_result: row_data.has_result,
+            status: row_data.status,
+            selected_ids,
+            retry_count,
+            url_count,
+        };
+        repo_context_menu(
+            menu,
+            self.view.clone(),
+            self.locale,
+            self.high_contrast,
+            self.busy,
+            &target,
+        )
     }
 }
 
@@ -993,11 +1037,10 @@ impl Rows {
         state: ArchiveState,
         in_multi: bool,
     ) -> PopupMenu {
-        let l = self.locale;
-        let busy = self.busy;
-        let high_contrast = self.high_contrast;
-        let view = self.view.clone();
-        if in_multi {
+        let Some(row_data) = self.rows.get(row) else {
+            return menu;
+        };
+        let (restorable_picks, total_selected) = if in_multi {
             let ids: BTreeSet<String> = self
                 .selected_paths
                 .iter()
@@ -1012,105 +1055,151 @@ impl Rows {
                 .iter()
                 .filter_map(|r| Some((PathBuf::from(&r.message), r.last_at, r.archive?)))
                 .collect();
-            let restorable = crate::archive::plan_restore(&items).picks.len();
-            let item = |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled| {
-                let view = view.clone();
-                styled_menu_item(
-                    label,
-                    icon,
-                    tone,
-                    high_contrast,
-                    disabled,
-                    move |_, w, cx| {
-                        let _ = view.update(cx, |s, cx| s.act(action, w, cx));
-                    },
-                )
-            };
-            return menu
-                .item(item(
-                    l.restore_selected(restorable, selected.len()),
-                    IconName::ArchiveRestore,
-                    MenuTone::Primary,
-                    Intent::ArchiveRestore,
-                    busy || restorable == 0,
-                ))
-                .separator()
-                .item(item(
-                    l.purge_selected(selected.len()),
-                    IconName::Trash,
-                    MenuTone::Danger,
-                    Intent::ArchivePurge,
-                    busy,
-                ));
-        }
-        let Some(row_data) = self.rows.get(row) else {
-            return menu;
+            (
+                crate::archive::plan_restore(&items).picks.len(),
+                selected.len(),
+            )
+        } else {
+            (0, 1)
         };
-        let path = row_data.repo.path.clone();
-        let has_remote = row_data.repo.remote_url.is_some();
-        let item =
-            |label: &'static str, icon: IconName, tone: MenuTone, action: Intent, disabled| {
-                let view = view.clone();
-                let path = path.clone();
-                styled_menu_item(
-                    label,
-                    icon,
-                    tone,
-                    high_contrast,
-                    disabled,
-                    move |_, w, cx| {
-                        let _ = view.update(cx, |s, cx| {
-                            s.select_single(path.clone(), cx);
-                            s.act(action, w, cx);
-                        });
-                    },
-                )
-            };
-        menu.item(item(
-            l.text(Text::Restore),
-            IconName::ArchiveRestore,
-            MenuTone::Primary,
-            Intent::ArchiveRestore,
-            busy || state != ArchiveState::Restorable,
-        ))
-        .item(item(
-            l.text(Text::RestoreElsewhere),
-            IconName::Folder,
-            MenuTone::Normal,
-            Intent::ArchiveRestoreElsewhere,
-            busy || !state.can_restore(),
-        ))
-        .separator()
-        .item(item(
-            l.text(Text::OpenFolder),
-            IconName::FolderOpen,
-            MenuTone::Normal,
-            Intent::ArchiveOpenFolder,
-            state == ArchiveState::Missing,
-        ))
-        .item(item(
-            l.text(Text::Remote),
-            IconName::ExternalLink,
-            MenuTone::Normal,
-            Intent::ArchiveOpenRemote,
-            !has_remote,
-        ))
-        .item(item(
-            l.text(Text::OpenOriginalFolder),
-            IconName::FolderOpen,
-            MenuTone::Normal,
-            Intent::ArchiveOpenOriginal,
-            false,
-        ))
-        .separator()
-        .item(item(
-            l.text(Text::PurgeEllipsis),
-            IconName::Trash,
-            MenuTone::Danger,
-            Intent::ArchivePurge,
-            busy,
-        ))
+        archive_menu(
+            menu,
+            self.view.clone(),
+            self.locale,
+            self.high_contrast,
+            self.busy,
+            &ArchiveMenuTarget {
+                path: row_data.repo.path.clone(),
+                state,
+                has_remote: row_data.repo.remote_url.is_some(),
+                in_multi,
+                restorable_picks,
+                total_selected,
+            },
+        )
     }
+}
+
+pub(crate) struct ArchiveMenuTarget {
+    pub path: PathBuf,
+    pub state: ArchiveState,
+    pub has_remote: bool,
+    pub in_multi: bool,
+    pub restorable_picks: usize,
+    pub total_selected: usize,
+}
+
+pub(crate) fn archive_menu(
+    menu: PopupMenu,
+    view: WeakEntity<AppStore>,
+    l: Locale,
+    high_contrast: bool,
+    busy: bool,
+    target: &ArchiveMenuTarget,
+) -> PopupMenu {
+    if target.in_multi {
+        let item = |label: String, icon: IconName, tone: MenuTone, action: Intent, disabled| {
+            let view = view.clone();
+            styled_menu_item(
+                label,
+                icon,
+                tone,
+                high_contrast,
+                disabled,
+                move |_, w, cx| {
+                    let _ = view.update(cx, |s, cx| s.act(action, w, cx));
+                },
+            )
+        };
+        return menu
+            .item(item(
+                l.restore_selected(target.restorable_picks, target.total_selected),
+                IconName::ArchiveRestore,
+                MenuTone::Primary,
+                Intent::ArchiveRestore,
+                busy || target.restorable_picks == 0,
+            ))
+            .separator()
+            .item(item(
+                l.purge_selected(target.total_selected),
+                IconName::Trash,
+                MenuTone::Danger,
+                Intent::ArchivePurge,
+                busy,
+            ));
+    }
+    let path = target.path.clone();
+    let item = |label: &'static str, icon: IconName, tone: MenuTone, action: Intent, disabled| {
+        let view = view.clone();
+        let path = path.clone();
+        styled_menu_item(
+            label,
+            icon,
+            tone,
+            high_contrast,
+            disabled,
+            move |_, w, cx| {
+                let _ = view.update(cx, |s, cx| {
+                    s.select_single(path.clone(), cx);
+                    s.act(action, w, cx);
+                });
+            },
+        )
+    };
+    let purge_label = match target.state {
+        ArchiveState::Missing => l.text(Text::ArchiveCleanRecord),
+        ArchiveState::PendingDelete => l.text(Text::ArchiveFinishDelete),
+        _ => l.text(Text::PurgeEllipsis),
+    };
+    let purge_tone = if target.state == ArchiveState::Missing {
+        MenuTone::Normal
+    } else {
+        MenuTone::Danger
+    };
+    menu.item(item(
+        l.text(Text::Restore),
+        IconName::ArchiveRestore,
+        MenuTone::Primary,
+        Intent::ArchiveRestore,
+        busy || target.state != ArchiveState::Restorable,
+    ))
+    .item(item(
+        l.text(Text::RestoreElsewhere),
+        IconName::Folder,
+        MenuTone::Normal,
+        Intent::ArchiveRestoreElsewhere,
+        busy || !target.state.can_restore(),
+    ))
+    .separator()
+    .item(item(
+        l.text(Text::OpenFolder),
+        IconName::FolderOpen,
+        MenuTone::Normal,
+        Intent::ArchiveOpenFolder,
+        target.state == ArchiveState::Missing,
+    ))
+    .item(item(
+        l.text(Text::Remote),
+        IconName::ExternalLink,
+        MenuTone::Normal,
+        Intent::ArchiveOpenRemote,
+        !target.has_remote,
+    ))
+    .item(item(
+        l.text(Text::OpenOriginalFolder),
+        IconName::FolderOpen,
+        MenuTone::Normal,
+        Intent::ArchiveOpenOriginal,
+        false,
+    ))
+    .separator()
+    .item(item(
+        purge_label,
+        IconName::Trash,
+        purge_tone,
+        Intent::ArchivePurge,
+        busy,
+    ))
 }
 
 #[cfg(test)]

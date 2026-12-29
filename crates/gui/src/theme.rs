@@ -4,9 +4,45 @@ use mygitpuller_i18n::Diagnostic;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    // SPEC §3 semantic tokens
+    pub is_high_contrast: bool,
     pub bg: u32,
+    pub panel: u32,
+    pub side: u32,
+    pub field: u32,
+    pub card: u32,
+    pub fold: u32,
+    pub chip: u32,
+    pub hover: u32,
+    pub seg_on: u32,
+    pub label_on: u32,
+    pub code: u32,
     pub fg: u32,
+    pub fg_2: u32,
     pub muted: u32,
+    pub faint: u32,
+    pub strong: u32,
+    pub line: u32,
+    pub line_strong: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub tile: u32,
+    pub tile_fg: u32,
+    pub new_1: u32,
+    pub new_3: u32,
+    pub new_fg: u32,
+    pub new_7: u32,
+    pub new_7_fg: u32,
+    pub run: u32,
+    pub run_fg: u32,
+    pub run_sub: u32,
+    pub bad: u32,
+    pub on_bad: u32,
+    pub bad_fg: u32,
+    pub warn: u32,
+    pub on_warn: u32,
+    pub warn_fg: u32,
+    // Legacy tokens kept for dialogs, tables, and GPUI theme mapping
     pub edge: u32,
     pub focus: u32,
     pub selected: u32,
@@ -34,29 +70,64 @@ pub struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    bg: 0xffffff,
-    fg: 0x182026,
-    muted: 0x45525b,
-    edge: 0x767676,
-    focus: 0x005999,
-    selected: 0xd1ebff,
-    row_hover: 0xeaf4fc,
-    row_even: 0xf7fafc,
-    head_bg: 0xf1f5f9,
-    row_border: 0xcbd5e1,
-    primary_bg: 0x0f4c81,
-    primary_hover: 0x0b3c68,
-    primary_active: 0x082d4f,
+    is_high_contrast: false,
+    bg: 0xedf1f1,
+    panel: 0xffffff,
+    side: 0xffffff,
+    field: 0xdde4e4,
+    card: 0xffffff,
+    fold: 0xeff3f3,
+    chip: 0xdde4e4,
+    hover: 0xd5dede,
+    seg_on: 0xffffff,
+    label_on: 0xcfe6e0,
+    code: 0xeff3f3,
+    fg: 0x16201f,
+    fg_2: 0x34423f,
+    muted: 0x52615e,
+    faint: 0x8a9794,
+    strong: 0x0b1514,
+    line: 0xd3dbda,
+    line_strong: 0xa9b6b4,
+    accent: 0x0b6b57,
+    on_accent: 0xffffff,
+    tile: 0xe3e9e9,
+    tile_fg: 0x34423f,
+    new_1: 0xc3e6dc,
+    new_3: 0x8fd3c1,
+    new_fg: 0x06281f,
+    new_7: 0x0b6b57,
+    new_7_fg: 0xffffff,
+    run: 0xe0f4ee,
+    run_fg: 0x06281f,
+    run_sub: 0x1d5a4c,
+    bad: 0xc23a26,
+    on_bad: 0xffffff,
+    bad_fg: 0xa92c1a,
+    warn: 0xf0b93f,
+    on_warn: 0x2a1a00,
+    warn_fg: 0x7a5200,
+    // Harmonious >= 3.0:1 form control border; map/detail borders use exact `line_strong`.
+    edge: 0x758582,
+    focus: 0x0b1514,
+    selected: 0xcfe6e0,
+    row_hover: 0xd5dede,
+    row_even: 0xffffff,
+    head_bg: 0xffffff,
+    row_border: 0xd3dbda,
+    primary_bg: 0x0b6b57,
+    primary_hover: 0x095847,
+    primary_active: 0x07493b,
     primary_fg: 0xffffff,
-    secondary_bg: 0xe2e8f0,
-    secondary_hover: 0xcbd5e1,
-    secondary_active: 0x94a3b8,
-    secondary_fg: 0x0f172a,
+    secondary_bg: 0xdde4e4,
+    secondary_hover: 0xc7cdcd,
+    secondary_active: 0xb1b6b6,
+    secondary_fg: 0x16201f,
     danger_bg: 0xb91c1c,
     danger_hover: 0x991b1b,
     danger_active: 0x7f1d1d,
     danger_fg: 0xffffff,
-    danger_text: 0xb91c1c,
+    danger_text: 0xa92c1a,
     scroll_thumb: 0x767676,
     scroll_thumb_hover: 0x525252,
     badges: [
@@ -69,29 +140,64 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    bg: 0x161d23,
-    fg: 0xecf3f8,
-    muted: 0xb2c2cc,
-    edge: 0x8596a3,
-    focus: 0x8ed9ff,
-    selected: 0x344d62,
-    row_hover: 0x222e38,
-    row_even: 0x1b242c,
-    head_bg: 0x1e2830,
-    row_border: 0x33414e,
-    primary_bg: 0x8ed9ff,
-    primary_hover: 0xa8e2ff,
-    primary_active: 0xc4ecff,
-    primary_fg: 0x0c1922,
-    secondary_bg: 0x24313c,
-    secondary_hover: 0x2f404f,
-    secondary_active: 0x3a4f61,
-    secondary_fg: 0xecf3f8,
+    is_high_contrast: false,
+    bg: 0x0f1416,
+    panel: 0x161d20,
+    side: 0x192124,
+    field: 0x1c2528,
+    card: 0x1e272b,
+    fold: 0x1f292c,
+    chip: 0x263135,
+    hover: 0x273236,
+    seg_on: 0x3a494e,
+    label_on: 0x2f3d42,
+    code: 0x0f1416,
+    fg: 0xe8eeee,
+    fg_2: 0xc3cecf,
+    muted: 0x98a7aa,
+    faint: 0x5d6d71,
+    strong: 0xffffff,
+    line: 0x2b373a,
+    line_strong: 0x38464a,
+    accent: 0x7fe0c8,
+    on_accent: 0x06281f,
+    tile: 0x222c30,
+    tile_fg: 0xb9c5c7,
+    new_1: 0x235a4f,
+    new_3: 0x2b7e6c,
+    new_fg: 0xffffff,
+    new_7: 0x5fcab0,
+    new_7_fg: 0x06281f,
+    run: 0x17302c,
+    run_fg: 0xffffff,
+    run_sub: 0x9fd9cb,
+    bad: 0xff8f7d,
+    on_bad: 0x2a0f08,
+    bad_fg: 0xff9f90,
+    warn: 0xf0c05a,
+    on_warn: 0x2a0f08,
+    warn_fg: 0xf0c05a,
+    // Harmonious >= 3.0:1 form control border; map/detail borders use exact `line_strong`.
+    edge: 0x5d6d71,
+    focus: 0xffffff,
+    selected: 0x2f3d42,
+    row_hover: 0x273236,
+    row_even: 0x161d20,
+    head_bg: 0x192124,
+    row_border: 0x2b373a,
+    primary_bg: 0x7fe0c8,
+    primary_hover: 0x99e6d3,
+    primary_active: 0xacebdb,
+    primary_fg: 0x06281f,
+    secondary_bg: 0x263135,
+    secondary_hover: 0x404a4d,
+    secondary_active: 0x565e61,
+    secondary_fg: 0xe8eeee,
     danger_bg: 0xb91c1c,
     danger_hover: 0x991b1b,
     danger_active: 0x7f1d1d,
     danger_fg: 0xffffff,
-    danger_text: 0xfca5a5,
+    danger_text: 0xff9f90,
     scroll_thumb: 0x7d8e9b,
     scroll_thumb_hover: 0x9fb0bd,
     badges: [
@@ -104,9 +210,43 @@ const DARK: Palette = Palette {
 };
 
 const HIGH: Palette = Palette {
+    is_high_contrast: true,
     bg: 0x000000,
+    panel: 0x000000,
+    side: 0x000000,
+    field: 0x1f1f1f,
+    card: 0x000000,
+    fold: 0x000000,
+    chip: 0x1f1f1f,
+    hover: 0x162636,
+    seg_on: 0x233c54,
+    label_on: 0x233c54,
+    code: 0x000000,
     fg: 0xffffff,
+    fg_2: 0xffffff,
     muted: 0xf0f0f0,
+    faint: 0xd9d9d9,
+    strong: 0xffff00,
+    line: 0x767676,
+    line_strong: 0xffffff,
+    accent: 0xffff00,
+    on_accent: 0x000000,
+    tile: 0x000000,
+    tile_fg: 0xffffff,
+    new_1: 0x000000,
+    new_3: 0x000000,
+    new_fg: 0xafffbd,
+    new_7: 0xafffbd,
+    new_7_fg: 0x000000,
+    run: 0x000000,
+    run_fg: 0xffffff,
+    run_sub: 0xffffff,
+    bad: 0xff8fa3,
+    on_bad: 0x000000,
+    bad_fg: 0xff8fa3,
+    warn: 0xffff90,
+    on_warn: 0x000000,
+    warn_fg: 0xffff90,
     edge: 0xffffff,
     focus: 0xffff00,
     selected: 0x233c54,
@@ -137,6 +277,56 @@ const HIGH: Palette = Palette {
     ],
     neutral: (0x000000, 0xe0e0e0),
 };
+
+fn luminance(c: u32) -> f64 {
+    [0.2126, 0.7152, 0.0722]
+        .into_iter()
+        .zip([16, 8, 0])
+        .map(|(k, n)| {
+            let x = f64::from((c >> n) & 255) / 255.;
+            k * if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        })
+        .sum()
+}
+
+fn mix_rgb(base: u32, target: u32, t: f32) -> u32 {
+    let mix = |shift: u32| -> u32 {
+        let a = ((base >> shift) & 0xff) as f32;
+        let b = ((target >> shift) & 0xff) as f32;
+        (a + (b - a) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Computes a hover background that stays distinct and preserves >= 4.5:1 text
+/// contrast across dark, light, and high-contrast palettes.
+/// - High contrast: darkens bright surfaces (bad/warn/new_7/accent/fg) toward
+///   black so black text stays readable; dark surfaces use `HIGH.hover`.
+/// - Light: mixes 16% black (20% drops `run`/`card` below 4.5:1).
+/// - Dark: darkens mid-tone surfaces (like `new_3`) so white text stays
+///   readable, and lightens dark/bright surfaces by 12% white.
+pub fn tile_hover(base: u32, dark: bool, high: bool) -> u32 {
+    let lum = luminance(base);
+    if high {
+        if lum > 0.25 {
+            mix_rgb(base, 0x000000, 0.18)
+        } else {
+            HIGH.hover
+        }
+    } else if dark {
+        if lum > 0.10 && lum < 0.25 {
+            mix_rgb(base, 0x000000, 0.16)
+        } else {
+            mix_rgb(base, 0xffffff, 0.12)
+        }
+    } else {
+        mix_rgb(base, 0x000000, 0.16)
+    }
+}
 
 pub fn palette(dark: bool, high: bool) -> Palette {
     if high {
@@ -285,21 +475,6 @@ pub(crate) mod tests {
         rgba_to_u32(c.into())
     }
 
-    fn luminance(c: u32) -> f64 {
-        [0.2126, 0.7152, 0.0722]
-            .into_iter()
-            .zip([16, 8, 0])
-            .map(|(k, n)| {
-                let x = f64::from((c >> n) & 255) / 255.;
-                k * if x <= 0.04045 {
-                    x / 12.92
-                } else {
-                    ((x + 0.055) / 1.055).powf(2.4)
-                }
-            })
-            .sum()
-    }
-
     pub(crate) fn contrast(a: u32, b: u32) -> f64 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -307,10 +482,51 @@ pub(crate) mod tests {
 
     #[test]
     fn readable_status_and_focus_tokens() {
-        for p in [LIGHT, DARK, HIGH] {
+        for (name, p) in [("light", LIGHT), ("dark", DARK), ("high", HIGH)] {
             for (bg, fg) in [
+                // SPEC §3 pairs
                 (p.bg, p.fg),
+                (p.bg, p.fg_2),
                 (p.bg, p.muted),
+                (p.bg, p.bad_fg),
+                (p.bg, p.warn_fg),
+                (p.bg, p.accent),
+                (p.panel, p.fg),
+                (p.panel, p.fg_2),
+                (p.panel, p.muted),
+                (p.side, p.fg),
+                (p.side, p.fg_2),
+                (p.side, p.muted),
+                (p.side, p.bad_fg),
+                (p.side, p.warn_fg),
+                (p.side, p.accent),
+                (p.field, p.fg),
+                (p.field, p.muted),
+                (p.card, p.fg),
+                (p.card, p.bad_fg),
+                (p.card, p.warn_fg),
+                (p.fold, p.fg),
+                (p.fold, p.fg_2),
+                (p.fold, p.muted),
+                (p.chip, p.fg),
+                (p.hover, p.fg),
+                (p.seg_on, p.strong),
+                (p.seg_on, p.fg),
+                (p.label_on, p.fg),
+                (p.label_on, p.muted),
+                (p.code, p.fg_2),
+                (p.code, p.fg),
+                (p.fg, p.bg),
+                (p.accent, p.on_accent),
+                (p.tile, p.tile_fg),
+                (p.new_1, p.new_fg),
+                (p.new_3, p.new_fg),
+                (p.new_7, p.new_7_fg),
+                (p.run, p.run_fg),
+                (p.run, p.run_sub),
+                (p.bad, p.on_bad),
+                (p.warn, p.on_warn),
+                // Legacy pairs
                 (p.bg, p.danger_text),
                 (p.selected, p.fg),
                 (p.selected, p.muted),
@@ -330,23 +546,71 @@ pub(crate) mod tests {
             {
                 assert!(
                     contrast(bg, fg) >= 4.5,
-                    "failed text contrast {bg:#x}/{fg:#x}"
+                    "{name}: failed text contrast {bg:#x}/{fg:#x} ({:.2})",
+                    contrast(bg, fg)
                 );
             }
             for (bg, edge) in [
                 (p.bg, p.edge),
+                (p.side, p.edge),
+                (p.panel, p.edge),
                 (p.bg, p.focus),
                 (p.selected, p.focus),
+                (p.bg, p.strong),
+                (p.label_on, p.strong),
                 (p.bg, p.scroll_thumb),
                 (p.bg, p.scroll_thumb_hover),
             ] {
                 assert!(
                     contrast(bg, edge) >= 3.0,
-                    "failed ui contrast {bg:#x}/{edge:#x}"
+                    "{name}: failed ui contrast {bg:#x}/{edge:#x} ({:.2})",
+                    contrast(bg, edge)
                 );
             }
+            assert_ne!(p.primary_bg, p.primary_hover);
+            assert_ne!(p.primary_hover, p.primary_active);
             assert_ne!(p.secondary_bg, p.secondary_hover);
+            assert_ne!(p.secondary_hover, p.secondary_active);
             assert!(contrast(p.bg, p.selected) >= 1.2 || p.selected != p.bg);
+        }
+        const {
+            assert!(HIGH.is_high_contrast);
+            assert!(!DARK.is_high_contrast);
+            assert!(!LIGHT.is_high_contrast);
+        }
+        assert_ne!(tile_hover(DARK.tile, true, false), DARK.tile);
+        assert_ne!(tile_hover(LIGHT.tile, false, false), LIGHT.tile);
+        assert_eq!(tile_hover(HIGH.tile, true, true), HIGH.hover);
+        assert_ne!(tile_hover(HIGH.bad, true, true), HIGH.hover);
+        for (name, p, dark, high) in [
+            ("light", LIGHT, false, false),
+            ("dark", DARK, true, false),
+            ("high", HIGH, true, true),
+        ] {
+            for (bg, fg) in [
+                (p.tile, p.tile_fg),
+                (p.new_1, p.new_fg),
+                (p.new_3, p.new_fg),
+                (p.new_7, p.new_7_fg),
+                (p.run, p.run_fg),
+                (p.run, p.run_sub),
+                (p.bad, p.on_bad),
+                (p.warn, p.on_warn),
+                (p.card, p.fg),
+                (p.card, p.bad_fg),
+                (p.card, p.warn_fg),
+                (p.chip, p.fg),
+                (p.accent, p.on_accent),
+                (p.fg, p.bg),
+            ] {
+                let hovered = tile_hover(bg, dark, high);
+                assert_ne!(hovered, bg, "{name}: hover unchanged for {bg:#x}");
+                assert!(
+                    contrast(hovered, fg) >= 4.5,
+                    "{name}: failed hover text contrast {bg:#x}->{hovered:#x}/{fg:#x} ({:.2})",
+                    contrast(hovered, fg)
+                );
+            }
         }
     }
 

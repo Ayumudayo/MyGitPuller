@@ -861,6 +861,60 @@ fn purge_preserves_a_recoverable_record_while_windows_holds_the_archive() {
 }
 
 #[test]
+fn purge_with_progress_reports_counts_and_cleans_missing_archive_record() {
+    let f = Fixture::new();
+    let archive = management::remove(&f.root, "checkout", &f.cancel).unwrap();
+    for i in 0..80 {
+        fs::write(archive.join(format!("extra-{i}.txt")), "payload").unwrap();
+    }
+    let mut counts = Vec::new();
+    management::purge_with_progress(&f.root, "checkout", &f.cancel, &mut |n| counts.push(n))
+        .unwrap();
+    assert!(!archive.exists());
+    assert!(!counts.is_empty());
+    assert!(counts[0] >= 1);
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]));
+    assert!(*counts.last().unwrap() >= 80);
+
+    // Missing archived folder under .mygitpuller/removed removes the stale record cleanly.
+    let missing_path = f.root.join(".mygitpuller/removed/MissingRepo");
+    let outside_path = f.root.join("OutsideRepo");
+    let mut cfg = LibraryConfig::load(&f.root).unwrap();
+    cfg.removed_repositories
+        .push(mygitpuller_core::config::RemovedRecord {
+            name: "MissingRepo".into(),
+            original_path: f.root.join("MissingRepo"),
+            removed_path: missing_path.clone(),
+            category: String::new(),
+            remote_url: None,
+            removed_at: chrono::Utc::now().to_rfc3339(),
+            delete_pending: false,
+        });
+    cfg.removed_repositories
+        .push(mygitpuller_core::config::RemovedRecord {
+            name: "OutsideRepo".into(),
+            original_path: outside_path.clone(),
+            removed_path: outside_path.clone(),
+            category: String::new(),
+            remote_url: None,
+            removed_at: chrono::Utc::now().to_rfc3339(),
+            delete_pending: false,
+        });
+    cfg.save(&f.cancel).unwrap();
+
+    management::purge(&f.root, &missing_path.display().to_string(), &f.cancel).unwrap();
+    let after = LibraryConfig::load(&f.root).unwrap();
+    assert!(
+        after
+            .removed_repositories
+            .iter()
+            .all(|r| r.name != "MissingRepo")
+    );
+    // Out-of-archive paths must still be rejected.
+    assert!(management::purge(&f.root, &outside_path.display().to_string(), &f.cancel).is_err());
+}
+
+#[test]
 fn runner_streams_steps_and_repo_results_during_sync() {
     use mygitpuller_core::{runner::Progress, sync::SyncStep};
     use std::sync::Mutex;
@@ -1114,6 +1168,7 @@ fn runner_streams_live_branch_head_and_ahead_behind_on_completion() {
         Format::None,
         RunOptions {
             compute_ahead_behind: true,
+            ..Default::default()
         },
         &f.cancel,
         |c| {
@@ -1147,6 +1202,7 @@ fn runner_streams_live_branch_head_and_ahead_behind_on_completion() {
         Format::None,
         RunOptions {
             compute_ahead_behind: true,
+            ..Default::default()
         },
         &f.cancel,
         |c| {
